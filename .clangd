@@ -1,0 +1,5 @@
+Documentation:
+  CommentFormat: Doxygen
+Diagnostics:
+  Suppress: 
+    - -Wc2y-extensions
