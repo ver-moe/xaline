@@ -7,11 +7,20 @@
 
 namespace xaline::coro {
 
-    struct AsyncScopedLock;
-
     class AsyncMutex {
         static constexpr uintptr_t NOT_LOCKED = 0;
         static constexpr uintptr_t LOCKED_NO_WAITERS = 1;
+
+        template <typename T>
+        struct [[nodiscard]] AsyncScopedLock {
+            constexpr AsyncScopedLock(T &mutex) noexcept : mMutex(mutex) {}
+            ~AsyncScopedLock() noexcept { mMutex.unlock(); }
+
+            AsyncScopedLock &operator=(AsyncScopedLock &&) = delete;
+
+        private:
+            T &mMutex;
+        };
 
         struct [[nodiscard]] AsyncLockAwaiter {
             AsyncMutex             &mMutex;
@@ -59,7 +68,7 @@ namespace xaline::coro {
                 }
             }
 
-            AsyncScopedLock await_resume() noexcept;
+            AsyncScopedLock<AsyncMutex> await_resume() noexcept { return AsyncScopedLock{mMutex}; }
         };
 
         /*
@@ -69,7 +78,6 @@ namespace xaline::coro {
         */
         std::atomic<uintptr_t> mState = NOT_LOCKED;
         AsyncLockAwaiter      *mWaiters = nullptr;
-        bool                   mResuming = false;
 
     public:
         constexpr AsyncMutex() = default;
@@ -80,11 +88,6 @@ namespace xaline::coro {
         constexpr AsyncLockAwaiter lockAsync() noexcept { return AsyncLockAwaiter{*this}; }
 
         void unlock() noexcept {
-            if (mResuming) {
-                mResuming = false;
-                return;
-            }
-        CON:
             AsyncLockAwaiter *waitersHead = mWaiters;
             if (waitersHead == nullptr) {
                 auto       oldState = LOCKED_NO_WAITERS;
@@ -105,23 +108,8 @@ namespace xaline::coro {
                 mWaiters = waitersHead;
             }
             mWaiters = waitersHead->mNext;
-            mResuming = true;
             waitersHead->mAwaitingCoroHandle.resume();
-            if (!mResuming) goto CON;
         }
     };
-
-    struct [[nodiscard]] AsyncScopedLock {
-        AsyncMutex &mMutex;
-
-        constexpr AsyncScopedLock(AsyncMutex &mutex) noexcept : mMutex(mutex) {}
-        ~AsyncScopedLock() noexcept { mMutex.unlock(); }
-
-        AsyncScopedLock &operator=(AsyncScopedLock &&) = delete;
-    };
-
-    inline AsyncScopedLock AsyncMutex::AsyncLockAwaiter::await_resume() noexcept {
-        return AsyncScopedLock{this->mMutex};
-    }
 
 } // namespace xaline::coro

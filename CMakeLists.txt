@@ -12,6 +12,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 find_package(openssl CONFIG REQUIRED)
 find_package(scn CONFIG REQUIRED)
+find_package(mimalloc CONFIG REQUIRED)
 
 add_subdirectory(external/md4c)
 add_subdirectory(external)
@@ -30,7 +31,7 @@ if(MSVC)
         WIN32_LEAN_AND_MEAN
     )
     target_link_libraries(xaline-common INTERFACE
-        ws2_32 Mswsock
+        ws2_32 Mswsock synchronization
     )
 else()
     target_compile_options(xaline-common INTERFACE
@@ -40,7 +41,12 @@ else()
         -Wextra
         -Wpedantic
     )
+    target_link_libraries(xaline-common INTERFACE
+        synchronization
+    )
 endif()
+
+target_link_libraries(xaline-common INTERFACE $<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>)
 
 target_include_directories(xaline-common INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/external/md4c/src

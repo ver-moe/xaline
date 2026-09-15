@@ -5,14 +5,13 @@
 #include <cassert>
 #include <coroutine>
 #include <cstddef>
-#include <deque>
+#include <cstring>
 #include <memory>
 #include <mutex>
-#include <semaphore>
 #include <thread>
 #include <vector>
 
-#if defined(_MSC_VER)
+#if defined(_WIN32_WINNT) || defined(_WIN32)
 #    include <intrin.h>
 #    define CPU_PAUSE() _mm_pause()
 #elif defined(__GNUC__) || defined(__clang__)
@@ -21,162 +20,283 @@
 #    define CPU_PAUSE() std::this_thread::yield()
 #endif
 
+#if defined(_MSC_VER)
+#    define NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#    define NOINLINE __attribute__((noinline))
+#else
+#    define NOINLINE
+#endif
+
+typedef struct _RTL_SRWLOCK RTL_SRWLOCK;
+typedef RTL_SRWLOCK         SRWLOCK, *PSRWLOCK;
+
+extern "C" {
+__declspec(dllimport) void __stdcall WakeByAddressSingle(void *Address);
+__declspec(dllimport) void __stdcall WakeByAddressAll(void *Address);
+__declspec(dllimport) int __stdcall  WaitOnAddress(
+     volatile void *Address, void *CompareAddress, unsigned long long AddressSize, unsigned long dwMilliseconds
+ );
+__declspec(dllimport) void __stdcall          AcquireSRWLockExclusive(PSRWLOCK SRWLock);
+__declspec(dllimport) unsigned char __stdcall TryAcquireSRWLockExclusive(PSRWLOCK SRWLock);
+__declspec(dllimport) void __stdcall          ReleaseSRWLockExclusive(PSRWLOCK SRWLock);
+__declspec(dllimport) void *__stdcall         GetCurrentThread();
+__declspec(dllimport) unsigned __int64 __stdcall
+SetThreadAffinityMask(void *hThread, unsigned __int64 dwThreadAffinityMask);
+}
+
+namespace mystd {
+
+    class mutex {
+    public:
+        using native_handle_type = void *;
+
+        constexpr mutex() noexcept : mLock(nullptr) {}
+
+        ~mutex() = default;
+
+        mutex(const mutex &) = delete;
+        mutex &operator=(const mutex &) = delete;
+
+        void lock() noexcept { AcquireSRWLockExclusive((PSRWLOCK)&mLock); }
+
+        bool try_lock() noexcept { return TryAcquireSRWLockExclusive((PSRWLOCK)&mLock) != 0; }
+
+        void unlock() noexcept { ReleaseSRWLockExclusive((PSRWLOCK)&mLock); }
+
+        native_handle_type native_handle() noexcept { return &mLock; }
+
+    private:
+        void *mLock;
+    };
+
+} // namespace mystd
+
 namespace xaline::coro {
 
-    template <std::size_t Capacity = 4096>
-        requires((Capacity != 0) && ((Capacity & (Capacity - 1)) == 0))
-    class SPMCRingBuffer {
-        static constexpr size_t MASK = Capacity - 1;
+    template <typename T>
+    class WindowsFutexAtomic {
+        static_assert(
+            sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8,
+            "WaitOnAddress only supports 1, 2, 4, or 8 byte types"
+        );
 
-        struct Slot {
-            std::atomic<size_t>     index;
-            std::coroutine_handle<> data;
-        };
-
-        alignas(64) std::atomic<size_t> mTail;
-        Slot *mBufferPtrP;
-        alignas(64) std::atomic<size_t> mHead;
-        Slot *mBufferPtrC;
-
-        std::atomic<size_t>                 mOverflowCount{0};
-        std::deque<std::coroutine_handle<>> mOverflowQueue;
-        std::mutex                          mOverflowMutex;
-        std::unique_ptr<Slot[]>             mBuffer;
+        alignas(sizeof(T)) std::atomic<T> mValue;
 
     public:
-        SPMCRingBuffer() : mBuffer(std::make_unique<Slot[]>(Capacity)) {
-            mBufferPtrC = mBufferPtrP = mBuffer.get();
-            for (std::size_t i = 0; i < Capacity; ++i) { mBuffer[i].index.store(i, std::memory_order_relaxed); }
+        explicit WindowsFutexAtomic(T init = 0) noexcept : mValue(init) {}
 
-            mHead.store(0, std::memory_order_relaxed);
-            mTail.store(0, std::memory_order_relaxed);
+        T load(std::memory_order order = std::memory_order_seq_cst) const noexcept { return mValue.load(order); }
+
+        void store(T desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
+            mValue.store(desired, order);
         }
 
-        SPMCRingBuffer(const SPMCRingBuffer &) = delete;
-        SPMCRingBuffer(SPMCRingBuffer &&) = delete;
+        T fetch_add(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept {
+            return mValue.fetch_add(arg, order);
+        }
 
-        void push(std::coroutine_handle<> task) {
-            const std::size_t tail = mTail.load(std::memory_order_relaxed);
-            const std::size_t idx = tail & MASK;
-
-            Slot             &slot = mBufferPtrP[idx];
-            const std::size_t seq = slot.index.load(std::memory_order_acquire);
-
-            if (seq != tail) [[unlikely]] {
-                {
-                    std::lock_guard<std::mutex> lock(mOverflowMutex);
-                    mOverflowQueue.push_back(task);
+        // 对应 MSVC: _Atomic_storage::wait
+        void wait(T expected, std::memory_order order = std::memory_order_seq_cst) noexcept {
+#if defined(_WIN32)
+            if (mValue.load(order) == expected) {
+                // 对应 MSVC: _Atomic_wait_direct
+                while (mValue.load(std::memory_order_relaxed) == expected) {
+                    WaitOnAddress(static_cast<volatile void *>(&mValue), &expected, sizeof(T), 0xffffffff);
                 }
-                mOverflowCount.fetch_add(1, std::memory_order_release);
+            }
+#else
+            val_.wait(expected, order);
+#endif
+        }
+
+        // 对应 MSVC: __std_atomic_notify_one_direct
+        void notify_one() noexcept {
+#if defined(_WIN32)
+            WakeByAddressSingle(static_cast<void *>(&mValue));
+#else
+            val_.notify_one();
+#endif
+        }
+
+        // 对应 MSVC: __std_atomic_notify_all_direct
+        void notify_all() noexcept {
+#if defined(_WIN32)
+            WakeByAddressAll(static_cast<void *>(&mValue));
+#else
+            val_.notify_all();
+#endif
+        }
+    };
+
+    class alignas(64) SegmentedLaneBase {
+    public:
+        static constexpr size_t BLOCK_CAPACITY = (2 << 5) - 1;
+
+        struct alignas(64) Block {
+            std::coroutine_handle<> data[BLOCK_CAPACITY];
+            Block                  *next{nullptr};
+        };
+
+    protected:
+        alignas(64) mystd::mutex mMutex;
+
+        Block *mHeadBlock{nullptr};
+        Block *mTailBlock{nullptr};
+        Block *mFreeTail{nullptr};
+
+        size_t mHeadOffset{0};
+        size_t mTailOffset{0};
+        size_t mFreeBlockCount{0};
+
+        alignas(64) std::atomic<size_t> mSizeApprox{0};
+    };
+
+    template <
+        typename Allocator = std::allocator<std::coroutine_handle<>>,
+        typename BlockAllocator = std::allocator_traits<Allocator>::template rebind_alloc<SegmentedLaneBase::Block>>
+    class SegmentedLane : protected BlockAllocator, public SegmentedLaneBase {
+    public:
+        static constexpr size_t MAX_FREE_BLOCK_COUNT = 8;
+
+        using BlockTraits = std::allocator_traits<BlockAllocator>;
+
+        explicit SegmentedLane(const Allocator &alloc = Allocator()) : BlockAllocator(alloc) {
+            Block *newBlock = BlockTraits::allocate(allocator(), 1);
+            BlockTraits::construct(allocator(), newBlock);
+
+            newBlock->next = nullptr;
+            mHeadBlock = mTailBlock = mFreeTail = newBlock;
+        }
+
+        ~SegmentedLane() noexcept {
+            Block *curr = mHeadBlock;
+            while (curr != nullptr) {
+                Block *nxt = curr->next;
+                destroyBlock(curr);
+                curr = nxt;
+            }
+        }
+
+        SegmentedLane &operator=(const SegmentedLane &) = delete;
+
+        void push(std::coroutine_handle<> h) {
+            std::lock_guard lock(mMutex);
+
+            if (mTailOffset < BLOCK_CAPACITY) [[likely]] {
+                mTailBlock->data[mTailOffset++] = h;
+                mSizeApprox.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (mTailBlock->next != nullptr) [[likely]] {
+                mTailBlock = mTailBlock->next;
+                mTailBlock->data[0] = h;
+                mTailOffset = 1;
+                mSizeApprox.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
 
-            slot.data = task;
-            slot.index.store(tail + 1, std::memory_order_release);
-
-            mTail.store(tail + 1, std::memory_order_relaxed);
+            allocBlockAndPush(h);
         }
 
-        std::coroutine_handle<> tryPop() noexcept {
-            if (mOverflowCount.load(std::memory_order_acquire) > 0) [[unlikely]] {
-                std::lock_guard<std::mutex> lock(mOverflowMutex);
-                if (!mOverflowQueue.empty()) {
-                    std::coroutine_handle<> task = mOverflowQueue.front();
-                    mOverflowQueue.pop_front();
-                    mOverflowCount.fetch_sub(1, std::memory_order_relaxed);
-                    return task;
-                }
+        std::coroutine_handle<> pop() noexcept {
+            std::lock_guard lock(mMutex);
+
+            if (mHeadBlock == mTailBlock && mHeadOffset == mTailOffset) return nullptr;
+
+            auto h = mHeadBlock->data[mHeadOffset++];
+            mSizeApprox.fetch_sub(1, std::memory_order_relaxed);
+
+            if (mHeadOffset < BLOCK_CAPACITY) [[likely]]
+                return h;
+
+            stepToNextBlockAndTryShrink();
+            return h;
+        }
+
+        size_t stealBatch(std::coroutine_handle<> *destBuf, size_t maxSteal) noexcept {
+            if (mSizeApprox.load(std::memory_order_relaxed) == 0) { return 0; }
+
+            std::unique_lock lock(mMutex, std::try_to_lock);
+            if (!lock.owns_lock()) return 0;
+
+            if (mHeadBlock == mTailBlock && mHeadOffset == mTailOffset) {
+                mHeadOffset = 0;
+                mTailOffset = 0;
+                return 0;
             }
 
-            std::size_t head = mHead.load(std::memory_order_relaxed);
+            size_t approx = mSizeApprox.load(std::memory_order_relaxed);
+            if (approx == 0) return 0;
 
-            while (true) {
-                Slot             &slot = mBufferPtrC[head & MASK];
-                const std::size_t seq = slot.index.load(std::memory_order_acquire);
+            size_t toSteal = std::min((approx + 1) / 2, maxSteal);
+            size_t stolen = 0;
 
-                intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(head + 1);
+            while (stolen < toSteal) {
+                size_t inCurr =
+                    (mHeadBlock == mTailBlock) ? (mTailOffset - mHeadOffset) : (BLOCK_CAPACITY - mHeadOffset);
+                size_t take = std::min(inCurr, toSteal - stolen);
 
-                if (diff == 0) {
-                    if (mHead.compare_exchange_weak(
-                            head, head + 1, std::memory_order_relaxed, std::memory_order_relaxed
-                        )) {
-                        std::coroutine_handle<> res = slot.data;
-                        slot.index.store(head + MASK + 1, std::memory_order_release);
-                        return res;
-                    }
-                } else if (diff < 0) {
-                    return nullptr;
+                std::memcpy(&destBuf[stolen], &mHeadBlock->data[mHeadOffset], take * sizeof(std::coroutine_handle<>));
+
+                mHeadOffset += take;
+                stolen += take;
+
+                if (mHeadOffset == BLOCK_CAPACITY) {
+                    stepToNextBlockAndTryShrink();
                 } else {
-                    head = mHead.load(std::memory_order_relaxed);
+                    break;
                 }
             }
-        }
-    };
 
-    enum class TaskPriority : int {
-        Urgent = 0,
-        High = 1,
-        Normal = 2,
-        Low = 3,
-        Count = 4,
-    };
-
-    class StaticThreadPool {
-    public:
-        StaticThreadPool(std::size_t threadNum = std::thread::hardware_concurrency()) {
-            assert(threadNum > 0 && "invalid threadNum");
-            mThreads.reserve(threadNum);
-            for (std::size_t i = 0; i < threadNum; ++i) {
-                mThreads.emplace_back([this]() { workerLoop(); });
-            }
+            mSizeApprox.fetch_sub(stolen, std::memory_order_relaxed);
+            return stolen;
         }
 
-        ~StaticThreadPool() {
-            mActive.store(false, std::memory_order_release);
-            mSemaphore.release(mThreads.size());
+        [[nodiscard]] size_t approxSize() const noexcept { return mSizeApprox.load(std::memory_order_relaxed); }
+
+    private:
+        const BlockAllocator &allocator() const noexcept { return *this; }
+        BlockAllocator       &allocator() noexcept { return *this; }
+
+        NOINLINE void allocBlockAndPush(std::coroutine_handle<> h) {
+            Block *newBlock = BlockTraits::allocate(allocator(), 1);
+            BlockTraits::construct(allocator(), newBlock);
+
+            newBlock->next = nullptr;
+            mTailBlock->next = newBlock;
+            mTailBlock = newBlock;
+            mFreeTail = newBlock;
+
+            mTailBlock->data[0] = h;
+            mTailOffset = 1;
+            mSizeApprox.fetch_add(1, std::memory_order_relaxed);
         }
 
-        [[nodiscard]] auto schedule(TaskPriority prio = TaskPriority::Normal) noexcept {
-            struct Awaiter {
-                StaticThreadPool &pool;
-                TaskPriority      p;
+        NOINLINE void stepToNextBlockAndTryShrink() noexcept {
+            if (mHeadBlock != mTailBlock) {
+                Block *finishedBlock = mHeadBlock;
+                mHeadBlock = mHeadBlock->next;
+                mHeadOffset = 0;
 
-                bool await_ready() const noexcept { return false; }
-                bool await_suspend(std::coroutine_handle<> h) const { return pool.enqueue(h, p); }
-                void await_resume() const noexcept {}
-            };
-            return Awaiter{*this, prio};
-        }
-
-    protected:
-        bool enqueue(std::coroutine_handle<> task, TaskPriority prio) {
-            assert(prio < TaskPriority::Count && "prio is invalid");
-            mQueues[static_cast<int>(prio)].push(task);
-            mSemaphore.release();
-            return true;
-        }
-
-        void workerLoop() noexcept {
-            std::coroutine_handle<> task;
-            while (mActive.load(std::memory_order_acquire)) {
-                for (size_t i = 0; i < static_cast<size_t>(TaskPriority::Count); ++i) {
-                    task = mQueues[i].tryPop();
-                    if (task) break;
+                if (mFreeBlockCount < MAX_FREE_BLOCK_COUNT) [[likely]] {
+                    finishedBlock->next = nullptr;
+                    mFreeTail->next = finishedBlock;
+                    mFreeTail = finishedBlock;
+                    ++mFreeBlockCount;
+                } else [[unlikely]] {
+                    destroyBlock(finishedBlock);
                 }
-
-                if (task)
-                    task.resume();
-                else
-                    mSemaphore.acquire();
+            } else {
+                mHeadOffset = 0;
+                mTailOffset = 0;
             }
         }
 
-        static constexpr size_t QUEUE_SIZE = 8192;
-
-        std::array<SPMCRingBuffer<QUEUE_SIZE>, (std::size_t)TaskPriority::Count> mQueues;
-        std::atomic<bool>                                                        mActive{true};
-        std::counting_semaphore<>                                                mSemaphore{0};
-        std::vector<std::jthread>                                                mThreads;
+        void destroyBlock(Block *b) noexcept {
+            BlockTraits::destroy(allocator(), b);
+            BlockTraits::deallocate(allocator(), b, 1);
+        }
     };
 
     class MultiLaneThreadPool {
@@ -219,57 +339,29 @@ namespace xaline::coro {
             }
         };
 
-        // 单个通道：带锁的无界动态缓冲
-        struct alignas(CACHE_LINE) Lane {
-            std::mutex                           mBufferMutex;
-            std::vector<std::coroutine_handle<>> mBuffer;
-            std::atomic<size_t>                  mSizeApprox{0};
-
-            void push(std::coroutine_handle<> h) {
-                std::lock_guard<std::mutex> g(mBufferMutex);
-                mBuffer.push_back(h);
-                mSizeApprox.store(mBuffer.size(), std::memory_order_relaxed);
-            }
-
-            std::coroutine_handle<> pop() {
-                if (mSizeApprox.load(std::memory_order_relaxed) == 0) return nullptr;
-                std::lock_guard<std::mutex> g(mBufferMutex);
-                if (mBuffer.empty()) return nullptr;
-                auto h = mBuffer.back();
-                mBuffer.pop_back();
-                mSizeApprox.store(mBuffer.size(), std::memory_order_relaxed);
-                return h;
-            }
-
-            // 偷一半
-            size_t stealBatch(std::vector<std::coroutine_handle<>> &dest, size_t maxSteal) {
-                if (mSizeApprox.load(std::memory_order_relaxed) == 0) return 0;
-                std::unique_lock<std::mutex> g(mBufferMutex, std::try_to_lock);
-                if (!g.owns_lock() || mBuffer.empty()) return 0;
-
-                size_t count = std::min((mBuffer.size() + 1) / 2, maxSteal);
-                dest.insert(dest.end(), mBuffer.end() - count, mBuffer.end());
-                mBuffer.erase(mBuffer.end() - count, mBuffer.end());
-                mSizeApprox.store(mBuffer.size(), std::memory_order_relaxed);
-                return count;
-            }
-        };
-
         struct alignas(CACHE_LINE) WorkerContext {
-            std::vector<std::coroutine_handle<>> mLocalBatch;
-            FastRand                             mPRNG;
+            FastRand                                mPRNG;
+            size_t                                  mLocalBatchEndIdx = 0;
+            std::array<std::coroutine_handle<>, 16> mLocalBatch;
 
-            WorkerContext() : mPRNG() { mLocalBatch.reserve(32); }
+            WorkerContext() = default;
         };
+
+        inline static std::atomic<size_t> sWorkerThreadUniqueId{0};
 
     public:
-        explicit MultiLaneThreadPool(size_t threadCount = std::thread::hardware_concurrency()) :
+        explicit MultiLaneThreadPool(
+            size_t threadCount = std::thread::hardware_concurrency(), bool useThreadAffinity = false
+        ) :
             mNumLanes(std::max<size_t>(1, threadCount)), mLanes(mNumLanes), mWorkers(mNumLanes) {
-            for (size_t i = 0; i < mNumLanes; ++i) { mWorkers[i] = std::make_unique<WorkerContext>(); }
-
             mThreads.reserve(mNumLanes);
             for (size_t i = 0; i < mNumLanes; ++i) {
-                mThreads.emplace_back([this, i] { workerLoop(i); });
+                size_t uniqueId = sWorkerThreadUniqueId.fetch_add(1, std::memory_order_relaxed);
+                mThreads.emplace_back([this, i, uniqueId, threadCount, useThreadAffinity] {
+                    unsigned __int64 mask = 1 << ((uniqueId % threadCount) % 64);
+                    if (useThreadAffinity) SetThreadAffinityMask(GetCurrentThread(), mask);
+                    workerLoop(i);
+                });
             }
         }
 
@@ -285,14 +377,8 @@ namespace xaline::coro {
         inline static thread_local FastRand tFastRand{};
 
         void submit(std::coroutine_handle<> handle) {
-            static thread_local uint32_t sLocalLaneCursor = tFastRand();
-
-            // 轮询插入
-            uint32_t target = sLocalLaneCursor;
-            target = (target + 1 >= mNumLanes) ? 0 : target + 1;
-            sLocalLaneCursor = target;
-            mLanes[target].push(handle);
-
+            uint32_t pick = tFastRand.nextBounded(mNumLanes);
+            mLanes[pick].push(handle);
             notifyOneWorker();
         }
 
@@ -316,9 +402,10 @@ namespace xaline::coro {
         }
 
         // Power of Two Choices (双选优)
-        std::coroutine_handle<> stealWork(size_t selfId, WorkerContext &ctx) {
+        bool stealWork(size_t selfId, WorkerContext &ctx) {
             const size_t n = mNumLanes;
-            if (n <= 1) return nullptr;
+            if (n <= 1) return false;
+            if (ctx.mLocalBatchEndIdx) return true;
 
             uint32_t victimA = ctx.mPRNG.nextBounded(n);
             if (victimA == selfId) victimA = (victimA + 1 == n) ? 0 : victimA + 1;
@@ -330,65 +417,59 @@ namespace xaline::coro {
             }
 
             // 挑估算长度更大的那个去偷
-            const size_t pick = (mLanes[victimA].mSizeApprox.load(std::memory_order_relaxed)
-                                 >= mLanes[victimB].mSizeApprox.load(std::memory_order_relaxed))
-                                  ? victimA
-                                  : victimB;
+            const size_t pick = (mLanes[victimA].approxSize() >= mLanes[victimB].approxSize()) ? victimA : victimB;
 
-            if (mLanes[pick].stealBatch(ctx.mLocalBatch, 16) > 0) {
-                auto h = ctx.mLocalBatch.back();
-                ctx.mLocalBatch.pop_back();
-                return h;
+            if ((ctx.mLocalBatchEndIdx = mLanes[pick].stealBatch(ctx.mLocalBatch.data(), ctx.mLocalBatch.size()))) {
+                return true;
             }
-            return nullptr;
+            return false;
         }
 
         void workerLoop(size_t workerId) {
-            WorkerContext &ctx = *mWorkers[workerId];
-            Lane          &myLane = mLanes[workerId];
+            WorkerContext   &ctx = mWorkers[workerId];
+            SegmentedLane<> &myLane = mLanes[workerId];
 
             std::coroutine_handle<> handle{};
 
             while (!mDone.load(std::memory_order_acquire)) {
-                // 本地批处理暂存区 (前一次窃取回来的剩余任务)
-                if (!ctx.mLocalBatch.empty()) {
-                    auto h = ctx.mLocalBatch.back();
-                    ctx.mLocalBatch.pop_back();
-                    h.resume();
-                    continue;
-                }
-
                 handle = myLane.pop();
                 if (handle) {
                     handle.resume();
                     continue;
                 }
 
-                handle = stealWork(workerId, ctx);
-                if (handle) {
-                    handle.resume();
+                if (stealWork(workerId, ctx)) {
+                    for (; ctx.mLocalBatchEndIdx;) {
+                        auto h = ctx.mLocalBatch[--ctx.mLocalBatchEndIdx];
+                        h.resume();
+                    }
                     continue;
                 }
 
-                bool             found = false;
-                constexpr size_t SPIN_LIMITS = 16;
-                for (size_t spin = 0; spin < SPIN_LIMITS; ++spin) {
-                    CPU_PAUSE();
-                    if (myLane.mSizeApprox.load(std::memory_order_relaxed) > 0) {
-                        found = true;
+                // bool             found = false;
+                // constexpr size_t SPIN_LIMITS = 128;
+                // for (size_t spin = 0; spin < SPIN_LIMITS; ++spin) {
+                //     CPU_PAUSE();
+                //     CPU_PAUSE();
+                //     if (myLane.approxSize() > 0) {
+                //         found = true;
+                //         break;
+                //     }
+                // }
+                // if (found) continue;
+
+                uint32_t epoch = mWakeCounter.load(std::memory_order_relaxed);
+                mSleepingCount.fetch_add(1, std::memory_order_seq_cst);
+
+                bool hasAnyWork = false;
+                for (const auto &lane : mLanes) {
+                    if (lane.approxSize() > 0) {
+                        hasAnyWork = true;
                         break;
                     }
                 }
-                if (found) continue;
-
-                uint32_t epoch = mWakeCounter.load(std::memory_order_acquire);
-                if (myLane.mSizeApprox.load(std::memory_order_relaxed) > 0 || mDone.load(std::memory_order_relaxed)) {
-                    continue;
-                }
-
-                mSleepingCount.fetch_add(1, std::memory_order_seq_cst);
-                if (myLane.mSizeApprox.load(std::memory_order_seq_cst) > 0 || mDone.load(std::memory_order_seq_cst)) {
-                    mSleepingCount.fetch_sub(1, std::memory_order_seq_cst);
+                if (hasAnyWork || mDone.load(std::memory_order_seq_cst)) {
+                    mSleepingCount.fetch_sub(1, std::memory_order_relaxed);
                     continue;
                 }
                 mWakeCounter.wait(epoch, std::memory_order_relaxed);
@@ -396,13 +477,13 @@ namespace xaline::coro {
             }
         }
 
-        const size_t                                mNumLanes;
-        std::vector<Lane>                           mLanes;
-        std::vector<std::unique_ptr<WorkerContext>> mWorkers;
-        std::vector<std::jthread>                   mThreads;
+        const size_t                 mNumLanes;
+        std::vector<SegmentedLane<>> mLanes;
+        std::vector<WorkerContext>   mWorkers;
+        std::vector<std::jthread>    mThreads;
 
         alignas(CACHE_LINE) std::atomic<bool> mDone{false};
-        alignas(CACHE_LINE) std::atomic<uint32_t> mWakeCounter{0};
+        alignas(CACHE_LINE) WindowsFutexAtomic<uint32_t> mWakeCounter{0};
         alignas(CACHE_LINE) std::atomic<size_t> mSleepingCount{0};
     };
 

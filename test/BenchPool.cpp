@@ -1,4 +1,3 @@
-#include "coroutine/StaticThreadPool.hpp"
 #include "coroutine/AsyncScope.h"
 #include "coroutine/StaticThreadPool.h"
 #include "coroutine/SyncWait.h"
@@ -14,8 +13,7 @@
 
 using namespace xaline;
 
-using TestedPool = sapphire::coro::StaticThreadPool;
-// using TestedPool = coro::MultiLaneThreadPool;
+using TestedPool = coro::MultiLaneThreadPool;
 
 namespace bench {
 
@@ -46,6 +44,25 @@ namespace bench {
         tls_stats.latencies_ns.push_back(static_cast<uint32_t>(std::min<uint64_t>(ns, 4000000000ULL)));
     }
 
+    coro::Task<void> pingpongTest(TestedPool &tp1, TestedPool &tp2, size_t count) {
+        size_t rcount = count / 2;
+        while (rcount > 0) {
+            auto start = std::chrono::steady_clock::now();
+            co_await tp1.schedule();
+            auto     end = std::chrono::steady_clock::now();
+            uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+            record_latency(ns);
+
+            start = std::chrono::steady_clock::now();
+            co_await tp2.schedule();
+
+            end = std::chrono::steady_clock::now();
+            ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+            record_latency(ns);
+            --rcount;
+        }
+    }
+
     // 模拟单个客户端连接的协程生命周期
     coro::Task<void> clientSessionBench(TestedPool &tp, int hopsPerClient) {
         for (int i = 0; i < hopsPerClient; ++i) {
@@ -63,16 +80,16 @@ namespace bench {
 
     // 单 IO 线程高频向线程池注入任务测试（模拟 IO 线程收到完成包后派发）
     coro::Task<void> ioInjectorBench(TestedPool &tp, int totalTasks) {
+        coro::AsyncScope scope;
         for (int i = 0; i < totalTasks; ++i) {
-            auto start = std::chrono::steady_clock::now();
-
-            co_await tp.schedule();
-
-            auto     end = std::chrono::steady_clock::now();
-            uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-            record_latency(ns);
+            scope.spawn([](TestedPool &p) -> coro::Task<void> {
+                auto start = std::chrono::steady_clock::now();
+                co_await p.schedule();
+                auto end = std::chrono::steady_clock::now();
+                record_latency(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+            }(tp));
         }
-        co_return;
+        co_await scope.join();
     }
 
     void printReport(const std::string &title, double total_time_sec) {
@@ -117,23 +134,44 @@ namespace bench {
         std::cout << " P99.9:          " << get_pct(99.9) << " us\n";
         std::cout << " Max:            " << get_pct(100.0) << " us\n";
         std::cout << "======================================================\n\n";
+
+        g_collector.all_threads.clear();
     }
 
 } // namespace bench
 
 int main() {
-    constexpr int CONCURRENT_CLIENTS = 50000;
+    constexpr int CONCURRENT_CLIENTS = 5000;
     constexpr int HOPS_PER_CLIENT = 33; // 模拟 264KB / 8KB 的分块调用次数
     constexpr int THREAD_POOL_SIZE = 16;
+
+    // -------------------------------------------------------------
+    // 场景 A：跨池调度效率测试
+    // -------------------------------------------------------------
+    {
+        std::cout << "Running Scenario A: PingPong test...\n\n";
+        constexpr int SCHEDULE_COUNT = 500000;
+
+        auto t0 = std::chrono::steady_clock::now();
+
+        TestedPool tp1(14);
+        TestedPool tp2(2);
+        syncWait(bench::pingpongTest(tp1, tp2, SCHEDULE_COUNT));
+
+        auto   t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+
+        bench::printReport("PingPong test", elapsed);
+    }
 
     std::cout << "Initializing ThreadPool with " << THREAD_POOL_SIZE << " workers...\n";
     TestedPool tp(THREAD_POOL_SIZE);
 
     // -------------------------------------------------------------
-    // 场景 A：5000 并发突发测试（模拟全量并发请求到达时的车踩车现象）
+    // 场景 B：5000 并发突发测试（模拟全量并发请求到达时的车踩车现象）
     // -------------------------------------------------------------
     {
-        std::cout << "Running Scenario A: 5000 Concurrent Coroutines Contention Bench...\n";
+        std::cout << "Running Scenario B: 5000 Concurrent Coroutines Contention Bench...\n";
         coro::AsyncScope scope;
 
         auto t0 = std::chrono::steady_clock::now();
@@ -152,10 +190,10 @@ int main() {
     }
 
     // -------------------------------------------------------------
-    // 场景 B：持续吞吐压测（单生产者连续推送 20 万次调度）
+    // 场景 C：持续吞吐压测（单生产者连续推送 20 万次调度）
     // -------------------------------------------------------------
     {
-        std::cout << "Running Scenario B: Single Producer Sequential Injection (200k ops)...\n";
+        std::cout << "Running Scenario C: Single Producer Sequential Injection (200k ops)...\n";
         constexpr int INJECT_COUNT = 200000;
 
         auto t0 = std::chrono::steady_clock::now();

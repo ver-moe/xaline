@@ -1,7 +1,9 @@
 #include "coroutine/AsyncScope.h"
+#include "coroutine/AsyncSemaphore.h"
 #include "coroutine/File.h"
 #include "coroutine/StaticThreadPool.h"
 #include "coroutine/SyncWait.h"
+#include "coroutine/Traits.h"
 #include "coroutine/WhenAll.h"
 #include "macros.h"
 #include "coroutine/AsyncMutex.h"
@@ -16,19 +18,18 @@
 #include <string>
 #include <array>
 #include <filesystem>
-#include <thread>
 
 using namespace xaline;
 namespace fs = std::filesystem;
 
-using ThreadPool =                   //
-    sapphire::coro::StaticThreadPool //
-    // coro::MultiLaneThreadPool //
+using ThreadPool =            //
+    coro::MultiLaneThreadPool //
     ;
 
 // 模拟全局缓存状态
 coro::AsyncMutex                                                    cacheMutex;
 std::map<std::string, std::shared_ptr<coro::AsyncManualResetEvent>> downloadEvents;
+coro::AsyncSemaphore                                                semaphore{128 * 2};
 
 // 边缘代理核心处理
 coro::Task<void> handleProxy(coro::IoContext &ctx, ThreadPool &tp, net::Socket clientSocket) {
@@ -41,6 +42,8 @@ coro::Task<void> handleProxy(coro::IoContext &ctx, ThreadPool &tp, net::Socket c
 
         auto filePath = fs::temp_directory_path() / "xaline" / "cache_test.bin";
         auto filePathStr = filePath.string();
+
+        auto sem = co_await semaphore.acquire();
 
         std::shared_ptr<coro::AsyncManualResetEvent> waitEvent;
 
@@ -66,7 +69,6 @@ coro::Task<void> handleProxy(coro::IoContext &ctx, ThreadPool &tp, net::Socket c
                     needDownload = false;
                 }
             }
-            // co_await ctx.yield();
         }
         co_await tp.schedule();
 
@@ -124,7 +126,6 @@ coro::Task<void> handleProxy(coro::IoContext &ctx, ThreadPool &tp, net::Socket c
 
         // 缓存命中或等待完毕，从本地读取
         CO_ASSIGN(auto file, coro::ReadOnlyFile::open(ctx, filePath));
-        // CO_CHECK(co_await clientSocket.transmitFile(file));
         std::array<char, 8192> fileBuf;
         size_t                 bytesRead;
         size_t                 offset = 0;
@@ -171,10 +172,20 @@ coro::Task<void> server(coro::IoContext &ctx, ThreadPool &tp) {
     coro::AsyncScope aScope;
 
     net::NetResult<net::Socket> listenSocket = net::Socket::createTCPv4(ctx);
-    (void)listenSocket->bind(*net::IPv4Endpoint::fromString("0.0.0.0:8080"));
-    (void)listenSocket->listen();
+    if (auto _xaline_co_try_block = [&]() -> coro::Task<net::NetResult<void>> {
+            CO_CHECK(listenSocket->bind(*net::IPv4Endpoint::fromString("0.0.0.0:8080")));
+            CO_CHECK(listenSocket->listen());
+            co_return {};
+        };
+        true)
+        switch (auto task = _xaline_co_try_block(); 0)
+        case 0:
+            if (net::NetResult<void> &result = co_await task; result.hasError()) [[unlikely]] { //
+                std::cout << std::format("Server Error: {}\n", result.error().message());
+                co_return;
+            }
 
-    for (size_t i = 0; i < 256; ++i) { aScope.spawn(acceptLoop(ctx, tp, *listenSocket, aScope)); }
+    for (size_t i = 0; i < 1; ++i) { aScope.spawn(acceptLoop(ctx, tp, *listenSocket, aScope)); }
 
     ctx.run();
 

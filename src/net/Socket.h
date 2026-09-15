@@ -41,6 +41,15 @@ namespace xaline::net {
             if (!SetFileCompletionNotificationModes((HANDLE)socketHandle.get(), flags))
                 return {unexpected, GetLastError(), "SetFileCompletionNotificationModes"};
 
+            if (socketType == SOCK_STREAM) {
+                BOOL      value = TRUE;
+                const int result = setsockopt(
+                    socketHandle.get(), SOL_SOCKET, SO_DONTLINGER, reinterpret_cast<const char *>(&value), sizeof(value)
+                );
+                if (result == SOCKET_ERROR)
+                    return {unexpected, WSAGetLastError(), "SetFileCompletionNotificationModes"};
+            }
+
             return socketHandle;
         }
 

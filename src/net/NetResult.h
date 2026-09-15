@@ -13,6 +13,7 @@ __attribute__((dllimport)) int __stdcall SetProcessPreferredUILanguages(
 );
 
 namespace xaline::net {
+
     class NetError {
         std::string     mMessage;
         std::error_code mCode;
