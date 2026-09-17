@@ -23,10 +23,13 @@
 #    define NOINLINE
 #endif
 
+extern "C" {
+
 typedef struct _RTL_SRWLOCK RTL_SRWLOCK;
 typedef RTL_SRWLOCK         SRWLOCK, *PSRWLOCK;
 
-extern "C" {
+typedef struct _SECURITY_ATTRIBUTES *LPSECURITY_ATTRIBUTES;
+
 __declspec(dllimport) void __stdcall WakeByAddressSingle(void *Address);
 __declspec(dllimport) void __stdcall WakeByAddressAll(void *Address);
 __declspec(dllimport) int __stdcall  WaitOnAddress(
@@ -39,6 +42,12 @@ __declspec(dllimport) void *__stdcall         GetCurrentThread();
 __declspec(dllimport) unsigned __int64 __stdcall
                            SetThreadAffinityMask(void *hThread, unsigned __int64 dwThreadAffinityMask);
 __declspec(dllimport) long SetThreadDescription(void *hThread, const wchar_t *lpThreadDescription);
+__declspec(dllimport) void *__stdcall
+CreateEventW(LPSECURITY_ATTRIBUTES lpEventAttributes, int bManualReset, int bInitialState, const wchar_t *lpName);
+__declspec(dllimport) int __stdcall CloseHandle(void *hObject);
+__declspec(dllimport) int __stdcall SetEvent(void *hEvent);
+__declspec(dllimport) unsigned long __stdcall
+WaitForSingleObjectEx(void *hHandle, unsigned long dwMilliseconds, int bAlertable);
 }
 
 namespace mystd {
@@ -70,54 +79,21 @@ namespace mystd {
 
 namespace xaline::coro {
 
-    template <typename T>
-    class WindowsFutexAtomic : protected std::atomic<T> {
-        static_assert(
-            sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8,
-            "WaitOnAddress only supports 1, 2, 4, or 8 byte types"
-        );
-
-        using Base = std::atomic<T>;
+    class AutoResetEvent {
+        void *mEvent{nullptr};
 
     public:
-        explicit WindowsFutexAtomic(T init = T{}) noexcept : Base(init) {}
+        AutoResetEvent() { mEvent = CreateEventW(nullptr, 0, 0, nullptr); }
 
-        using Base::load;
-        using Base::store;
-        using Base::exchange;
-        // using Base::fetch_add;
-
-        // 对应 MSVC: _Atomic_storage::wait
-        void wait(T expected, std::memory_order order = std::memory_order_seq_cst) noexcept {
-#if defined(_WIN32)
-            if (Base::load(order) == expected) {
-                // 对应 MSVC: _Atomic_wait_direct
-                while (Base::load(std::memory_order_relaxed) == expected) {
-                    WaitOnAddress(static_cast<volatile void *>(this), &expected, sizeof(T), 0xffffffff);
-                }
-            }
-#else
-            val_.wait(expected, order);
-#endif
+        ~AutoResetEvent() noexcept {
+            if (mEvent) CloseHandle(mEvent);
         }
 
-        // 对应 MSVC: __std_atomic_notify_one_direct
-        void notify_one() noexcept {
-#if defined(_WIN32)
-            WakeByAddressSingle(static_cast<void *>(this));
-#else
-            val_.notify_one();
-#endif
-        }
+        AutoResetEvent &operator=(const AutoResetEvent &) = delete;
 
-        // 对应 MSVC: __std_atomic_notify_all_direct
-        void notify_all() noexcept {
-#if defined(_WIN32)
-            WakeByAddressAll(static_cast<void *>(this));
-#else
-            val_.notify_all();
-#endif
-        }
+        void set() noexcept { SetEvent(mEvent); }
+
+        void wait() noexcept { WaitForSingleObjectEx(mEvent, 0xffffffff, 0); }
     };
 
     class alignas(64) SegmentedLaneBase {
@@ -128,6 +104,8 @@ namespace xaline::coro {
             std::coroutine_handle<> data[BLOCK_CAPACITY];
             Block                  *next{nullptr};
         };
+
+        enum class WorkerWaitState : char { Running = 0, PendingWait, Waiting };
 
     protected:
         alignas(64) mystd::mutex mMutex;
@@ -143,6 +121,10 @@ namespace xaline::coro {
         alignas(64) std::coroutine_handle<> mRunNext{};
 
         alignas(64) std::atomic<size_t> mSizeApprox{0};
+
+    public:
+        alignas(64) AutoResetEvent mWorkerWait;
+        std::atomic<WorkerWaitState> mWorkerState;
     };
 
     template <
@@ -343,12 +325,8 @@ namespace xaline::coro {
             }
         };
 
-        enum class WorkerWaitState : char { Running = 0, PendingWait, Waiting };
-
         struct alignas(CACHE_LINE) WorkerContext {
-            FastRand                            mPRNG;
-            WindowsFutexAtomic<WorkerWaitState> mWorkerWaitState{};
-
+            FastRand                                mPRNG;
             size_t                                  mLocalBatchEndIdx = 0;
             std::array<std::coroutine_handle<>, 16> mLocalBatch;
 
@@ -377,10 +355,7 @@ namespace xaline::coro {
 
         ~MultiLaneThreadPool() {
             mDone.store(true, std::memory_order_release);
-            for (auto &workerCtx : mWorkers) {
-                workerCtx.mWorkerWaitState.store(WorkerWaitState::Running, std::memory_order_relaxed);
-                workerCtx.mWorkerWaitState.notify_one();
-            }
+            for (auto &lane : mLanes) lane.mWorkerWait.set();
             for (auto &t : mThreads) {
                 if (t.joinable()) t.join();
             }
@@ -403,22 +378,25 @@ namespace xaline::coro {
                     也就意味着当前线程还是原来的线程，那么schedule实际上不需要真正入队
                     只需要一个单独的run-next变量专门保存就能降低队列压力
                 */
-                if (!tLocalLane->pushRunNext(handle)) {
+                if (!tLocalLane->pushRunNext(handle)) [[unlikely]] {
                     uint32_t pick = tFastRand.nextBounded(mNumLanes);
-                    auto    &state = mWorkers[pick].mWorkerWaitState;
-                    if (state.exchange(WorkerWaitState::Running, std::memory_order_seq_cst)
-                        == WorkerWaitState::Waiting) {
-                        state.notify_one();
+                    auto    &lane = mLanes[pick];
+                    if (lane.mWorkerState.exchange(
+                            SegmentedLaneBase::WorkerWaitState::Running, std::memory_order_seq_cst
+                        )
+                        == SegmentedLaneBase::WorkerWaitState::Waiting) {
+                        lane.mWorkerWait.set();
                     }
                 }
                 return;
             }
             uint32_t pick = tFastRand.nextBounded(mNumLanes);
-            mLanes[pick].push(handle);
+            auto    &lane = mLanes[pick];
+            lane.push(handle);
 
-            auto &state = mWorkers[pick].mWorkerWaitState;
-            if (state.exchange(WorkerWaitState::Running, std::memory_order_seq_cst) == WorkerWaitState::Waiting) {
-                state.notify_one();
+            if (lane.mWorkerState.exchange(SegmentedLaneBase::WorkerWaitState::Running, std::memory_order_seq_cst)
+                == SegmentedLaneBase::WorkerWaitState::Waiting) {
+                lane.mWorkerWait.set();
             }
         }
 
@@ -498,19 +476,18 @@ namespace xaline::coro {
 
                 if (stealWork(workerId, ctx)) continue;
 
-                auto &state = ctx.mWorkerWaitState;
-                state.store(WorkerWaitState::PendingWait, std::memory_order_seq_cst);
+                auto &state = myLane.mWorkerState;
+                state.store(SegmentedLaneBase::WorkerWaitState::PendingWait, std::memory_order_seq_cst);
                 if (myLane.approxSize() > 0 || stealWork(workerId, ctx) || mDone.load(std::memory_order_seq_cst)) {
-                    state.store(WorkerWaitState::Running, std::memory_order_relaxed);
+                    state.store(SegmentedLaneBase::WorkerWaitState::Running, std::memory_order_relaxed);
                     continue;
                 }
-                state.store(WorkerWaitState::Waiting, std::memory_order_seq_cst);
+                state.store(SegmentedLaneBase::WorkerWaitState::Waiting, std::memory_order_seq_cst);
                 if (myLane.approxSize() > 0 || stealWork(workerId, ctx) || mDone.load(std::memory_order_seq_cst)) {
-                    state.store(WorkerWaitState::Running, std::memory_order_relaxed);
+                    state.store(SegmentedLaneBase::WorkerWaitState::Running, std::memory_order_relaxed);
                     continue;
                 }
-                state.wait(WorkerWaitState::Waiting, std::memory_order_relaxed);
-                state.store(WorkerWaitState::Running, std::memory_order_relaxed);
+                myLane.mWorkerWait.wait();
             }
         }
 

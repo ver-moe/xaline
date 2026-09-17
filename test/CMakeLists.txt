@@ -21,3 +21,6 @@ target_link_libraries(test-BenchPool PRIVATE xaline-common)
 
 add_executable(test-BenchPoolv2 BenchPoolv2.cpp)
 target_link_libraries(test-BenchPoolv2 PRIVATE xaline-common)
+
+add_executable(test-HALOtest HALOtest.cpp)
+target_link_libraries(test-HALOtest PRIVATE xaline-common  ws2_32)
