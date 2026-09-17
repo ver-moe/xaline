@@ -6,19 +6,14 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#if defined(_WIN32_WINNT) || defined(_WIN32)
-#    include <intrin.h>
-#    define CPU_PAUSE() _mm_pause()
-#elif defined(__GNUC__) || defined(__clang__)
-#    define CPU_PAUSE() __builtin_ia32_pause()
-#else
-#    define CPU_PAUSE() std::this_thread::yield()
-#endif
+#include "SpinUtil.h"
 
 #if defined(_MSC_VER)
 #    define NOINLINE __declspec(noinline)
@@ -42,7 +37,8 @@ __declspec(dllimport) unsigned char __stdcall TryAcquireSRWLockExclusive(PSRWLOC
 __declspec(dllimport) void __stdcall          ReleaseSRWLockExclusive(PSRWLOCK SRWLock);
 __declspec(dllimport) void *__stdcall         GetCurrentThread();
 __declspec(dllimport) unsigned __int64 __stdcall
-SetThreadAffinityMask(void *hThread, unsigned __int64 dwThreadAffinityMask);
+                           SetThreadAffinityMask(void *hThread, unsigned __int64 dwThreadAffinityMask);
+__declspec(dllimport) long SetThreadDescription(void *hThread, const wchar_t *lpThreadDescription);
 }
 
 namespace mystd {
@@ -75,34 +71,29 @@ namespace mystd {
 namespace xaline::coro {
 
     template <typename T>
-    class WindowsFutexAtomic {
+    class WindowsFutexAtomic : protected std::atomic<T> {
         static_assert(
             sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8,
             "WaitOnAddress only supports 1, 2, 4, or 8 byte types"
         );
 
-        alignas(sizeof(T)) std::atomic<T> mValue;
+        using Base = std::atomic<T>;
 
     public:
-        explicit WindowsFutexAtomic(T init = 0) noexcept : mValue(init) {}
+        explicit WindowsFutexAtomic(T init = T{}) noexcept : Base(init) {}
 
-        T load(std::memory_order order = std::memory_order_seq_cst) const noexcept { return mValue.load(order); }
-
-        void store(T desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
-            mValue.store(desired, order);
-        }
-
-        T fetch_add(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept {
-            return mValue.fetch_add(arg, order);
-        }
+        using Base::load;
+        using Base::store;
+        using Base::exchange;
+        // using Base::fetch_add;
 
         // 对应 MSVC: _Atomic_storage::wait
         void wait(T expected, std::memory_order order = std::memory_order_seq_cst) noexcept {
 #if defined(_WIN32)
-            if (mValue.load(order) == expected) {
+            if (Base::load(order) == expected) {
                 // 对应 MSVC: _Atomic_wait_direct
-                while (mValue.load(std::memory_order_relaxed) == expected) {
-                    WaitOnAddress(static_cast<volatile void *>(&mValue), &expected, sizeof(T), 0xffffffff);
+                while (Base::load(std::memory_order_relaxed) == expected) {
+                    WaitOnAddress(static_cast<volatile void *>(this), &expected, sizeof(T), 0xffffffff);
                 }
             }
 #else
@@ -113,7 +104,7 @@ namespace xaline::coro {
         // 对应 MSVC: __std_atomic_notify_one_direct
         void notify_one() noexcept {
 #if defined(_WIN32)
-            WakeByAddressSingle(static_cast<void *>(&mValue));
+            WakeByAddressSingle(static_cast<void *>(this));
 #else
             val_.notify_one();
 #endif
@@ -122,7 +113,7 @@ namespace xaline::coro {
         // 对应 MSVC: __std_atomic_notify_all_direct
         void notify_all() noexcept {
 #if defined(_WIN32)
-            WakeByAddressAll(static_cast<void *>(&mValue));
+            WakeByAddressAll(static_cast<void *>(this));
 #else
             val_.notify_all();
 #endif
@@ -148,6 +139,8 @@ namespace xaline::coro {
         size_t mHeadOffset{0};
         size_t mTailOffset{0};
         size_t mFreeBlockCount{0};
+
+        alignas(64) std::coroutine_handle<> mRunNext{};
 
         alignas(64) std::atomic<size_t> mSizeApprox{0};
     };
@@ -179,6 +172,17 @@ namespace xaline::coro {
         }
 
         SegmentedLane &operator=(const SegmentedLane &) = delete;
+
+        bool pushRunNext(std::coroutine_handle<> h) {
+            if (!mRunNext) [[likely]] {
+                mRunNext = h;
+                return true;
+            }
+            push(h);
+            return false;
+        }
+
+        std::coroutine_handle<> popRunNext() noexcept { return std::exchange(mRunNext, nullptr); }
 
         void push(std::coroutine_handle<> h) {
             std::lock_guard lock(mMutex);
@@ -339,8 +343,12 @@ namespace xaline::coro {
             }
         };
 
+        enum class WorkerWaitState : char { Running = 0, PendingWait, Waiting };
+
         struct alignas(CACHE_LINE) WorkerContext {
-            FastRand                                mPRNG;
+            FastRand                            mPRNG;
+            WindowsFutexAtomic<WorkerWaitState> mWorkerWaitState{};
+
             size_t                                  mLocalBatchEndIdx = 0;
             std::array<std::coroutine_handle<>, 16> mLocalBatch;
 
@@ -359,7 +367,9 @@ namespace xaline::coro {
                 size_t uniqueId = sWorkerThreadUniqueId.fetch_add(1, std::memory_order_relaxed);
                 mThreads.emplace_back([this, i, uniqueId, threadCount, useThreadAffinity] {
                     unsigned __int64 mask = 1 << ((uniqueId % threadCount) % 64);
-                    if (useThreadAffinity) SetThreadAffinityMask(GetCurrentThread(), mask);
+                    auto             hThread = GetCurrentThread();
+                    if (useThreadAffinity) SetThreadAffinityMask(hThread, mask);
+                    SetThreadDescription(hThread, std::format(L"MultiLaneThreadPool - {} - {}", uniqueId, i).c_str());
                     workerLoop(i);
                 });
             }
@@ -367,8 +377,10 @@ namespace xaline::coro {
 
         ~MultiLaneThreadPool() {
             mDone.store(true, std::memory_order_release);
-            mWakeCounter.fetch_add(1, std::memory_order_release);
-            mWakeCounter.notify_all();
+            for (auto &workerCtx : mWorkers) {
+                workerCtx.mWorkerWaitState.store(WorkerWaitState::Running, std::memory_order_relaxed);
+                workerCtx.mWorkerWaitState.notify_one();
+            }
             for (auto &t : mThreads) {
                 if (t.joinable()) t.join();
             }
@@ -376,10 +388,38 @@ namespace xaline::coro {
 
         inline static thread_local FastRand tFastRand{};
 
+        inline static thread_local SegmentedLane<> *tLocalLane = nullptr;
+
         void submit(std::coroutine_handle<> handle) {
+            if (tLocalLane) [[unlikely]] {
+                /*
+                    有时一个异步 io 接口会直接成功返回，这意味着此次调用没有把协程调度到io线程上
+                    ```cpp
+                    co_await tp.schedule();
+                    // ...
+                    co_await socket.send(...);
+                    co_await tp.schedule();
+                    ```
+                    也就意味着当前线程还是原来的线程，那么schedule实际上不需要真正入队
+                    只需要一个单独的run-next变量专门保存就能降低队列压力
+                */
+                if (!tLocalLane->pushRunNext(handle)) {
+                    uint32_t pick = tFastRand.nextBounded(mNumLanes);
+                    auto    &state = mWorkers[pick].mWorkerWaitState;
+                    if (state.exchange(WorkerWaitState::Running, std::memory_order_seq_cst)
+                        == WorkerWaitState::Waiting) {
+                        state.notify_one();
+                    }
+                }
+                return;
+            }
             uint32_t pick = tFastRand.nextBounded(mNumLanes);
             mLanes[pick].push(handle);
-            notifyOneWorker();
+
+            auto &state = mWorkers[pick].mWorkerWaitState;
+            if (state.exchange(WorkerWaitState::Running, std::memory_order_seq_cst) == WorkerWaitState::Waiting) {
+                state.notify_one();
+            }
         }
 
         struct [[nodiscard]] ScheduleAwaiter {
@@ -393,14 +433,6 @@ namespace xaline::coro {
         ScheduleAwaiter schedule() noexcept { return ScheduleAwaiter{*this}; }
 
     private:
-        void notifyOneWorker() noexcept {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (mSleepingCount.load(std::memory_order_relaxed) > 0) {
-                mWakeCounter.fetch_add(1, std::memory_order_release);
-                mWakeCounter.notify_one();
-            }
-        }
-
         // Power of Two Choices (双选优)
         bool stealWork(size_t selfId, WorkerContext &ctx) {
             const size_t n = mNumLanes;
@@ -428,10 +460,17 @@ namespace xaline::coro {
         void workerLoop(size_t workerId) {
             WorkerContext   &ctx = mWorkers[workerId];
             SegmentedLane<> &myLane = mLanes[workerId];
+            tLocalLane = &myLane;
 
             std::coroutine_handle<> handle{};
 
             while (!mDone.load(std::memory_order_acquire)) {
+                handle = myLane.popRunNext();
+                if (handle) {
+                    handle.resume();
+                    continue;
+                }
+
                 handle = myLane.pop();
                 if (handle) {
                     handle.resume();
@@ -446,34 +485,32 @@ namespace xaline::coro {
                     continue;
                 }
 
-                // bool             found = false;
-                // constexpr size_t SPIN_LIMITS = 128;
-                // for (size_t spin = 0; spin < SPIN_LIMITS; ++spin) {
-                //     CPU_PAUSE();
-                //     CPU_PAUSE();
-                //     if (myLane.approxSize() > 0) {
-                //         found = true;
-                //         break;
-                //     }
-                // }
-                // if (found) continue;
-
-                uint32_t epoch = mWakeCounter.load(std::memory_order_relaxed);
-                mSleepingCount.fetch_add(1, std::memory_order_seq_cst);
-
-                bool hasAnyWork = false;
-                for (const auto &lane : mLanes) {
-                    if (lane.approxSize() > 0) {
-                        hasAnyWork = true;
+                bool               found = false;
+                constexpr uint32_t SPIN_LIMITS = 48;
+                for (uint32_t spin = 0; spin < SPIN_LIMITS; ++spin) {
+                    for (uint32_t i = 0; i < 4 * ((spin >> 2) + 1); ++i) { CPU_PAUSE(); }
+                    if (myLane.approxSize() > 0) {
+                        found = true;
                         break;
                     }
                 }
-                if (hasAnyWork || mDone.load(std::memory_order_seq_cst)) {
-                    mSleepingCount.fetch_sub(1, std::memory_order_relaxed);
+                if (found) continue;
+
+                if (stealWork(workerId, ctx)) continue;
+
+                auto &state = ctx.mWorkerWaitState;
+                state.store(WorkerWaitState::PendingWait, std::memory_order_seq_cst);
+                if (myLane.approxSize() > 0 || stealWork(workerId, ctx) || mDone.load(std::memory_order_seq_cst)) {
+                    state.store(WorkerWaitState::Running, std::memory_order_relaxed);
                     continue;
                 }
-                mWakeCounter.wait(epoch, std::memory_order_relaxed);
-                mSleepingCount.fetch_sub(1, std::memory_order_relaxed);
+                state.store(WorkerWaitState::Waiting, std::memory_order_seq_cst);
+                if (myLane.approxSize() > 0 || stealWork(workerId, ctx) || mDone.load(std::memory_order_seq_cst)) {
+                    state.store(WorkerWaitState::Running, std::memory_order_relaxed);
+                    continue;
+                }
+                state.wait(WorkerWaitState::Waiting, std::memory_order_relaxed);
+                state.store(WorkerWaitState::Running, std::memory_order_relaxed);
             }
         }
 
@@ -483,8 +520,6 @@ namespace xaline::coro {
         std::vector<std::jthread>    mThreads;
 
         alignas(CACHE_LINE) std::atomic<bool> mDone{false};
-        alignas(CACHE_LINE) WindowsFutexAtomic<uint32_t> mWakeCounter{0};
-        alignas(CACHE_LINE) std::atomic<size_t> mSleepingCount{0};
     };
 
 } // namespace xaline::coro

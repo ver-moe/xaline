@@ -3,7 +3,6 @@
 #include "coroutine/File.h"
 #include "coroutine/StaticThreadPool.h"
 #include "coroutine/SyncWait.h"
-#include "coroutine/Traits.h"
 #include "coroutine/WhenAll.h"
 #include "macros.h"
 #include "coroutine/AsyncMutex.h"
@@ -126,9 +125,9 @@ coro::Task<void> handleProxy(coro::IoContext &ctx, ThreadPool &tp, net::Socket c
 
         // 缓存命中或等待完毕，从本地读取
         CO_ASSIGN(auto file, coro::ReadOnlyFile::open(ctx, filePath));
-        std::array<char, 8192> fileBuf;
-        size_t                 bytesRead;
-        size_t                 offset = 0;
+        std::array<char, 8192 * 4> fileBuf;
+        size_t                     bytesRead;
+        size_t                     offset = 0;
         do {
             CO_ASSIGN(bytesRead, co_await file.read(offset, fileBuf));
             co_await tp.schedule();
@@ -172,28 +171,37 @@ coro::Task<void> server(coro::IoContext &ctx, ThreadPool &tp) {
     coro::AsyncScope aScope;
 
     net::NetResult<net::Socket> listenSocket = net::Socket::createTCPv4(ctx);
-    if (auto _xaline_co_try_block = [&]() -> coro::Task<net::NetResult<void>> {
-            CO_CHECK(listenSocket->bind(*net::IPv4Endpoint::fromString("0.0.0.0:8080")));
-            CO_CHECK(listenSocket->listen());
-            co_return {};
-        };
-        true)
-        switch (auto task = _xaline_co_try_block(); 0)
-        case 0:
-            if (net::NetResult<void> &result = co_await task; result.hasError()) [[unlikely]] { //
-                std::cout << std::format("Server Error: {}\n", result.error().message());
-                co_return;
-            }
+    CO_TRY->coro::Task<net::NetResult<void>> {
+        CO_CHECK(listenSocket->bind(*net::IPv4Endpoint::fromString("0.0.0.0:8080")));
+        CO_CHECK(listenSocket->listen());
+        co_return {};
+    }
+    CO_CATCH(result) { //
+        std::cout << std::format("Server Error: {}\n", result.error().message());
+        co_return;
+    }
 
     for (size_t i = 0; i < 1; ++i) { aScope.spawn(acceptLoop(ctx, tp, *listenSocket, aScope)); }
 
     ctx.run();
-
+    std::cout << std::format("Server closing...\n");
     co_await aScope.join();
     co_return;
 }
 
+coro::IoContext *gIoCtx;
+BOOL WINAPI      ConsoleHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT: exit(0); return TRUE;
+    default: return FALSE;
+    }
+}
+
 int main() {
+    SetConsoleCtrlHandler(ConsoleHandler, TRUE);
+
     using namespace std::chrono_literals;
     auto ctx = coro::IoContext::create();
     if (!ctx) {
@@ -201,7 +209,10 @@ int main() {
         return 1;
     }
 
+    gIoCtx = &*ctx;
+
     ThreadPool threadPool{};
 
     coro::syncWait(coro::whenAll(server(*ctx, threadPool)));
+    std::cout << std::format("Server closed\n");
 }

@@ -14,7 +14,9 @@ namespace xaline::coro {
         static Expected<File, std::error_code> open(
             IoContext                   &ctx,
             const std::filesystem::path &path,
-            FileCreationDisposition      creationDisposition = FileCreationDisposition::OpenOrCreate,
+            FileCreationDisposition      creationDisposition = hasFileMode(Access, FileAccessMode::Write)
+                                                                 ? FileCreationDisposition::OpenOrCreate
+                                                                 : FileCreationDisposition::OpenExisting,
             FileShareMode                shareMode = hasFileMode(Access, FileAccessMode::Write) ? FileShareMode::None
                                                                                                 : FileShareMode::Read,
             FileBufferingMode            bufferingMode = FileBufferingMode::Default

@@ -18,3 +18,6 @@ target_link_libraries(test-ExpectedTest PRIVATE xaline-common)
 
 add_executable(test-BenchPool BenchPool.cpp)
 target_link_libraries(test-BenchPool PRIVATE xaline-common)
+
+add_executable(test-BenchPoolv2 BenchPoolv2.cpp)
+target_link_libraries(test-BenchPoolv2 PRIVATE xaline-common)

@@ -46,6 +46,15 @@ else()
     )
 endif()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(xaline-common INTERFACE
+        -gcodeview
+    )
+    target_link_options(xaline-common INTERFACE
+        -Wl,--pdb=
+    )
+endif()
+
 target_link_libraries(xaline-common INTERFACE $<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>)
 
 target_include_directories(xaline-common INTERFACE

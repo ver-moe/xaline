@@ -36,7 +36,7 @@ namespace xaline::coro {
             if (hasFileMode(shareMode, FileShareMode::Write)) dwShareMode |= FILE_SHARE_WRITE;
             if (hasFileMode(shareMode, FileShareMode::Delete)) dwShareMode |= FILE_SHARE_DELETE;
 
-            DWORD dwCreationDisposition = OPEN_EXISTING;
+            DWORD dwCreationDisposition = 0;
             switch (creationDisposition) {
             case FileCreationDisposition::OpenExisting: dwCreationDisposition = OPEN_EXISTING; break;
             case FileCreationDisposition::CreateAlways: dwCreationDisposition = CREATE_ALWAYS; break;
@@ -47,10 +47,10 @@ namespace xaline::coro {
             }
 
             DWORD dwFlags = FILE_FLAG_OVERLAPPED;
-            if (hasFileMode(bufferingMode, FileBufferingMode::Sequential)) dwShareMode |= FILE_FLAG_SEQUENTIAL_SCAN;
-            if (hasFileMode(bufferingMode, FileBufferingMode::Unbuffered)) dwShareMode |= FILE_FLAG_NO_BUFFERING;
-            if (hasFileMode(bufferingMode, FileBufferingMode::WriteThrough)) dwShareMode |= FILE_FLAG_WRITE_THROUGH;
-            if (hasFileMode(bufferingMode, FileBufferingMode::Temporary)) dwShareMode |= FILE_ATTRIBUTE_TEMPORARY;
+            if (hasFileMode(bufferingMode, FileBufferingMode::Sequential)) dwFlags |= FILE_FLAG_SEQUENTIAL_SCAN;
+            if (hasFileMode(bufferingMode, FileBufferingMode::Unbuffered)) dwFlags |= FILE_FLAG_NO_BUFFERING;
+            if (hasFileMode(bufferingMode, FileBufferingMode::WriteThrough)) dwFlags |= FILE_FLAG_WRITE_THROUGH;
+            if (hasFileMode(bufferingMode, FileBufferingMode::Temporary)) dwFlags |= FILE_ATTRIBUTE_TEMPORARY;
 
             win32::Handle h =
                 CreateFileW(path.c_str(), dwAccess, dwShareMode, nullptr, dwCreationDisposition, dwFlags, nullptr);
