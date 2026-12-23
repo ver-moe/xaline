@@ -1,0 +1,375 @@
+#include "runtime/TcpSocket.h"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+
+namespace xaline::runtime {
+
+void WinsockGuard::ensureInit() {
+#ifdef _WIN32
+    static std::once_flag flag;
+    std::call_once(flag, [] {
+        WSADATA wsa{};
+        int rc = WSAStartup(MAKEWORD(2, 2), &wsa);
+        if (rc != 0) {
+            throw std::runtime_error("WSAStartup failed");
+        }
+    });
+#endif
+}
+
+TcpSocket::TcpSocket(TcpSocket&& o) noexcept
+#ifdef _WIN32
+    : mSock(std::exchange(o.mSock, INVALID_SOCKET)),
+      mAcceptEx(std::exchange(o.mAcceptEx, nullptr)),
+      mGetAcceptExSockaddrs(std::exchange(o.mGetAcceptExSockaddrs, nullptr)),
+#else
+    :
+#endif
+      mIo(std::exchange(o.mIo, nullptr)),
+      mPeerIp(std::move(o.mPeerIp)),
+      mLocalPort(std::exchange(o.mLocalPort, 0)) {}
+
+TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
+    if (this != &o) {
+        close();
+#ifdef _WIN32
+        mSock = std::exchange(o.mSock, INVALID_SOCKET);
+        mAcceptEx = std::exchange(o.mAcceptEx, nullptr);
+        mGetAcceptExSockaddrs = std::exchange(o.mGetAcceptExSockaddrs, nullptr);
+#endif
+        mIo = std::exchange(o.mIo, nullptr);
+        mPeerIp = std::move(o.mPeerIp);
+        mLocalPort = std::exchange(o.mLocalPort, 0);
+    }
+    return *this;
+}
+
+void TcpSocket::close() noexcept {
+#ifdef _WIN32
+    if (mSock != INVALID_SOCKET) {
+        closesocket(mSock);
+        mSock = INVALID_SOCKET;
+    }
+#endif
+}
+
+void TcpSocket::cancelIo() noexcept {
+#ifdef _WIN32
+    if (mSock != INVALID_SOCKET) {
+        CancelIoEx(reinterpret_cast<HANDLE>(mSock), nullptr);
+    }
+#endif
+}
+
+int TcpSocket::openTcpV4(IoContext& io) {
+    WinsockGuard::ensureInit();
+    close();
+    mIo = &io;
+#ifdef _WIN32
+    mSock = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (mSock == INVALID_SOCKET) return WSAGetLastError();
+    if (!io.attach(reinterpret_cast<HANDLE>(mSock))) {
+        int err = static_cast<int>(GetLastError());
+        close();
+        return err;
+    }
+    SetFileCompletionNotificationModes(
+        reinterpret_cast<HANDLE>(mSock),
+        FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+    );
+    BOOL nodelay = TRUE;
+    setsockopt(mSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+int TcpSocket::listen(std::string_view bindHost, uint16_t port, int backlog) {
+    WinsockGuard::ensureInit();
+#ifdef _WIN32
+    if (mSock == INVALID_SOCKET || !mIo) return WSAEINVAL;
+
+    BOOL reuse = TRUE;
+    setsockopt(mSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "*") {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else {
+        std::string hostStr(bindHost);
+        if (inet_pton(AF_INET, hostStr.c_str(), &addr.sin_addr) != 1) {
+            return WSAEINVAL;
+        }
+    }
+
+    if (::bind(mSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+
+    sockaddr_in bound{};
+    int boundLen = sizeof(bound);
+    if (getsockname(mSock, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+        mLocalPort = ntohs(bound.sin_port);
+    } else {
+        mLocalPort = port;
+    }
+
+    if (::listen(mSock, backlog) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+
+    // Cache AcceptEx & GetAcceptExSockaddrs once on the listening socket
+    GUID acceptGuid = WSAID_ACCEPTEX;
+    DWORD bytes = 0;
+    if (WSAIoctl(mSock, SIO_GET_EXTENSION_FUNCTION_POINTER, &acceptGuid, sizeof(acceptGuid),
+                 &mAcceptEx, sizeof(mAcceptEx), &bytes, nullptr, nullptr) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+    GUID addrGuid = WSAID_GETACCEPTEXSOCKADDRS;
+    if (WSAIoctl(mSock, SIO_GET_EXTENSION_FUNCTION_POINTER, &addrGuid, sizeof(addrGuid),
+                 &mGetAcceptExSockaddrs, sizeof(mGetAcceptExSockaddrs), &bytes, nullptr, nullptr) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
+#ifdef _WIN32
+    if (!mIo || mSock == INVALID_SOCKET || !mAcceptEx) co_return WSAEINVAL;
+    int openErr = clientOut.openTcpV4(*mIo);
+    if (openErr != 0) co_return openErr;
+
+    constexpr DWORD kAddrLen = sizeof(sockaddr_in6) + 16;
+
+    struct AcceptAwaiter : IoOperation {
+        SOCKET listener;
+        SOCKET client;
+        LPFN_ACCEPTEX fnAcceptEx;
+        char addrBuf[kAddrLen * 2]{};
+
+        bool await_ready() const noexcept { return false; }
+
+        bool await_suspend(std::coroutine_handle<> h) noexcept {
+            continuation = h;
+            DWORD bytes = 0;
+            BOOL ok = fnAcceptEx(listener, client, addrBuf, 0, kAddrLen, kAddrLen, &bytes, this);
+            if (ok) {
+                errorCode = ERROR_SUCCESS;
+                return false;
+            }
+            int err = WSAGetLastError();
+            if (err == WSA_IO_PENDING) return true;
+            errorCode = static_cast<DWORD>(err);
+            return false;
+        }
+
+        int await_resume() const noexcept { return static_cast<int>(errorCode); }
+    };
+
+    AcceptAwaiter aw{};
+    aw.listener = mSock;
+    aw.client = clientOut.mSock;
+    aw.fnAcceptEx = mAcceptEx;
+
+    int err = co_await aw;
+    if (err != 0) {
+        clientOut.close();
+        co_return err;
+    }
+
+    if (setsockopt(clientOut.mSock, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+                   reinterpret_cast<const char*>(&mSock), sizeof(mSock)) == SOCKET_ERROR) {
+        int sockErr = WSAGetLastError();
+        clientOut.close();
+        co_return sockErr;
+    }
+
+    if (mGetAcceptExSockaddrs) {
+        sockaddr* localSa = nullptr;
+        sockaddr* remoteSa = nullptr;
+        INT localLen = 0;
+        INT remoteLen = 0;
+        mGetAcceptExSockaddrs(
+            aw.addrBuf, 0, kAddrLen, kAddrLen,
+            &localSa, &localLen, &remoteSa, &remoteLen
+        );
+        if (remoteSa && remoteSa->sa_family == AF_INET) {
+            char ipBuf[INET_ADDRSTRLEN]{};
+            auto* sin = reinterpret_cast<sockaddr_in*>(remoteSa);
+            if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+                clientOut.mPeerIp = ipBuf;
+            }
+        } else if (remoteSa && remoteSa->sa_family == AF_INET6) {
+            char ipBuf[INET6_ADDRSTRLEN]{};
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(remoteSa);
+            if (inet_ntop(AF_INET6, &sin6->sin6_addr, ipBuf, sizeof(ipBuf))) {
+                clientOut.mPeerIp = ipBuf;
+            }
+        }
+    }
+    co_return 0;
+#else
+    co_return -1;
+#endif
+}
+
+coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) {
+#ifdef _WIN32
+    if (!mIo || mSock == INVALID_SOCKET) co_return IoResult{0, WSAEINVAL};
+
+    struct RecvAwaiter : IoOperation {
+        SOCKET sock;
+        IoContext* io;
+        WSABUF wsaBuf;
+        int timeoutMs;
+        TimerHandle timer;
+
+        bool await_ready() const noexcept { return false; }
+
+        bool await_suspend(std::coroutine_handle<> h) {
+            continuation = h;
+            DWORD flags = 0;
+            int rc = WSARecv(sock, &wsaBuf, 1, &bytesTransferred, &flags, this, nullptr);
+            if (rc == 0) {
+                errorCode = ERROR_SUCCESS;
+                return false;
+            }
+            int err = WSAGetLastError();
+            if (err == WSA_IO_PENDING) {
+                if (timeoutMs > 0 && io) {
+                    SOCKET s = sock;
+                    OVERLAPPED* ov = static_cast<OVERLAPPED*>(this);
+                    timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [s, ov]() {
+                        CancelIoEx(reinterpret_cast<HANDLE>(s), ov);
+                    });
+                }
+                return true;
+            }
+            errorCode = static_cast<DWORD>(err);
+            return false;
+        }
+
+        IoResult await_resume() noexcept {
+            timer.cancel();
+            return IoResult{bytesTransferred, static_cast<int>(errorCode)};
+        }
+    };
+
+    RecvAwaiter aw{};
+    aw.sock = mSock;
+    aw.io = mIo;
+    aw.wsaBuf.buf = static_cast<CHAR*>(buf);
+    aw.wsaBuf.len = static_cast<ULONG>(std::min<std::size_t>(len, 1u << 24));
+    aw.timeoutMs = timeoutMs;
+    co_return co_await aw;
+#else
+    co_return IoResult{0, -1};
+#endif
+}
+
+coro::Task<int> TcpSocket::sendAll(const void* buf, std::size_t len, int timeoutMs) {
+    co_return co_await sendvAll(buf, len, nullptr, 0, timeoutMs);
+}
+
+coro::Task<int> TcpSocket::sendvAll(
+    const void* buf1, std::size_t len1,
+    const void* buf2, std::size_t len2,
+    int timeoutMs
+) {
+#ifdef _WIN32
+    if (!mIo || mSock == INVALID_SOCKET) co_return WSAEINVAL;
+
+    const char* p1 = static_cast<const char*>(buf1);
+    const char* p2 = static_cast<const char*>(buf2);
+    std::size_t rem1 = len1;
+    std::size_t rem2 = len2;
+
+    while (rem1 > 0 || rem2 > 0) {
+        struct SendAwaiter : IoOperation {
+            SOCKET sock;
+            IoContext* io;
+            WSABUF bufs[2];
+            DWORD bufCount;
+            int timeoutMs;
+            TimerHandle timer;
+
+            bool await_ready() const noexcept { return false; }
+
+            bool await_suspend(std::coroutine_handle<> h) {
+                continuation = h;
+                int rc = WSASend(sock, bufs, bufCount, &bytesTransferred, 0, this, nullptr);
+                if (rc == 0) {
+                    errorCode = ERROR_SUCCESS;
+                    return false;
+                }
+                int err = WSAGetLastError();
+                if (err == WSA_IO_PENDING) {
+                    if (timeoutMs > 0 && io) {
+                        SOCKET s = sock;
+                        OVERLAPPED* ov = static_cast<OVERLAPPED*>(this);
+                        timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [s, ov]() {
+                            CancelIoEx(reinterpret_cast<HANDLE>(s), ov);
+                        });
+                    }
+                    return true;
+                }
+                errorCode = static_cast<DWORD>(err);
+                return false;
+            }
+
+            IoResult await_resume() noexcept {
+                timer.cancel();
+                return IoResult{bytesTransferred, static_cast<int>(errorCode)};
+            }
+        };
+
+        SendAwaiter aw{};
+        aw.sock = mSock;
+        aw.io = mIo;
+        aw.timeoutMs = timeoutMs;
+        aw.bufCount = 0;
+        if (rem1 > 0) {
+            aw.bufs[aw.bufCount].buf = const_cast<CHAR*>(p1);
+            aw.bufs[aw.bufCount].len = static_cast<ULONG>(std::min<std::size_t>(rem1, 1u << 24));
+            ++aw.bufCount;
+        }
+        if (rem2 > 0) {
+            aw.bufs[aw.bufCount].buf = const_cast<CHAR*>(p2);
+            aw.bufs[aw.bufCount].len = static_cast<ULONG>(std::min<std::size_t>(rem2, 1u << 24));
+            ++aw.bufCount;
+        }
+
+        IoResult res = co_await aw;
+        if (res.error != 0) co_return res.error;
+        if (res.bytes == 0) co_return WSAECONNRESET;
+
+        std::size_t sent = res.bytes;
+        if (rem1 > 0) {
+            std::size_t take = std::min(rem1, sent);
+            p1 += take;
+            rem1 -= take;
+            sent -= take;
+        }
+        if (sent > 0 && rem2 > 0) {
+            std::size_t take = std::min(rem2, sent);
+            p2 += take;
+            rem2 -= take;
+        }
+    }
+    co_return 0;
+#else
+    co_return -1;
+#endif
+}
+
+} // namespace xaline::runtime

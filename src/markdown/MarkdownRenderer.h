@@ -1,43 +1,40 @@
 #pragma once
 
+#include <cstddef>
+#include <list>
+#include <mutex>
 #include <string>
-#include "MarkdownASTVisitor.h"
+#include <string_view>
+#include <unordered_map>
 
 namespace xaline {
 
-    class MarkdownRenderer : public MarkdownASTVisitor<MarkdownRenderer> {
-        bool        mInRawHtml = false;
-        std::string mHtml;
+struct MarkdownOptions {
+    bool enableEmoji = true;
+    bool enableSub = true;
+    bool enableSup = true;
+    bool enableSpoiler = true;
+    std::size_t cacheCapacity = 256;
+};
 
-    public:
-        std::string render(std::string_view markdownText) {
-            visit(markdownText);
-            return std::move(mHtml);
-        }
+class MarkdownRenderer {
+    MarkdownOptions mOpts;
 
-        int enterBlock(MD_BLOCKTYPE type, void *detail);
-        int leaveBlock(MD_BLOCKTYPE type, void *detail);
-        int enterSpan(MD_SPANTYPE type, void *detail);
-        int leaveSpan(MD_SPANTYPE type, void *detail);
-        int text(MD_TEXTTYPE type, std::string_view text);
+    // Bounded thread-safe LRU cache to avoid re-parsing hot comments
+    mutable std::mutex mCacheMutex;
+    using LruEntry = std::pair<std::string, std::string>;
+    mutable std::list<LruEntry> mLruList;
+    mutable std::unordered_map<std::string, std::list<LruEntry>::iterator> mLruMap;
 
-        void appendEscapedText(std::string_view text) {
-            for (char c : text) {
-                switch (c) {
-                case '&': mHtml += "&amp;"; break;
-                case '<': mHtml += "&lt;"; break;
-                case '>': mHtml += "&gt;"; break;
-                case '"': mHtml += "&quot;"; break;
-                default: mHtml += c; break;
-                }
-            }
-        }
+public:
+    explicit MarkdownRenderer(MarkdownOptions opts = {}) : mOpts(opts) {}
 
-        static bool isSafeUrl(const MD_ATTRIBUTE &attr) {
-            std::string_view url{attr.text, attr.size};
-            // 只允许 http, https, mailto 开头，封杀 javascript: 和 data:
-            return url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:");
-        }
-    };
+    std::string render(std::string_view markdown) const;
+
+    static bool isSafeUrl(std::string_view url) noexcept;
+
+private:
+    std::string renderUncached(std::string_view markdown) const;
+};
 
 } // namespace xaline

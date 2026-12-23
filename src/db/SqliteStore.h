@@ -1,0 +1,205 @@
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <sqlite3.h>
+
+#include "db/Database.h"
+
+namespace xaline::db {
+
+class SqliteStore {
+    std::string mDbPath;
+    std::string mPrefix;
+    int mCacheKb;
+    bool mIsMemory = false;
+
+    struct PooledConn {
+        sqlite3* db = nullptr;
+        std::unordered_map<std::string, sqlite3_stmt*> stmtCache;
+        static constexpr std::size_t kMaxCachedStmts = 32;
+
+        ~PooledConn() { close(); }
+        operator sqlite3*() const noexcept { return db; }
+        void clearCache();
+        void close();
+        sqlite3_stmt* acquireStmt(const std::string& sql);
+    };
+
+    struct CachedStmt {
+        sqlite3_stmt* stmt = nullptr;
+        CachedStmt(PooledConn& c, const std::string& sql) : stmt(c.acquireStmt(sql)) {}
+        ~CachedStmt() {
+            if (stmt) {
+                sqlite3_reset(stmt);
+                sqlite3_clear_bindings(stmt);
+            }
+        }
+        CachedStmt(const CachedStmt&) = delete;
+        CachedStmt& operator=(const CachedStmt&) = delete;
+    };
+
+    // Writer connection (serialized via mWriteMutex)
+    PooledConn mWriteConn;
+    mutable std::mutex mWriteMutex;
+
+    // Pooled read connections for concurrent WAL reads (shares write conn if :memory:)
+    mutable std::mutex mReadPoolMutex;
+    std::condition_variable mReadPoolCv;
+    std::deque<PooledConn*> mReadPool;
+    std::vector<std::unique_ptr<PooledConn>> mAllReadConns;
+
+    // Cached known column names per table (for dynamic counter/oauth columns)
+    mutable std::mutex mSchemaMutex;
+    std::unordered_set<std::string> mCounterCols;
+    std::unordered_set<std::string> mUserCols;
+    bool mCounterUrlUnique = false;
+
+    struct ReadLease {
+        SqliteStore* store = nullptr;
+        PooledConn* conn = nullptr;
+        bool lockedWrite = false;
+
+        ReadLease(SqliteStore* s);
+        ~ReadLease();
+        ReadLease(const ReadLease&) = delete;
+        ReadLease& operator=(const ReadLease&) = delete;
+    };
+
+public:
+    SqliteStore(std::string dbPath, std::string tablePrefix = "wl_", int readerCount = 2, int cacheKb = 4096);
+    ~SqliteStore();
+
+    SqliteStore(const SqliteStore&) = delete;
+    SqliteStore& operator=(const SqliteStore&) = delete;
+
+    void init();
+    const std::string& tablePrefix() const noexcept { return mPrefix; }
+
+    // --- Comments ---
+    CommentPageResult listRootComments(
+        std::string_view url,
+        std::string_view viewerUserId,
+        bool isAdmin,
+        CommentSort sort,
+        int page,
+        int pageSize
+    );
+
+    std::vector<CommentRow> listRootCommentsByIds(
+        std::string_view url,
+        const std::vector<std::string>& ids,
+        std::string_view viewerUserId,
+        bool isAdmin
+    );
+
+    std::vector<CommentRow> listRepliesForRoots(
+        std::string_view url,
+        const std::vector<std::string>& rootIds,
+        std::string_view viewerUserId,
+        bool isAdmin
+    );
+
+    AnchorPageResult listAnchors(
+        std::string_view url,
+        std::string_view viewerUserId,
+        bool isAdmin,
+        int page,
+        int pageSize
+    );
+
+    std::vector<CommentRow> listRecentComments(int count, std::string_view viewerUserId);
+
+    AdminCommentPageResult listCommentsForAdmin(
+        std::string_view ownerMail,
+        std::string_view status,
+        std::string_view keyword,
+        int page,
+        int pageSize
+    );
+
+    int64_t countAllVisibleComments(std::string_view viewerUserId);
+    std::vector<int64_t> countCommentsByUrls(const std::vector<std::string>& urls, std::string_view viewerUserId);
+    std::vector<AuthorCount> countApprovedByAuthors(
+        const std::vector<std::string>& userIds,
+        const std::vector<std::string>& mails
+    );
+    std::vector<AuthorCount> topCommenters(int limit);
+    std::optional<CommentRow> findLatestCommentByMail(std::string_view mail);
+
+    std::optional<CommentRow> getCommentById(std::string_view id);
+    bool hasDuplicateComment(
+        std::string_view url,
+        std::string_view mail,
+        std::string_view nick,
+        std::string_view link,
+        std::string_view comment,
+        std::string_view anchor
+    );
+    bool hasRecentCommentFromIp(std::string_view ip, std::string_view sinceIso);
+
+    CommentRow addComment(const CommentRow& data);
+    std::optional<CommentRow> updateComment(std::string_view id, const CommentPatch& patch);
+    std::optional<CommentRow> adjustCommentLike(std::string_view id, int64_t delta);
+    void deleteCommentCascade(std::string_view id);
+
+    std::vector<CommentRow> listRssComments(
+        std::string_view path,
+        std::string_view email,
+        std::string_view userId,
+        int limit
+    );
+
+    // --- Counters ---
+    std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> getCounters(
+        const std::vector<std::string>& paths,
+        const std::vector<std::string>& types
+    );
+    std::optional<int64_t> changeCounter(
+        std::string_view path,
+        std::string_view type,
+        bool increment,
+        std::string_view updatedAtIso
+    );
+
+    // --- Users ---
+    std::optional<UserRow> getUserById(std::string_view id, bool excludeBanned = false);
+    std::optional<UserRow> getUserByEmail(std::string_view email);
+    std::optional<UserRow> getUserByOAuth(std::string_view provider, std::string_view profileId);
+    std::vector<UserRow> getUsersByIds(const std::vector<std::string>& ids);
+    UserPageResult listUsers(int page, int pageSize);
+    std::optional<UserRow> createUserAccount(const UserRow& user, bool replacePending);
+    std::optional<UserRow> updateUser(std::string_view id, const UserPatch& patch);
+    bool upgradeUserPasswordIfMatch(std::string_view id, std::string_view oldHash, std::string_view newHash);
+    void deleteUser(std::string_view id);
+    bool emailExistsForOtherUser(std::string_view email, std::string_view excludeUserId);
+
+    // --- Admin Database Export / Import / Update / Clear ---
+    std::string exportAllTablesJson(int64_t nowMs);
+    std::string importRowJson(std::string_view tableName, yyjson_val* obj);
+    std::string updateRowJson(std::string_view tableName, std::string_view objectId, yyjson_val* obj);
+    void clearTable(std::string_view tableName);
+
+private:
+    std::string tableName(std::string_view logical) const;
+    sqlite3* openConnection(bool readOnly);
+    void execSql(sqlite3* conn, const std::string& sql);
+    void refreshSchemaColumns();
+    void ensureCounterColumn(std::string_view col);
+    void ensureUserOAuthColumn(std::string_view col);
+    static CommentRow readCommentRow(sqlite3_stmt* stmt);
+    static UserRow readUserRow(sqlite3_stmt* stmt);
+    static yyjson_mut_val* stmtRowToJson(sqlite3_stmt* stmt, json::WriteDoc& doc);
+};
+
+} // namespace xaline::db

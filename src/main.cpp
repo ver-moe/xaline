@@ -1,7 +1,166 @@
-#include "App.h"
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <string_view>
 
-int main(int argc, char **argv) {
-    xaline::App app{argc, argv};
-    app.run();
-    return 1;
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include <mimalloc.h>
+
+#include "config/Config.h"
+#include "http/HttpServer.h"
+#include "runtime/IoContext.h"
+#include "runtime/ThreadPool.h"
+#include "util/Log.h"
+#include "util/StringUtil.h"
+#include "waline/WalineService.h"
+
+namespace {
+
+std::atomic<xaline::runtime::IoContext*> gIoCtx{nullptr};
+
+void requestShutdown() noexcept {
+    if (auto* io = gIoCtx.load(std::memory_order_acquire)) {
+        io->stop();
+    }
+}
+
+#ifdef _WIN32
+BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        requestShutdown();
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+void posixSignalHandler(int) {
+    requestShutdown();
+}
+#endif
+
+void printUsage() {
+    std::printf(
+        "xaline - Ultra-fast, ultra-low-footprint C++20 Waline server (protocol v1.45.0)\n\n"
+        "Usage: xaline [options]\n"
+        "  --host <addr>      Bind address (default: 0.0.0.0, env: HOST)\n"
+        "  --port <port>      Listen port (default: 8360, env: PORT)\n"
+        "  --db <path>        SQLite database path (default: ./waline.sqlite, env: SQLITE_PATH)\n"
+        "  --env <file>       Path to .env file (default: .env)\n"
+        "  --threads <n>      Worker thread count (env: XALINE_THREADS)\n"
+        "  --log-level <lvl>  debug|info|warn|error|silent (env: LOG_LEVEL)\n"
+        "  -h, --help         Show this help message\n"
+    );
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // Ensure mimalloc dynamic override is bound on Windows and purge unused OS pages promptly (VPS-friendly)
+    const int miVer = mi_version();
+    mi_option_set(mi_option_purge_delay, 100);
+
+    std::string envPath = ".env";
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help") {
+            printUsage();
+            return 0;
+        }
+        if (arg == "--env" && i + 1 < argc) {
+            envPath = argv[++i];
+        }
+    }
+
+    try {
+        xaline::Config cfg = xaline::Config::loadFromEnvironment(envPath);
+
+        for (int i = 1; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            if (arg == "--host" && i + 1 < argc) {
+                cfg.host = argv[++i];
+            } else if (arg == "--port" && i + 1 < argc) {
+                if (auto p = xaline::util::parseInt64(argv[++i]); p && *p >= 0 && *p <= 65535) {
+                    cfg.port = static_cast<uint16_t>(*p);
+                }
+            } else if (arg == "--db" && i + 1 < argc) {
+                cfg.sqlitePath = argv[++i];
+            } else if (arg == "--threads" && i + 1 < argc) {
+                if (auto n = xaline::util::parseInt64(argv[++i]); n && *n >= 1 && *n <= 128) {
+                    cfg.workerThreads = static_cast<int>(*n);
+                }
+            } else if (arg == "--log-level" && i + 1 < argc) {
+                cfg.logLevel = xaline::util::toLower(argv[++i]);
+            } else if (arg == "--env" && i + 1 < argc) {
+                ++i;
+            }
+        }
+
+        if (cfg.logLevel == "debug") xaline::log::setLevel(xaline::log::Level::Debug);
+        else if (cfg.logLevel == "warn") xaline::log::setLevel(xaline::log::Level::Warn);
+        else if (cfg.logLevel == "error") xaline::log::setLevel(xaline::log::Level::Error);
+        else if (cfg.logLevel == "silent") xaline::log::setLevel(xaline::log::Level::Silent);
+        else xaline::log::setLevel(xaline::log::Level::Info);
+
+        xaline::runtime::IoContext io;
+        if (!io.valid()) {
+            xaline::log::error("Failed to initialize IOCP event loop");
+            return 1;
+        }
+        gIoCtx.store(&io, std::memory_order_release);
+
+#ifdef _WIN32
+        SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
+        std::signal(SIGINT, posixSignalHandler);
+        std::signal(SIGTERM, posixSignalHandler);
+#endif
+
+        xaline::runtime::ThreadPool pool(cfg.workerThreads);
+        xaline::waline::WalineService waline(cfg, pool, io);
+
+        xaline::http::ServerOptions srvOpts;
+        srvOpts.bindHost = cfg.host;
+        srvOpts.port = cfg.port;
+        srvOpts.idleTimeoutSec = cfg.httpIdleTimeoutSec;
+        srvOpts.readTimeoutSec = cfg.httpReadTimeoutSec;
+        srvOpts.maxBodyBytes = cfg.maxBodyBytes;
+        srvOpts.trustProxy = cfg.trustProxy;
+
+        xaline::http::HttpServer server(
+            io, srvOpts,
+            [&waline](const xaline::http::Request& req) -> xaline::coro::Task<xaline::http::Response> {
+                co_return co_await waline.handleRequest(req);
+            }
+        );
+
+        int err = server.start();
+        if (err != 0) {
+            xaline::log::error("Failed to listen on {}:{} (error={})", cfg.host, cfg.port, err);
+            return 1;
+        }
+
+        xaline::log::info(
+            "xaline listening on http://{}:{} | db={} | workers={} | readers={} | cache={}KiB | mimalloc={}",
+            cfg.host, server.boundPort(), cfg.sqlitePath,
+            cfg.workerThreads, cfg.dbReaders, cfg.sqliteCacheKb, miVer
+        );
+
+        io.run();
+
+        xaline::log::info("Shutting down xaline gracefully...");
+        server.stop();
+        pool.waitIdle();
+        pool.shutdown();
+        gIoCtx.store(nullptr, std::memory_order_release);
+        return 0;
+    } catch (const std::exception& ex) {
+        xaline::log::error("Fatal error: {}", ex.what());
+        return 1;
+    }
 }

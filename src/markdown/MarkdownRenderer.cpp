@@ -1,136 +1,562 @@
-#include "MarkdownRenderer.h"
+#include "markdown/MarkdownRenderer.h"
 
-int xaline::MarkdownRenderer::enterBlock(MD_BLOCKTYPE type, void *detail) {
-    switch (type) {
-    default: break;
-    case MD_BLOCKTYPE::MD_BLOCK_DOC: break;
-    case MD_BLOCKTYPE::MD_BLOCK_QUOTE: mHtml += "<blockquote>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_UL: mHtml += "<ul>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_OL: mHtml += "<ol>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_LI: mHtml += "<li>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_HR: mHtml += "<hr>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_H:
-        switch (static_cast<MD_BLOCK_H_DETAIL *>(detail)->level) {
+#include <algorithm>
+#include <cctype>
+#include <unordered_map>
+
+#include <md4c.h>
+
+#include "util/StringUtil.h"
+
+namespace xaline {
+
+namespace {
+
+const std::unordered_map<std::string_view, std::string_view>& getEmojiMap() {
+    static const std::unordered_map<std::string_view, std::string_view> kEmoji = {
+        {"smile", "😄"}, {"grinning", "😀"}, {"joy", "😂"}, {"rofl", "🤣"}, {"wink", "😉"},
+        {"blush", "😊"}, {"heart_eyes", "😍"}, {"kissing_heart", "😘"}, {"thinking", "🤔"},
+        {"sunglasses", "😎"}, {"cry", "😢"}, {"sob", "😭"}, {"angry", "😠"}, {"rage", "😡"},
+        {"scream", "😱"}, {"sweat_smile", "😅"}, {"flushed", "😳"}, {"sleeping", "😴"},
+        {"wave", "👋"}, {"ok_hand", "👌"}, {"+1", "👍"}, {"thumbsup", "👍"}, {"-1", "👎"},
+        {"thumbsdown", "👎"}, {"clap", "👏"}, {"pray", "🙏"}, {"muscle", "💪"}, {"fire", "🔥"},
+        {"sparkles", "✨"}, {"star", "⭐"}, {"heart", "❤️"}, {"broken_heart", "💔"},
+        {"100", "💯"}, {"tada", "🎉"}, {"rocket", "🚀"}, {"eyes", "👀"}, {"check", "✅"},
+        {"white_check_mark", "✅"}, {"x", "❌"}, {"warning", "⚠️"}, {"bulb", "💡"},
+        {"bug", "🐛"}, {"memo", "📝"}, {"book", "📖"}, {"coffee", "☕"}, {"beer", "🍺"},
+        {"dog", "🐶"}, {"cat", "🐱"}, {"poop", "💩"}, {"ghost", "👻"}, {"skull", "💀"},
+        {"alien", "👽"}, {"robot", "🤖"}, {"crown", "👑"}, {"gem", "💎"}, {"gift", "🎁"},
+    };
+    return kEmoji;
+}
+
+void appendHtmlEscaped(std::string& out, std::string_view s) {
+    for (char c : s) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        default: out.push_back(c); break;
+        }
+    }
+}
+
+void appendAttrSafe(std::string& out, const MD_ATTRIBUTE& attr) {
+    if (!attr.text || attr.size == 0) return;
+    appendHtmlEscaped(out, std::string_view(attr.text, attr.size));
+}
+
+constexpr std::string_view kSubOpen = "\xEE\x80\x80";  // U+E000
+constexpr std::string_view kSubClose = "\xEE\x80\x81"; // U+E001
+
+// Preserve single ~sub~ before md4c parses ~ as GFM strikethrough, while leaving ~~del~~ & code untouched.
+std::string protectSubscriptTokens(std::string_view md) {
+    if (md.find('~') == std::string_view::npos) return {};
+    std::string out;
+    out.reserve(md.size() + 16);
+    const std::size_t n = md.size();
+    bool inInlineCode = false;
+    std::size_t codeTickLen = 0;
+
+    for (std::size_t i = 0; i < n; ) {
+        if (md[i] == '`') {
+            std::size_t j = i;
+            while (j < n && md[j] == '`') ++j;
+            std::size_t len = j - i;
+            if (!inInlineCode) {
+                inInlineCode = true;
+                codeTickLen = len;
+            } else if (len == codeTickLen) {
+                inInlineCode = false;
+                codeTickLen = 0;
+            }
+            out.append(md.substr(i, len));
+            i = j;
+            continue;
+        }
+        if (!inInlineCode && md[i] == '~') {
+            if (i + 1 < n && md[i + 1] == '~') {
+                // Leave ~~ or ~~~ (strikethrough / fenced code) untouched
+                while (i < n && md[i] == '~') out.push_back(md[i++]);
+                continue;
+            }
+            // Single '~': check if closed by another single '~' with no space/newline
+            if (i + 2 < n && !std::isspace(static_cast<unsigned char>(md[i + 1]))) {
+                std::size_t end = i + 1;
+                while (end < n && md[end] != '~' && !std::isspace(static_cast<unsigned char>(md[end]))) {
+                    ++end;
+                }
+                if (end < n && md[end] == '~' && (end + 1 >= n || md[end + 1] != '~') && end > i + 1) {
+                    out.append(kSubOpen);
+                    out.append(md.substr(i + 1, end - (i + 1)));
+                    out.append(kSubClose);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_back(md[i++]);
+    }
+    return out;
+}
+
+// Render inline Waline extensions (!!spoiler!!, ~sub~, ^sup^, :emoji:) on plain text nodes
+void appendTextWithInlineExtensions(std::string& out, std::string_view text, const MarkdownOptions& opts) {
+    const std::size_t n = text.size();
+    std::size_t i = 0;
+
+    while (i < n) {
+        // Protected subscript marker from pre-pass
+        if (opts.enableSub && text.substr(i).starts_with(kSubOpen)) {
+            auto end = text.find(kSubClose, i + kSubOpen.size());
+            if (end != std::string_view::npos) {
+                out += "<sub>";
+                appendHtmlEscaped(out, text.substr(i + kSubOpen.size(), end - (i + kSubOpen.size())));
+                out += "</sub>";
+                i = end + kSubClose.size();
+                continue;
+            }
+        }
+        // !!spoiler!!
+        if (opts.enableSpoiler && i + 4 < n && text[i] == '!' && text[i + 1] == '!') {
+            auto end = text.find("!!", i + 2);
+            if (end != std::string_view::npos && end > i + 2) {
+                out += "<span class=\"wl-spoiler\" tabindex=\"0\">";
+                appendHtmlEscaped(out, text.substr(i + 2, end - (i + 2)));
+                out += "</span>";
+                i = end + 2;
+                continue;
+            }
+        }
+
+        // ^sup^
+        if (opts.enableSup && text[i] == '^' && i + 2 < n && !std::isspace(static_cast<unsigned char>(text[i + 1]))) {
+            auto end = text.find('^', i + 1);
+            if (end != std::string_view::npos && end > i + 1) {
+                std::string_view inner = text.substr(i + 1, end - (i + 1));
+                if (inner.find(' ') == std::string_view::npos && inner.find('\n') == std::string_view::npos) {
+                    out += "<sup>";
+                    appendHtmlEscaped(out, inner);
+                    out += "</sup>";
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+
+        // ~sub~ (single tilde; ~~del~~ is already parsed by md4c as MD_SPAN_DEL)
+        if (opts.enableSub && text[i] == '~' && (i + 1 < n && text[i + 1] != '~') &&
+            !std::isspace(static_cast<unsigned char>(text[i + 1]))) {
+            auto end = text.find('~', i + 1);
+            if (end != std::string_view::npos && end > i + 1) {
+                std::string_view inner = text.substr(i + 1, end - (i + 1));
+                if (inner.find(' ') == std::string_view::npos && inner.find('\n') == std::string_view::npos) {
+                    out += "<sub>";
+                    appendHtmlEscaped(out, inner);
+                    out += "</sub>";
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+
+        // :emoji:
+        if (opts.enableEmoji && text[i] == ':') {
+            std::size_t end = i + 1;
+            while (end < n && end - i <= 32) {
+                char c = text[end];
+                if (c == ':') break;
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '-')) {
+                    end = n;
+                    break;
+                }
+                ++end;
+            }
+            if (end < n && text[end] == ':' && end > i + 1) {
+                auto key = text.substr(i + 1, end - (i + 1));
+                const auto& emap = getEmojiMap();
+                if (auto it = emap.find(key); it != emap.end()) {
+                    out.append(it->second);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Normal char (HTML escaped)
+        char c = text[i++];
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        default: out.push_back(c); break;
+        }
+    }
+}
+
+struct RenderState {
+    const MarkdownOptions& opts;
+    std::string html;
+    int imgDepth = 0;
+    int codeDepth = 0;
+    int mathDepth = 0;
+    std::vector<bool> safeLinkStack;
+
+    static int onEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
+        auto* self = static_cast<RenderState*>(userdata);
+        auto& out = self->html;
+        switch (type) {
+        case MD_BLOCK_DOC: break;
+        case MD_BLOCK_QUOTE: out += "<blockquote>"; break;
+        case MD_BLOCK_UL: out += "<ul>"; break;
+        case MD_BLOCK_OL: {
+            auto* d = static_cast<MD_BLOCK_OL_DETAIL*>(detail);
+            if (d && d->start != 1) {
+                out += "<ol start=\"" + std::to_string(d->start) + "\">";
+            } else {
+                out += "<ol>";
+            }
+            break;
+        }
+        case MD_BLOCK_LI: {
+            auto* d = static_cast<MD_BLOCK_LI_DETAIL*>(detail);
+            if (d && d->is_task) {
+                out += "<li class=\"task-list-item\"><input type=\"checkbox\" disabled";
+                if (d->task_mark == 'x' || d->task_mark == 'X') out += " checked";
+                out += "> ";
+            } else {
+                out += "<li>";
+            }
+            break;
+        }
+        case MD_BLOCK_HR: out += "<hr>"; break;
+        case MD_BLOCK_H: {
+            auto* d = static_cast<MD_BLOCK_H_DETAIL*>(detail);
+            unsigned lvl = (d && d->level >= 1 && d->level <= 6) ? d->level : 1;
+            out += "<h";
+            out.push_back(static_cast<char>('0' + lvl));
+            out += ">";
+            break;
+        }
+        case MD_BLOCK_CODE: {
+            ++self->codeDepth;
+            auto* d = static_cast<MD_BLOCK_CODE_DETAIL*>(detail);
+            out += "<pre><code";
+            if (d && d->lang.text && d->lang.size > 0) {
+                std::string_view lang(d->lang.text, d->lang.size);
+                // Restrict class name to safe identifier characters
+                std::string safeLang;
+                for (char c : lang) {
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '+' || c == '#') {
+                        safeLang.push_back(c);
+                    }
+                }
+                if (!safeLang.empty()) {
+                    out += " class=\"language-";
+                    out += safeLang;
+                    out += "\"";
+                }
+            }
+            out += ">";
+            break;
+        }
+        case MD_BLOCK_HTML:
+            // Raw HTML blocks are escaped as text in onText to strictly prevent XSS
+            break;
+        case MD_BLOCK_P: out += "<p>"; break;
+        case MD_BLOCK_TABLE: out += "<table>"; break;
+        case MD_BLOCK_THEAD: out += "<thead>"; break;
+        case MD_BLOCK_TBODY: out += "<tbody>"; break;
+        case MD_BLOCK_TR: out += "<tr>"; break;
+        case MD_BLOCK_TH:
+        case MD_BLOCK_TD: {
+            auto* d = static_cast<MD_BLOCK_TD_DETAIL*>(detail);
+            out += (type == MD_BLOCK_TH) ? "<th" : "<td";
+            if (d) {
+                if (d->align == MD_ALIGN_LEFT) out += " align=\"left\"";
+                else if (d->align == MD_ALIGN_CENTER) out += " align=\"center\"";
+                else if (d->align == MD_ALIGN_RIGHT) out += " align=\"right\"";
+            }
+            out += ">";
+            break;
+        }
+        }
+        return 0;
+    }
+
+    static int onLeaveBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
+        auto* self = static_cast<RenderState*>(userdata);
+        auto& out = self->html;
+        switch (type) {
+        case MD_BLOCK_DOC: break;
+        case MD_BLOCK_QUOTE: out += "</blockquote>\n"; break;
+        case MD_BLOCK_UL: out += "</ul>\n"; break;
+        case MD_BLOCK_OL: out += "</ol>\n"; break;
+        case MD_BLOCK_LI: out += "</li>\n"; break;
+        case MD_BLOCK_HR: break;
+        case MD_BLOCK_H: {
+            auto* d = static_cast<MD_BLOCK_H_DETAIL*>(detail);
+            unsigned lvl = (d && d->level >= 1 && d->level <= 6) ? d->level : 1;
+            out += "</h";
+            out.push_back(static_cast<char>('0' + lvl));
+            out += ">\n";
+            break;
+        }
+        case MD_BLOCK_CODE:
+            if (self->codeDepth > 0) --self->codeDepth;
+            out += "</code></pre>\n";
+            break;
+        case MD_BLOCK_HTML: break;
+        case MD_BLOCK_P: out += "</p>\n"; break;
+        case MD_BLOCK_TABLE: out += "</table>\n"; break;
+        case MD_BLOCK_THEAD: out += "</thead>\n"; break;
+        case MD_BLOCK_TBODY: out += "</tbody>\n"; break;
+        case MD_BLOCK_TR: out += "</tr>\n"; break;
+        case MD_BLOCK_TH: out += "</th>"; break;
+        case MD_BLOCK_TD: out += "</td>"; break;
+        }
+        return 0;
+    }
+
+    static int onEnterSpan(MD_SPANTYPE type, void* detail, void* userdata) {
+        auto* self = static_cast<RenderState*>(userdata);
+        auto& out = self->html;
+        if (self->imgDepth > 0) {
+            if (type == MD_SPAN_IMG) ++self->imgDepth;
+            return 0;
+        }
+        switch (type) {
+        case MD_SPAN_EM: out += "<em>"; break;
+        case MD_SPAN_STRONG: out += "<strong>"; break;
+        case MD_SPAN_DEL: out += "<del>"; break;
+        case MD_SPAN_U: out += "<u>"; break;
+        case MD_SPAN_CODE:
+            ++self->codeDepth;
+            out += "<code>";
+            break;
+        case MD_SPAN_A: {
+            auto* d = static_cast<MD_SPAN_A_DETAIL*>(detail);
+            std::string_view href = (d && d->href.text) ? std::string_view(d->href.text, d->href.size) : "";
+            bool safe = MarkdownRenderer::isSafeUrl(href);
+            self->safeLinkStack.push_back(safe);
+            if (safe) {
+                out += "<a href=\"";
+                appendHtmlEscaped(out, href);
+                out += "\"";
+                if (d && d->title.text && d->title.size > 0) {
+                    out += " title=\"";
+                    appendAttrSafe(out, d->title);
+                    out += "\"";
+                }
+                if (!href.starts_with('#')) {
+                    out += " target=\"_blank\" rel=\"ugc nofollow noreferrer noopener\"";
+                }
+                out += ">";
+            } else {
+                out += "<a>";
+            }
+            break;
+        }
+        case MD_SPAN_IMG: {
+            ++self->imgDepth;
+            auto* d = static_cast<MD_SPAN_IMG_DETAIL*>(detail);
+            std::string_view src = (d && d->src.text) ? std::string_view(d->src.text, d->src.size) : "";
+            out += "<img src=\"";
+            if (MarkdownRenderer::isSafeUrl(src)) {
+                appendHtmlEscaped(out, src);
+            }
+            out += "\" loading=\"lazy\"";
+            if (d && d->title.text && d->title.size > 0) {
+                out += " title=\"";
+                appendAttrSafe(out, d->title);
+                out += "\"";
+            }
+            out += " alt=\"";
+            break;
+        }
+        case MD_SPAN_LATEXMATH:
+            ++self->mathDepth;
+            out += "<span class=\"wl-tex\">$";
+            break;
+        case MD_SPAN_LATEXMATH_DISPLAY:
+            ++self->mathDepth;
+            out += "<div class=\"wl-tex\">$$";
+            break;
+        case MD_SPAN_WIKILINK:
+            out += "<span>";
+            break;
+        }
+        return 0;
+    }
+
+    static int onLeaveSpan(MD_SPANTYPE type, void*, void* userdata) {
+        auto* self = static_cast<RenderState*>(userdata);
+        auto& out = self->html;
+        if (type == MD_SPAN_IMG) {
+            if (self->imgDepth > 0) --self->imgDepth;
+            if (self->imgDepth == 0) out += "\">";
+            return 0;
+        }
+        if (self->imgDepth > 0) return 0;
+
+        switch (type) {
+        case MD_SPAN_EM: out += "</em>"; break;
+        case MD_SPAN_STRONG: out += "</strong>"; break;
+        case MD_SPAN_DEL: out += "</del>"; break;
+        case MD_SPAN_U: out += "</u>"; break;
+        case MD_SPAN_CODE:
+            if (self->codeDepth > 0) --self->codeDepth;
+            out += "</code>";
+            break;
+        case MD_SPAN_A:
+            if (!self->safeLinkStack.empty()) self->safeLinkStack.pop_back();
+            out += "</a>";
+            break;
+        case MD_SPAN_LATEXMATH:
+            if (self->mathDepth > 0) --self->mathDepth;
+            out += "$</span>";
+            break;
+        case MD_SPAN_LATEXMATH_DISPLAY:
+            if (self->mathDepth > 0) --self->mathDepth;
+            out += "$$</div>";
+            break;
+        case MD_SPAN_WIKILINK:
+            out += "</span>";
+            break;
+        default: break;
+        }
+        return 0;
+    }
+
+    static int onText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) {
+        auto* self = static_cast<RenderState*>(userdata);
+        std::string_view sv(text, size);
+        if (self->imgDepth > 0) {
+            if (type != MD_TEXT_BR && type != MD_TEXT_SOFTBR) {
+                appendHtmlEscaped(self->html, sv);
+            }
+            return 0;
+        }
+
+        switch (type) {
+        case MD_TEXT_BR:
+        case MD_TEXT_SOFTBR:
+            // Waline enables markdown-it { breaks: true }, turning soft breaks into <br>
+            self->html += "<br>\n";
+            break;
+        case MD_TEXT_CODE:
+        case MD_TEXT_LATEXMATH:
+        case MD_TEXT_HTML:
+            // Raw HTML is escaped as literal text -> 100% XSS immune
+            appendHtmlEscaped(self->html, sv);
+            break;
+        case MD_TEXT_ENTITY:
+            // Pass safe named/numeric HTML entities through after escaping < >
+            appendHtmlEscaped(self->html, sv);
+            break;
+        case MD_TEXT_NULLCHAR:
+            self->html += "\xEF\xBF\xBD"; // U+FFFD
+            break;
         default:
-        case 1: mHtml += "<h1>"; break;
-        case 2: mHtml += "<h2>"; break;
-        case 3: mHtml += "<h3>"; break;
-        case 4: mHtml += "<h4>"; break;
-        case 5: mHtml += "<h5>"; break;
-        case 6: mHtml += "<h6>"; break;
+            if (self->codeDepth > 0 || self->mathDepth > 0) {
+                appendHtmlEscaped(self->html, sv);
+            } else {
+                appendTextWithInlineExtensions(self->html, sv, self->opts);
+            }
+            break;
         }
-        break;
-    case MD_BLOCKTYPE::MD_BLOCK_CODE: mHtml += "<pre><code>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_HTML: mInRawHtml = true; break;
-    case MD_BLOCKTYPE::MD_BLOCK_P: mHtml += "<p>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TABLE: mHtml += "<table>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_THEAD: mHtml += "<thead>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TBODY: mHtml += "<tbody>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TR: mHtml += "<tr>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TH: mHtml += "<th>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TD: mHtml += "<td>"; break;
+        return 0;
     }
-    return 0;
+};
+
+} // namespace
+
+bool MarkdownRenderer::isSafeUrl(std::string_view url) noexcept {
+    auto trimmed = util::trimView(url);
+    if (trimmed.empty()) return false;
+    // Block control characters / embedded whitespace tricks
+    for (unsigned char c : trimmed) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    // Allow fragment links (#123) and root-relative paths (/img/a.png), disallow protocol-relative (//evil)
+    if (trimmed.front() == '#') return true;
+    if (trimmed.front() == '/') return trimmed.size() == 1 || trimmed[1] != '/';
+
+    // Check scheme case-insensitively
+    auto colon = trimmed.find(':');
+    if (colon == std::string_view::npos) return false;
+    std::string_view scheme = trimmed.substr(0, colon);
+    return util::iequals(scheme, "http") ||
+           util::iequals(scheme, "https") ||
+           util::iequals(scheme, "mailto");
 }
 
-int xaline::MarkdownRenderer::leaveBlock(MD_BLOCKTYPE type, void *detail) {
-    switch (type) {
-    default: break;
-    case MD_BLOCKTYPE::MD_BLOCK_DOC: break;
-    case MD_BLOCKTYPE::MD_BLOCK_QUOTE: mHtml += "</blockquote>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_UL: mHtml += "</ul>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_OL: mHtml += "</ol>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_LI: mHtml += "</li>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_HR: break;
-    case MD_BLOCKTYPE::MD_BLOCK_H:
-        switch (static_cast<MD_BLOCK_H_DETAIL *>(detail)->level) {
-        default:
-        case 1: mHtml += "</h1>"; break;
-        case 2: mHtml += "</h2>"; break;
-        case 3: mHtml += "</h3>"; break;
-        case 4: mHtml += "</h4>"; break;
-        case 5: mHtml += "</h5>"; break;
-        case 6: mHtml += "</h6>"; break;
+std::string MarkdownRenderer::renderUncached(std::string_view markdown) const {
+    if (markdown.empty()) return {};
+
+    std::string preprocessed;
+    std::string_view input = markdown;
+    if (mOpts.enableSub) {
+        preprocessed = protectSubscriptTokens(markdown);
+        if (!preprocessed.empty()) input = preprocessed;
+    }
+
+    RenderState state{mOpts, {}, 0, 0, 0, {}};
+    state.html.reserve(input.size() + 64);
+
+    MD_PARSER parser{};
+    parser.abi_version = 0;
+    parser.flags = MD_FLAG_TABLES |
+                   MD_FLAG_STRIKETHROUGH |
+                   MD_FLAG_PERMISSIVEAUTOLINKS |
+                   MD_FLAG_TASKLISTS |
+                   MD_FLAG_LATEXMATHSPANS;
+    parser.enter_block = &RenderState::onEnterBlock;
+    parser.leave_block = &RenderState::onLeaveBlock;
+    parser.enter_span = &RenderState::onEnterSpan;
+    parser.leave_span = &RenderState::onLeaveSpan;
+    parser.text = &RenderState::onText;
+
+    md_parse(input.data(), static_cast<MD_SIZE>(input.size()), &parser, &state);
+    return state.html;
+}
+
+std::string MarkdownRenderer::render(std::string_view markdown) const {
+    if (markdown.empty()) return {};
+    // Only cache reasonably sized comments to keep RAM strictly bounded
+    if (mOpts.cacheCapacity == 0 || markdown.size() > 8192) {
+        return renderUncached(markdown);
+    }
+
+    std::string key(markdown);
+    {
+        std::lock_guard lock(mCacheMutex);
+        if (auto it = mLruMap.find(key); it != mLruMap.end()) {
+            mLruList.splice(mLruList.begin(), mLruList, it->second);
+            return it->second->second;
         }
-        break;
-    case MD_BLOCKTYPE::MD_BLOCK_CODE: mHtml += "</code></pre>"; break; // TODO: lang, info
-    case MD_BLOCKTYPE::MD_BLOCK_HTML: mInRawHtml = false; break;
-    case MD_BLOCKTYPE::MD_BLOCK_P: mHtml += "</p>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TABLE: mHtml += "</table>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_THEAD: mHtml += "</thead>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TBODY: mHtml += "</tbody>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TR: mHtml += "</tr>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TH: mHtml += "</th>"; break;
-    case MD_BLOCKTYPE::MD_BLOCK_TD: mHtml += "</td>"; break;
     }
-    return 0;
-}
 
-int xaline::MarkdownRenderer::enterSpan(MD_SPANTYPE type, void *detail) {
-    switch (type) {
-    default: break;
-    case MD_SPAN_EM: mHtml += "<em>"; break;
-    case MD_SPAN_STRONG: mHtml += "<strong>"; break;
-    case MD_SPAN_A: {
-        auto            *aDetail = static_cast<MD_SPAN_A_DETAIL *>(detail);
-        std::string_view url(aDetail->href.text, aDetail->href.size);
-        if (isSafeUrl(aDetail->href)) {
-            mHtml += "<a href=\"";
-            appendEscapedText({aDetail->href.text, aDetail->href.size});
-            mHtml += "\" target=\"_blank\" rel=\"nofollow noopener noreferrer\">";
-        } else {
-            // 如果是恶意协议，将其废除，指向 #
-            mHtml += "<a href=\"#\" class=\"unsafe-link\">";
+    std::string rendered = renderUncached(markdown);
+    {
+        std::lock_guard lock(mCacheMutex);
+        if (auto it = mLruMap.find(key); it != mLruMap.end()) {
+            mLruList.splice(mLruList.begin(), mLruList, it->second);
+            return it->second->second;
         }
-        break;
-    }
-    case MD_SPAN_IMG: {
-        auto            *imgDetail = static_cast<MD_SPAN_IMG_DETAIL *>(detail);
-        std::string_view src(imgDetail->src.text, imgDetail->src.size);
-
-        if (isSafeUrl(imgDetail->src)) {
-            mHtml += "<img src=\"";
-            appendEscapedText({imgDetail->src.text, imgDetail->src.size});
-            mHtml += "\" loading=\"lazy\" alt=\"";
-        } else {
-            // 恶意图片
-            mHtml += "<img src=\"\" loading=\"lazy\" alt=\"";
+        mLruList.emplace_front(key, rendered);
+        mLruMap[key] = mLruList.begin();
+        while (mLruList.size() > mOpts.cacheCapacity) {
+            mLruMap.erase(mLruList.back().first);
+            mLruList.pop_back();
         }
-        // alt 文本会在后续的 text 回调中填充
-        break;
     }
-    case MD_SPAN_CODE: mHtml += "<code>"; break;
-    case MD_SPAN_DEL: mHtml += "<del>"; break;
-    case MD_SPAN_LATEXMATH: mHtml += "<code>$"; break;          // TODO
-    case MD_SPAN_LATEXMATH_DISPLAY: mHtml += "<code>$$"; break; // TODO
-    case MD_SPAN_WIKILINK: mHtml += "<code>"; break;            // TODO
-    case MD_SPAN_U: break;                                      // TODO
-    }
-    return 0;
+    return rendered;
 }
 
-int xaline::MarkdownRenderer::leaveSpan(MD_SPANTYPE type, [[maybe_unused]] void *detail) {
-    switch (type) {
-    default: break;
-    case MD_SPAN_EM: mHtml += "</em>"; break;
-    case MD_SPAN_STRONG: mHtml += "</strong>"; break;
-    case MD_SPAN_A: mHtml += "</a>"; break;
-    case MD_SPAN_IMG: mHtml += "\" />"; break;
-    case MD_SPAN_CODE: mHtml += "</code>"; break;
-    case MD_SPAN_DEL: mHtml += "</del>"; break;
-    case MD_SPAN_LATEXMATH: mHtml += "$</code>"; break;          // TODO
-    case MD_SPAN_LATEXMATH_DISPLAY: mHtml += "$$</code>"; break; // TODO
-    case MD_SPAN_WIKILINK: mHtml += "</code>"; break;            // TODO
-    case MD_SPAN_U: break;                                       // TODO
-    }
-    return 0;
-}
-
-int xaline::MarkdownRenderer::text(MD_TEXTTYPE type, std::string_view text) {
-    if (type == MD_TEXTTYPE::MD_TEXT_BR || type == MD_TEXTTYPE::MD_TEXT_SOFTBR) {
-        mHtml += "<br>";
-    } else {
-        appendEscapedText(text);
-    }
-    return 0;
-}
+} // namespace xaline

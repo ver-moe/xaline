@@ -1,0 +1,129 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace xaline {
+
+struct Config {
+    // Server & Network
+    std::string host = "0.0.0.0";
+    uint16_t port = 8360; // Official Waline default port
+    int workerThreads = 2;
+    int dbReaders = 2;
+    int sqliteCacheKb = 4096; // 4 MiB default SQLite page cache (VPS friendly)
+    int httpIdleTimeoutSec = 30;
+    int httpReadTimeoutSec = 15;
+    std::size_t maxBodyBytes = 5 * 1024 * 1024; // 5 MiB (matches Waline payload limit)
+    bool trustProxy = true;
+    std::string logLevel = "info";
+
+    // Storage (SQLite)
+    std::string sqlitePath = "./waline.sqlite";
+    std::string tablePrefix = "wl_";
+
+    // Auth & Security
+    std::string jwtSecret;
+    std::string serverUrl;
+    std::string siteName = "Waline";
+    std::string siteUrl;
+    std::vector<std::string> secureDomains;
+    std::vector<std::string> disallowIpList;
+    std::vector<std::string> forbiddenWords;
+    bool forceLogin = false;
+    bool audit = false;
+    int ipQps = 60;
+    int likeIncMax = 1;
+
+    // Proof of Work
+    std::string powSecret;
+    int powMax = 256;
+    int powTtl = 120;
+
+    // Captcha & Spam
+    std::string turnstileKey;
+    std::string turnstileSecret;
+    std::string recaptchaV3Key;
+    std::string recaptchaV3Secret;
+    std::string akismetKey;
+
+    // Comment presentation
+    bool disableUserAgent = false;
+    bool disableRegion = false;
+    bool disableAuthorNotify = false;
+    std::optional<std::vector<int>> levels; // nullopt if disabled
+    std::string avatarProxy;
+    std::string gravatarStr;
+    std::string ip2regionDbV4;
+    std::string ip2regionDbV6;
+    std::string regionLookupUrl;
+    std::string regionLookupToken;
+
+    // Markdown toggles
+    bool mdEmoji = true;
+    bool mdSub = true;
+    bool mdSup = true;
+    bool mdSpoiler = true;
+    bool mdHighlight = true;
+    std::size_t mdCacheCapacity = 256;
+
+    // OAuth & Admin UI
+    std::string oauthUrl = "https://oauth.lithub.cc";
+    bool disableOAuthDiscovery = false;
+    std::string adminAssetUrl = "https://unpkg.com/@waline/admin";
+
+    // Webhook & Notifications
+    std::string webhookUrl;
+    bool syncNotify = false; // async by default for sub-ms POST /api/comment
+    std::string authorEmail;
+    std::string senderEmail;
+    std::string senderName;
+    std::string resendApiKey;
+
+    // SMTP
+    std::string smtpHost;
+    uint16_t smtpPort = 465;
+    bool smtpSecure = true;
+    std::string smtpUser;
+    std::string smtpPass;
+
+    // Custom notification templates
+    std::string mailSubject;
+    std::string mailTemplate;
+    std::string mailSubjectAdmin;
+    std::string mailTemplateAdmin;
+    std::string discordWebhook;
+    std::string discordTemplate;
+    std::string tgBotToken;
+    std::string tgChatId;
+    std::string tgTemplate;
+    std::string larkWebhook;
+    std::string larkSecret;
+    std::string larkTemplate;
+    std::string scKey;
+    std::string scTemplate;
+    std::string pushPlusKey;
+    std::string pushPlusTopic;
+    std::string pushPlusTemplate;
+    std::string pushPlusChannel;
+    std::string pushPlusWebhook;
+    std::string pushPlusCallbackUrl;
+    std::string qmsgKey;
+    std::string qmsgHost;
+    std::string qqId;
+    std::string qqTemplate;
+    std::string qywxAm;
+    std::string qywxProxy;
+    std::string qywxProxyPort;
+    std::string wxTemplate;
+
+    bool hasMailService() const noexcept {
+        return (!resendApiKey.empty() && !senderEmail.empty()) || !smtpHost.empty();
+    }
+
+    static Config loadFromEnvironment(const std::string& envFilePath = ".env");
+};
+
+} // namespace xaline

@@ -1,0 +1,155 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <coroutine>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <type_traits>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "runtime/Task.h"
+#include "runtime/ThreadPool.h"
+
+namespace xaline::runtime {
+
+#ifdef _WIN32
+struct IoOperation : public OVERLAPPED {
+    std::coroutine_handle<> continuation{};
+    DWORD bytesTransferred = 0;
+    DWORD errorCode = 0;
+
+    IoOperation() noexcept { resetOverlapped(); }
+
+    void resetOverlapped() noexcept {
+        Internal = 0;
+        InternalHigh = 0;
+        Offset = 0;
+        OffsetHigh = 0;
+        hEvent = nullptr;
+        continuation = {};
+        bytesTransferred = 0;
+        errorCode = 0;
+    }
+};
+#endif
+
+struct TimerHandle {
+    struct State {
+        std::chrono::steady_clock::time_point deadline;
+        std::atomic<bool> cancelled{false};
+        std::function<void()> callback;
+    };
+
+    std::shared_ptr<State> state;
+
+    void cancel() noexcept {
+        if (state) {
+            state->cancelled.store(true, std::memory_order_release);
+        }
+    }
+};
+
+class IoContext {
+    using Clock = std::chrono::steady_clock;
+
+    struct TimerPred {
+        bool operator()(const std::shared_ptr<TimerHandle::State>& a,
+                        const std::shared_ptr<TimerHandle::State>& b) const noexcept {
+            return a->deadline > b->deadline;
+        }
+    };
+
+#ifdef _WIN32
+    HANDLE mIocp = nullptr;
+    static constexpr ULONG_PTR kKeyStop = 1;
+    static constexpr ULONG_PTR kKeyWakeTimer = 2;
+    static constexpr ULONG_PTR kKeyResumeCoro = 3;
+#endif
+
+    std::mutex mTimerMutex;
+    std::priority_queue<
+        std::shared_ptr<TimerHandle::State>,
+        std::vector<std::shared_ptr<TimerHandle::State>>,
+        TimerPred>
+        mTimers;
+    std::atomic<bool> mStopRequested{false};
+
+public:
+    IoContext();
+    ~IoContext();
+
+    IoContext(const IoContext&) = delete;
+    IoContext& operator=(const IoContext&) = delete;
+
+    bool valid() const noexcept;
+#ifdef _WIN32
+    bool attach(HANDLE handle) const noexcept;
+#endif
+
+    void post(std::coroutine_handle<> h) noexcept;
+    TimerHandle addTimer(std::chrono::milliseconds delay, std::function<void()> cb);
+
+    void run();
+    void stop() noexcept;
+    bool isStopping() const noexcept { return mStopRequested.load(std::memory_order_acquire); }
+
+private:
+    void processExpiredTimers();
+    uint32_t nextTimeoutMs();
+};
+
+// Offload blocking/CPU work onto ThreadPool and resume coroutine back on IoContext.
+template <typename Fn>
+auto offload(ThreadPool& pool, IoContext& io, Fn&& fn) {
+    using Ret = std::invoke_result_t<Fn>;
+
+    struct OffloadAwaiter {
+        ThreadPool& pool;
+        IoContext& io;
+        std::decay_t<Fn> fn;
+        std::exception_ptr ex;
+        std::conditional_t<std::is_void_v<Ret>, int, std::optional<Ret>> result;
+
+        bool await_ready() const noexcept { return false; }
+
+        void await_suspend(std::coroutine_handle<> h) {
+            bool queued = pool.post([this, h]() {
+                try {
+                    if constexpr (std::is_void_v<Ret>) {
+                        fn();
+                    } else {
+                        result.emplace(fn());
+                    }
+                } catch (...) {
+                    ex = std::current_exception();
+                }
+                io.post(h);
+            });
+            if (!queued) {
+                ex = std::make_exception_ptr(std::runtime_error("ThreadPool is shutting down"));
+                io.post(h);
+            }
+        }
+
+        Ret await_resume() {
+            if (ex) std::rethrow_exception(ex);
+            if constexpr (!std::is_void_v<Ret>) {
+                return std::move(*result);
+            }
+        }
+    };
+
+    return OffloadAwaiter{pool, io, std::forward<Fn>(fn), nullptr, {}};
+}
+
+} // namespace xaline::runtime

@@ -1,0 +1,181 @@
+#include "waline/Security.h"
+
+#include <algorithm>
+#include <cctype>
+#include <regex>
+
+#include "runtime/HttpClient.h"
+#include "util/Json.h"
+#include "util/Log.h"
+#include "util/StringUtil.h"
+
+namespace xaline::waline {
+
+bool matchesSecureDomain(std::string_view rule, std::string_view hostname) {
+    if (hostname.empty() || rule.empty()) return false;
+    if (rule.size() >= 2 && rule.front() == '/' && rule.back() == '/') {
+        try {
+            std::regex re(std::string(rule.substr(1, rule.size() - 2)), std::regex::ECMAScript);
+            return std::regex_search(std::string(hostname), re);
+        } catch (...) {
+            return false;
+        }
+    }
+    return util::iequals(rule, hostname);
+}
+
+bool checkReferrerSecureDomains(
+    const Config& cfg,
+    const std::vector<OAuthServiceInfo>& oauthServices,
+    std::string_view path,
+    bool hasOAuthCode,
+    std::string_view refererHeader,
+    std::string_view originHeader
+) {
+    if (cfg.secureDomains.empty()) return true;
+
+    // Whitelisted paths matching Waline BaseLogic & Worker
+    if (path == "/api/comment/rss" || path == "/comment/rss") return true;
+    if ((path == "/api/oauth" || path == "/oauth") && hasOAuthCode) return true;
+
+    std::string checkedHost;
+    if (!refererHeader.empty()) {
+        auto u = util::parseHttpUrl(refererHeader);
+        if (!u) return false;
+        checkedHost = u->host;
+    } else if (!originHeader.empty()) {
+        auto u = util::parseHttpUrl(originHeader);
+        if (!u) return false;
+        checkedHost = u->host;
+    } else {
+        return false;
+    }
+
+    if (checkedHost == "localhost" || checkedHost == "127.0.0.1") return true;
+    for (const auto& svc : oauthServices) {
+        if (!svc.origin.empty() && util::iequals(svc.origin, checkedHost)) return true;
+    }
+    for (const auto& rule : cfg.secureDomains) {
+        if (matchesSecureDomain(rule, checkedHost)) return true;
+    }
+    return false;
+}
+
+std::optional<std::string> validateOAuthRedirect(
+    std::string_view value,
+    std::string_view serverUrl,
+    const std::vector<std::string>& secureDomains
+) {
+    if (value.empty()) return std::nullopt;
+    for (unsigned char c : value) {
+        if (std::isspace(c) || c == '\\') return std::nullopt;
+    }
+    if (value.front() == '/') {
+        if (value.size() >= 2 && value[1] == '/') return std::nullopt;
+        return std::string(value);
+    }
+
+    auto target = util::parseHttpUrl(value);
+    if (!target || !target->userinfo.empty()) return std::nullopt;
+
+    auto matchesTrusted = [&](std::string_view entry) -> bool {
+        if (entry.empty()) return false;
+        if (entry.find("://") != std::string_view::npos) {
+            auto trustedUrl = util::parseHttpUrl(entry);
+            return trustedUrl && trustedUrl->origin() == target->origin();
+        }
+        bool defaultPort = (target->scheme == "http" && target->port == 80) ||
+                           (target->scheme == "https" && target->port == 443);
+        return (!target->hasExplicitPort || defaultPort) && util::iequals(entry, target->host);
+    };
+
+    if (matchesTrusted(serverUrl)) return std::string(value);
+    for (const auto& dom : secureDomains) {
+        if (matchesTrusted(dom)) return std::string(value);
+    }
+    return std::nullopt;
+}
+
+bool isIpDisallowed(const Config& cfg, std::string_view ip) noexcept {
+    if (ip.empty() || cfg.disallowIpList.empty()) return false;
+    for (const auto& blocked : cfg.disallowIpList) {
+        if (blocked == ip) return true;
+    }
+    return false;
+}
+
+bool containsForbiddenWord(const Config& cfg, std::string_view content) {
+    if (cfg.forbiddenWords.empty() || content.empty()) return false;
+    std::string lowContent = util::toLower(content);
+    for (const auto& word : cfg.forbiddenWords) {
+        if (word.empty()) continue;
+        // Fast case-insensitive literal check first; fall back to regex if word looks like a regex pattern
+        if (word.find_first_of(".*+?^$()[]{}|\\") == std::string::npos) {
+            if (lowContent.find(util::toLower(word)) != std::string::npos) return true;
+        } else {
+            try {
+                std::regex re(word, std::regex::ECMAScript | std::regex::icase);
+                if (std::regex_search(content.begin(), content.end(), re)) return true;
+            } catch (...) {
+                if (lowContent.find(util::toLower(word)) != std::string::npos) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool verifyCaptcha(
+    const Config& cfg,
+    std::string_view turnstileToken,
+    std::string_view recaptchaToken,
+    std::string_view remoteIp
+) {
+    const bool useTurnstile = !cfg.turnstileSecret.empty();
+    const std::string& secret = useTurnstile ? cfg.turnstileSecret : cfg.recaptchaV3Secret;
+    if (secret.empty()) return true;
+
+    std::string_view token = useTurnstile ? turnstileToken : recaptchaToken;
+    if (token.empty()) return false;
+
+    std::string form = "secret=" + util::urlEncode(secret) +
+                       "&response=" + util::urlEncode(token) +
+                       "&remoteip=" + util::urlEncode(remoteIp);
+    const char* endpoint = useTurnstile
+        ? "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+        : "https://recaptcha.net/recaptcha/api/siteverify";
+
+    auto resp = runtime::HttpClient::postForm(endpoint, form, {}, 5000);
+    if (!resp.ok()) {
+        log::warn("Captcha verify request failed (status={}, err={})", resp.status, resp.error);
+        return false;
+    }
+    auto doc = json::ReadDoc::parse(resp.body);
+    if (!doc || !yyjson_is_obj(doc.root())) return false;
+    auto ok = json::asBool(yyjson_obj_get(doc.root(), "success"));
+    return ok && *ok;
+}
+
+bool checkAkismetSpam(
+    const Config& cfg,
+    const db::CommentRow& comment,
+    std::string_view serverUrl
+) {
+    if (cfg.akismetKey.empty() || comment.ip.empty()) return false;
+    std::string_view blog = !cfg.siteUrl.empty() ? std::string_view(cfg.siteUrl) : serverUrl;
+    if (blog.empty()) return false;
+
+    std::string form =
+        "api_key=" + util::urlEncode(cfg.akismetKey) +
+        "&blog=" + util::urlEncode(blog) +
+        "&user_ip=" + util::urlEncode(comment.ip) +
+        "&user_agent=" + util::urlEncode(comment.ua) +
+        "&comment_type=comment"
+        "&comment_author=" + util::urlEncode(comment.nick) +
+        "&comment_content=" + util::urlEncode(comment.comment);
+
+    auto resp = runtime::HttpClient::postForm("https://rest.akismet.com/1.1/comment-check", form, {}, 3000);
+    if (!resp.ok()) return false;
+    return util::trimView(resp.body) == "true";
+}
+
+} // namespace xaline::waline

@@ -1,0 +1,85 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace xaline::util {
+
+std::string_view trimView(std::string_view s) noexcept;
+std::string trim(std::string_view s);
+std::string toLower(std::string_view s);
+std::string toUpper(std::string_view s);
+bool iequals(std::string_view a, std::string_view b) noexcept;
+bool isFalseString(std::string_view s) noexcept;
+
+std::vector<std::string> split(std::string_view s, char delim, bool trimItems = false, bool skipEmpty = false);
+
+std::string urlDecode(std::string_view s, bool plusAsSpace = true);
+std::string urlEncode(std::string_view s);
+
+struct QueryParams {
+    std::vector<std::pair<std::string, std::string>> pairs;
+
+    std::optional<std::string_view> get(std::string_view key) const noexcept;
+    std::vector<std::string> getAll(std::string_view key) const;
+    bool has(std::string_view key) const noexcept;
+};
+
+QueryParams parseQueryString(std::string_view query);
+std::string buildUrlWithQuery(std::string_view baseUrl, const std::vector<std::pair<std::string, std::string>>& params);
+
+std::string escapeHtml(std::string_view s);
+std::string escapeXml(std::string_view s);
+std::string escapeInlineScriptJson(std::string_view json);
+
+// Validation helpers
+bool isValidEmail(std::string_view email) noexcept;
+bool isDigitsOnly(std::string_view s) noexcept;
+bool isValidCounterType(std::string_view type) noexcept;
+bool isValidOAuthProviderName(std::string_view name) noexcept;
+bool isValidSqlIdentifier(std::string_view ident) noexcept;
+std::optional<int64_t> parseInt64(std::string_view s) noexcept;
+std::optional<int64_t> parsePositiveInt(std::string_view s, int64_t maxVal) noexcept;
+
+// UTF-8 -> UTF-16 code unit length (for JS string.length compatibility in Waline selection anchors)
+std::size_t utf16Length(std::string_view utf8) noexcept;
+
+// URL parsing helper
+struct ParsedUrl {
+    std::string scheme; // lowercase "http" or "https"
+    std::string host;   // lowercase hostname (without brackets for ipv6)
+    uint16_t port = 0;  // explicit port or default 80/443
+    bool hasExplicitPort = false;
+    std::string userinfo;
+    std::string path;   // starts with '/'
+    std::string query;  // without '?'
+    std::string origin() const;
+    std::string hostHeader() const;
+};
+
+std::optional<ParsedUrl> parseHttpUrl(std::string_view url);
+
+// Timestamps
+int64_t nowEpochMs() noexcept;
+int64_t nowEpochSec() noexcept;
+std::string formatIso8601Utc(int64_t epochMs);
+std::string formatRfc1123Utc(int64_t epochMs);
+// Parses ISO-8601 ("2026-01-02T03:04:05.678Z" / "2026-01-02 03:04:05") or numeric ms/sec into epoch ms
+int64_t parseTimestampMs(std::string_view s) noexcept;
+
+// Simple Waline template renderer: replaces {{key}}, {{scope.key}}, {{key | safe}}, etc.
+std::string renderTemplate(
+    std::string_view tpl,
+    const std::unordered_map<std::string, std::string>& vars,
+    bool escapeHtmlByDefault = false
+);
+
+// Strip HTML tags (used for plain-text IM notifications)
+std::string stripHtmlTags(std::string_view html);
+
+} // namespace xaline::util
