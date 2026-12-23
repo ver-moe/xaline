@@ -123,7 +123,7 @@ void appendTextWithInlineExtensions(std::string& out, std::string_view text, con
         if (opts.enableSpoiler && i + 4 < n && text[i] == '!' && text[i + 1] == '!') {
             auto end = text.find("!!", i + 2);
             if (end != std::string_view::npos && end > i + 2) {
-                out += "<span class=\"wl-spoiler\" tabindex=\"0\">";
+                out += "<span class=\"spoiler\" tabindex=\"-1\">";
                 appendHtmlEscaped(out, text.substr(i + 2, end - (i + 2)));
                 out += "</span>";
                 i = end + 2;
