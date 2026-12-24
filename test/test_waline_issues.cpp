@@ -1804,6 +1804,140 @@ int main() {
         EXPECT_TRUE(st == "approved", "Expected status='approved', got: " + st);
     });
 
+    // Real-world Waline export -> @waline/admin Migration import E2E regression
+    // Covers: duplicate Counter URLs, PG lowercase columns (createdat/updatedat/insertedat/objectid),
+    // LeanCloud Date objects & metadata (ACL/mailMd5/emailVerified), different first-admin vs imported admin,
+    // matching admin PUT update with nulls, empty-email OAuth user, and restoreCommentRelationships.
+    runIssue("MIGRATION-E2E", "fixed", "Full @waline/admin migration import (dup Counter URLs, PG/LeanCloud Users, diff admin)", [&] {
+        Config mCfg;
+        mCfg.disableOAuthDiscovery = true;
+        TestServer mSrv(mCfg);
+        std::string firstAdminId;
+        std::string firstTok = mSrv.registerAndLogin("first-admin@newsite.com", "FirstPass123", "FirstAdmin", &firstAdminId);
+
+        // 1. Automatic pre-import backup GET /api/db
+        auto rBk = runtime::HttpClient::get(mSrv.base + "/api/db?lang=zh-CN", {{"Authorization", "Bearer " + firstTok}});
+        EXPECT_TRUE(rBk.status == 200, "Backup GET /api/db failed: " + rBk.body);
+
+        // 2. Clear & import Comment (including PG lowercase insertedat/createdat/updatedat & LeanCloud Date obj)
+        auto rClrC = mSrv.sendJson("DELETE", "/api/db?table=Comment&lang=zh-CN", "", {{"Authorization", "Bearer " + firstTok}});
+        EXPECT_TRUE(rClrC.status == 200, "DELETE Comment failed");
+
+        auto rC1 = mSrv.sendJson(
+            "POST", "/api/db?table=Comment&lang=zh-CN",
+            R"({"objectId":"old-c1","url":"/migrated","nick":"OldAdmin","mail":"old-admin@oldsite.com","comment":"Root from PG","status":"approved","insertedat":"2023-06-01T00:00:00.000Z","createdat":"2023-06-01T00:00:00.000Z","updatedat":"2023-06-01T00:00:00.000Z"})",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rC1.status == 200, "Import PG Comment failed: " + rC1.body);
+        std::string newC1(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rC1.body).root(), "data"), "objectId")));
+
+        auto rC2 = mSrv.sendJson(
+            "POST", "/api/db?table=Comment&lang=zh-CN",
+            R"({"objectId":"old-c2","url":"/migrated","nick":"Reader","comment":"Reply from LeanCloud","status":null,"insertedAt":{"__type":"Date","iso":"2023-06-02T00:00:00.000Z"},"ACL":{"*":{"read":true}}})",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rC2.status == 200, "Import LeanCloud Comment failed: " + rC2.body);
+        std::string newC2(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rC2.body).root(), "data"), "objectId")));
+
+        // 3. Clear & import Counter with DUPLICATE url rows + uppercase TIME + custom reaction9
+        auto rClrCnt = mSrv.sendJson("DELETE", "/api/db?table=Counter&lang=zh-CN", "", {{"Authorization", "Bearer " + firstTok}});
+        EXPECT_TRUE(rClrCnt.status == 200, "DELETE Counter failed");
+
+        auto rCnt1 = mSrv.sendJson(
+            "POST", "/api/db?table=Counter&lang=zh-CN",
+            R"({"objectId":"cnt-1","url":"/post/dup","time":10,"reaction0":2,"createdat":"2023-01-01T00:00:00.000Z","updatedat":"2023-01-01T00:00:00.000Z"})",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rCnt1.status == 200, "Import Counter #1 failed: " + rCnt1.body);
+
+        auto rCnt2 = mSrv.sendJson(
+            "POST", "/api/db?table=Counter&lang=zh-CN",
+            R"({"objectId":"cnt-2","url":"/post/dup","TIME":5,"reaction9":3})",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rCnt2.status == 200, "Import duplicate Counter URL failed (UNIQUE 500!): " + rCnt2.body);
+
+        // 4. Import Users (exact @waline/admin flow: GET /api/user?email=... then POST or PUT /api/db?table=Users)
+        // 4a) Different admin user with PG lowercase createdat/updatedat/objectid + LeanCloud metadata + custom OAuth
+        auto rLookupDiff = runtime::HttpClient::get(
+            mSrv.base + "/api/user?email=old-admin%40oldsite.com&lang=zh-CN",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rLookupDiff.status == 200, "Lookup diff user failed: " + rLookupDiff.body);
+        std::string oldPwHash = crypto::hashPassword("OldAdminPass123");
+        auto rU1 = mSrv.sendJson(
+            "POST", "/api/db?table=Users&lang=zh-CN",
+            "{\"objectid\":\"old-u1\",\"display_name\":\"OldAdmin\",\"email\":\"old-admin@oldsite.com\",\"password\":" +
+            json::quoteString(oldPwHash) +
+            ",\"type\":\"administrator\",\"github\":\"424242\",\"customsso\":\"sso-99\",\"2fa\":\"\","
+            "\"createdat\":\"2022-01-01T00:00:00.000Z\",\"updatedat\":\"2023-01-01T00:00:00.000Z\","
+            "\"mailMd5\":\"abc\",\"emailVerified\":true,\"username\":\"oldadmin\",\"ACL\":{\"*\":{\"read\":true}}}",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rU1.status == 200, "Import different admin User failed: " + rU1.body);
+        std::string newU1(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rU1.body).root(), "data"), "objectId")));
+
+        // 4b) Matching first admin email -> @waline/admin sends PUT /api/db?table=Users&objectId=<firstAdminId>
+        auto rLookupSame = runtime::HttpClient::get(
+            mSrv.base + "/api/user?email=first-admin%40newsite.com&lang=zh-CN",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rLookupSame.status == 200, "Lookup existing admin failed");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rLookupSame.body).root(), "data"), "objectId")) == firstAdminId,
+                    "Existing admin lookup mismatch");
+        auto rU2 = mSrv.sendJson(
+            "PUT", "/api/db?table=Users&objectId=" + firstAdminId + "&lang=zh-CN",
+            R"({"objectId":"old-u2","display_name":"FirstAdminUpdated","email":"first-admin@newsite.com","password":null,"type":"administrator","createdat":"2022-01-01T00:00:00.000Z","updatedat":"2023-01-01T00:00:00.000Z","label":"Owner"})",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rU2.status == 200, "PUT update matching admin User failed: " + rU2.body);
+
+        // 4c) OAuth-only user with empty email -> GET /api/user?email= then POST /api/db?table=Users
+        auto rLookupEmpty = runtime::HttpClient::get(
+            mSrv.base + "/api/user?email=&lang=zh-CN",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rLookupEmpty.status == 200, "Lookup empty email failed");
+        auto rU3 = mSrv.sendJson(
+            "POST", "/api/db?table=Users&lang=zh-CN",
+            R"({"objectId":"old-u3","display_name":"GithubOnly","github":"77777","type":"guest"})",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rU3.status == 200, "Import OAuth-only user without email/password failed: " + rU3.body);
+
+        // 5. restoreCommentRelationships: PUT /api/db?table=Comment&objectId=...
+        auto rRel1 = mSrv.sendJson(
+            "PUT", "/api/db?table=Comment&objectId=" + newC1 + "&lang=zh-CN",
+            "{\"user_id\":" + json::quoteString(newU1) + "}",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rRel1.status == 200, "Restore user_id relationship failed: " + rRel1.body);
+        auto rRel2 = mSrv.sendJson(
+            "PUT", "/api/db?table=Comment&objectId=" + newC2 + "&lang=zh-CN",
+            "{\"pid\":" + json::quoteString(newC1) + ",\"rid\":" + json::quoteString(newC1) + "}",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rRel2.status == 200, "Restore pid/rid relationship failed: " + rRel2.body);
+
+        // 6. Verify merged counter, imported admin login, and nested comment tree
+        auto rGetCnt = runtime::HttpClient::get(mSrv.base + "/api/article?path=%2Fpost%2Fdup&type=time,reaction0,reaction9");
+        yyjson_val* cntObj = yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rGetCnt.body).root(), "data"));
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(cntObj, "time")) == 15 &&
+                    *json::asInt(yyjson_obj_get(cntObj, "reaction0")) == 2 &&
+                    *json::asInt(yyjson_obj_get(cntObj, "reaction9")) == 3,
+                    "Merged Counter mismatch: " + rGetCnt.body);
+
+        auto rOldLogin = mSrv.sendJson("POST", "/api/token", R"({"email":"old-admin@oldsite.com","password":"OldAdminPass123"})");
+        EXPECT_TRUE(rOldLogin.status == 200 &&
+                    *json::asInt(yyjson_obj_get(json::ReadDoc::parse(rOldLogin.body).root(), "errno")) == 0,
+                    "Imported admin login failed: " + rOldLogin.body);
+
+        auto rTree = runtime::HttpClient::get(mSrv.base + "/api/comment?path=%2Fmigrated");
+        yyjson_val* root0 = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rTree.body).root(), "data"), "data"));
+        EXPECT_TRUE(yyjson_arr_size(yyjson_obj_get(root0, "children")) == 1,
+                    "Restored reply relationship missing: " + rTree.body);
+    });
+
     // ========================================================================
     // Final Summary
     // ========================================================================

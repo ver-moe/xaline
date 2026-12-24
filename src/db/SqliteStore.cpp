@@ -388,13 +388,15 @@ void SqliteStore::refreshSchemaColumns() {
     }
 }
 
-void SqliteStore::ensureCounterColumn(std::string_view col) {
+bool SqliteStore::ensureCounterColumn(std::string_view col) {
     if (!util::isValidCounterType(col)) {
         throw std::invalid_argument("Invalid counter column: " + std::string(col));
     }
     {
         std::lock_guard slock(mSchemaMutex);
-        if (mCounterCols.contains(std::string(col))) return;
+        for (const auto& existing : mCounterCols) {
+            if (util::iequals(existing, col)) return true;
+        }
     }
     // Caller holds mWriteMutex
     std::string sql = "ALTER TABLE " + tableName("Counter") + " ADD COLUMN " + quoteCol(col) + " INTEGER DEFAULT 0;";
@@ -405,13 +407,20 @@ void SqliteStore::ensureCounterColumn(std::string_view col) {
         // Ignore if column already exists concurrently
     }
     refreshSchemaColumns();
+    std::lock_guard slock(mSchemaMutex);
+    for (const auto& existing : mCounterCols) {
+        if (util::iequals(existing, col)) return true;
+    }
+    return false;
 }
 
-void SqliteStore::ensureUserOAuthColumn(std::string_view col) {
-    if (!util::isValidOAuthProviderName(col)) return;
+bool SqliteStore::ensureUserOAuthColumn(std::string_view col) {
+    if (!util::isValidOAuthProviderName(col)) return false;
     {
         std::lock_guard slock(mSchemaMutex);
-        if (mUserCols.contains(std::string(col))) return;
+        for (const auto& existing : mUserCols) {
+            if (util::iequals(existing, col)) return true;
+        }
     }
     // Caller holds mWriteMutex
     std::string sql = "ALTER TABLE " + tableName("Users") + " ADD COLUMN \"" + std::string(col) + "\" TEXT;";
@@ -421,6 +430,11 @@ void SqliteStore::ensureUserOAuthColumn(std::string_view col) {
     } catch (...) {
     }
     refreshSchemaColumns();
+    std::lock_guard slock(mSchemaMutex);
+    for (const auto& existing : mUserCols) {
+        if (util::iequals(existing, col)) return true;
+    }
+    return false;
 }
 
 CommentRow SqliteStore::readCommentRow(sqlite3_stmt* stmt) {
@@ -1609,7 +1623,6 @@ std::optional<UserRow> SqliteStore::getUserById(std::string_view id, bool exclud
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
         UserRow row = readUserRow(sg.stmt);
         drainStmt(sg.stmt);
-        mCommentGen.fetch_add(1, std::memory_order_release);
         return row;
     }
     return std::nullopt;
@@ -1626,7 +1639,6 @@ std::optional<UserRow> SqliteStore::getUserByEmail(std::string_view email) {
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
         UserRow row = readUserRow(sg.stmt);
         drainStmt(sg.stmt);
-        mCommentGen.fetch_add(1, std::memory_order_release);
         return row;
     }
     return std::nullopt;
@@ -1648,7 +1660,6 @@ std::optional<UserRow> SqliteStore::getUserByOAuth(std::string_view provider, st
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
         UserRow row = readUserRow(sg.stmt);
         drainStmt(sg.stmt);
-        mCommentGen.fetch_add(1, std::memory_order_release);
         return row;
     }
     return std::nullopt;
@@ -1944,61 +1955,134 @@ static void bindJsonVal(sqlite3_stmt* stmt, int idx, yyjson_val* v) {
     } else if (yyjson_is_str(v)) {
         sqlite3_bind_text(stmt, idx, yyjson_get_str(v), static_cast<int>(yyjson_get_len(v)), SQLITE_TRANSIENT);
     } else {
+        // Unwrap LeanCloud / legacy export Date objects: {"__type":"Date","iso":"2023-...Z"}
+        if (yyjson_is_obj(v)) {
+            auto ty = json::asString(yyjson_obj_get(v, "__type"));
+            auto iso = json::asString(yyjson_obj_get(v, "iso"));
+            if (ty && *ty == "Date" && iso && !iso->empty()) {
+                sqlite3_bind_text(stmt, idx, iso->data(), static_cast<int>(iso->size()), SQLITE_TRANSIENT);
+                return;
+            }
+        }
         std::string s = json::serializeVal(v);
         sqlite3_bind_text(stmt, idx, s.data(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
     }
+}
+
+static bool isNonOAuthUserMetadataKey(std::string_view low) noexcept {
+    static constexpr std::string_view kIgnored[] = {
+        "id", "objectid", "createdat", "updatedat", "insertedat",
+        "acl", "username", "emailverified", "sessiontoken", "authdata",
+        "mailmd5", "classname", "twofactorauth", "storage", "token"
+    };
+    for (auto s : kIgnored) {
+        if (low == s) return true;
+    }
+    return false;
+}
+
+static bool isNotNullColumn(std::string_view logicalTable, std::string_view low) noexcept {
+    if (low == "createdat" || low == "updatedat") return true;
+    if (logicalTable == "Comment" && low == "status") return true;
+    if (logicalTable == "Users" &&
+        (low == "display_name" || low == "email" || low == "password" || low == "type")) {
+        return true;
+    }
+    return false;
 }
 
 std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val* obj) {
     std::lock_guard lock(mWriteMutex);
     const std::string t = tableName(logicalTable);
 
-    // Inspect valid columns in table
-    std::unordered_set<std::string> validCols;
+    // Map lowercase column name -> canonical SQLite column name (SQLite columns are case-insensitive)
+    std::unordered_map<std::string, std::string> canonicalCols;
     {
         StmtGuard sg;
         sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + t + ");");
-        while (sqlite3_step(sg.stmt) == SQLITE_ROW) validCols.insert(colText(sg.stmt, 1));
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            std::string col = colText(sg.stmt, 1);
+            canonicalCols[util::toLower(col)] = std::move(col);
+        }
     }
 
     std::vector<std::string> cols;
     std::vector<yyjson_val*> vals;
+    std::unordered_set<std::string> seenLower;
     bool hasCreated = false, hasUpdated = false, hasStatus = false;
+    bool hasDisplayName = false, hasEmail = false, hasPassword = false, hasType = false;
+    bool hasNonNullUrl = false;
 
     std::size_t idx = 0, max = 0;
     yyjson_val *key = nullptr, *val = nullptr;
     yyjson_obj_foreach(obj, idx, max, key, val) {
         std::string_view k(yyjson_get_str(key), yyjson_get_len(key));
-        if (k == "objectId" || k == "id") continue;
-        if (logicalTable == "Counter" && !validCols.contains(std::string(k)) && util::isValidCounterType(k)) {
-            ensureCounterColumn(k);
-            validCols.insert(std::string(k));
-        } else if (logicalTable == "Users" && !validCols.contains(std::string(k)) && util::isValidOAuthProviderName(k)) {
-            ensureUserOAuthColumn(k);
-            validCols.insert(std::string(k));
-        }
-        if (!validCols.contains(std::string(k))) continue;
-        // Skip JSON null on NOT NULL columns so schema/import defaults apply cleanly (#3006)
-        if (yyjson_is_null(val)) {
-            if (k == "createdAt" || k == "updatedAt") continue;
-            if (logicalTable == "Comment" && k == "status") continue;
-            if (logicalTable == "Users" &&
-                (k == "display_name" || k == "email" || k == "password" || k == "type")) {
-                continue;
+        std::string low = util::toLower(k);
+        if (low == "objectid" || low == "id") continue;
+        if (seenLower.contains(low)) continue;
+
+        auto it = canonicalCols.find(low);
+        if (it == canonicalCols.end()) {
+            if (logicalTable == "Counter" && util::isValidCounterType(k)) {
+                if (ensureCounterColumn(k)) {
+                    canonicalCols[low] = std::string(k);
+                    it = canonicalCols.find(low);
+                }
+            } else if (logicalTable == "Users" &&
+                       !isNonOAuthUserMetadataKey(low) &&
+                       util::isValidOAuthProviderName(k)) {
+                if (ensureUserOAuthColumn(k)) {
+                    canonicalCols[low] = std::string(k);
+                    it = canonicalCols.find(low);
+                }
             }
         }
-        if (k == "createdAt") hasCreated = true;
-        if (k == "updatedAt") hasUpdated = true;
-        if (k == "status") hasStatus = true;
-        cols.emplace_back(k);
+        if (it == canonicalCols.end()) continue;
+
+        // Skip JSON null on NOT NULL columns so schema/import defaults apply cleanly (#3006)
+        if (yyjson_is_null(val) && isNotNullColumn(logicalTable, low)) {
+            continue;
+        }
+
+        seenLower.insert(low);
+        if (low == "createdat") hasCreated = true;
+        else if (low == "updatedat") hasUpdated = true;
+        else if (low == "status") hasStatus = true;
+        else if (low == "display_name") hasDisplayName = true;
+        else if (low == "email") hasEmail = true;
+        else if (low == "password") hasPassword = true;
+        else if (low == "type") hasType = true;
+        else if (low == "url" && !yyjson_is_null(val)) hasNonNullUrl = true;
+
+        cols.push_back(it->second);
         vals.push_back(val);
     }
 
     std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
     std::vector<std::pair<std::string, std::string>> defaults;
-    if (!hasCreated) defaults.emplace_back("createdAt", nowIso);
-    if (!hasUpdated) defaults.emplace_back("updatedAt", nowIso);
-    if (logicalTable == "Comment" && !hasStatus) defaults.emplace_back("status", "approved");
+    if (!hasCreated && canonicalCols.contains("createdat")) {
+        defaults.emplace_back(canonicalCols["createdat"], nowIso);
+    }
+    if (!hasUpdated && canonicalCols.contains("updatedat")) {
+        defaults.emplace_back(canonicalCols["updatedat"], nowIso);
+    }
+    if (logicalTable == "Comment" && !hasStatus && canonicalCols.contains("status")) {
+        defaults.emplace_back(canonicalCols["status"], "approved");
+    }
+    if (logicalTable == "Users") {
+        if (!hasDisplayName && canonicalCols.contains("display_name")) {
+            defaults.emplace_back(canonicalCols["display_name"], "");
+        }
+        if (!hasEmail && canonicalCols.contains("email")) {
+            defaults.emplace_back(canonicalCols["email"], "");
+        }
+        if (!hasPassword && canonicalCols.contains("password")) {
+            defaults.emplace_back(canonicalCols["password"], "");
+        }
+        if (!hasType && canonicalCols.contains("type")) {
+            defaults.emplace_back(canonicalCols["type"], "guest");
+        }
+    }
 
     std::string colSql;
     for (const auto& c : cols) {
@@ -2010,11 +2094,34 @@ std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val
         colSql += "\"" + c + "\"";
     }
 
+    // Official Waline exports (LeanCloud/MySQL/PG/SQLite) may contain duplicate Counter rows
+    // for the same URL; merge them atomically instead of failing UNIQUE constraint on wl_Counter.url.
+    std::string conflictSql;
+    if (logicalTable == "Counter" && mCounterUrlUnique && hasNonNullUrl) {
+        std::string updates;
+        for (const auto& c : cols) {
+            std::string clow = util::toLower(c);
+            if (clow == "url" || clow == "createdat" || clow == "updatedat") continue;
+            if (!updates.empty()) updates += ", ";
+            updates += "\"" + c + "\" = COALESCE(CAST(" + t + ".\"" + c +
+                       "\" AS INTEGER), 0) + COALESCE(CAST(excluded.\"" + c + "\" AS INTEGER), 0)";
+        }
+        if (canonicalCols.contains("updatedat")) {
+            if (!updates.empty()) updates += ", ";
+            const std::string& updCol = canonicalCols["updatedat"];
+            updates += "\"" + updCol + "\" = excluded.\"" + updCol + "\"";
+        }
+        if (!updates.empty()) {
+            conflictSql = " ON CONFLICT(\"" + canonicalCols["url"] + "\") DO UPDATE SET " + updates;
+        }
+    }
+
     std::size_t totalParams = cols.size() + defaults.size();
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
         mWriteConn,
-        "INSERT INTO " + t + " (" + colSql + ") VALUES (" + makePlaceholders(totalParams) + ") RETURNING *"
+        "INSERT INTO " + t + " (" + colSql + ") VALUES (" + makePlaceholders(totalParams) + ")" +
+        conflictSql + " RETURNING *"
     );
     int bIdx = 1;
     for (yyjson_val* v : vals) bindJsonVal(sg.stmt, bIdx++, v);
@@ -2035,26 +2142,48 @@ std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::strin
     std::lock_guard lock(mWriteMutex);
     const std::string t = tableName(logicalTable);
 
-    std::unordered_set<std::string> validCols;
+    std::unordered_map<std::string, std::string> canonicalCols;
     {
         StmtGuard sg;
         sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + t + ");");
-        while (sqlite3_step(sg.stmt) == SQLITE_ROW) validCols.insert(colText(sg.stmt, 1));
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            std::string col = colText(sg.stmt, 1);
+            canonicalCols[util::toLower(col)] = std::move(col);
+        }
     }
 
     std::vector<std::string> cols;
     std::vector<yyjson_val*> vals;
+    std::unordered_set<std::string> seenLower;
     std::size_t idx = 0, max = 0;
     yyjson_val *key = nullptr, *val = nullptr;
     yyjson_obj_foreach(obj, idx, max, key, val) {
         std::string_view k(yyjson_get_str(key), yyjson_get_len(key));
-        if (k == "objectId" || k == "id" || k == "createdAt" || k == "updatedAt") continue;
-        if (logicalTable == "Counter" && !validCols.contains(std::string(k)) && util::isValidCounterType(k)) {
-            ensureCounterColumn(k);
-            validCols.insert(std::string(k));
+        std::string low = util::toLower(k);
+        if (low == "objectid" || low == "id" || low == "createdat" || low == "updatedat") continue;
+        if (seenLower.contains(low)) continue;
+
+        auto it = canonicalCols.find(low);
+        if (it == canonicalCols.end()) {
+            if (logicalTable == "Counter" && util::isValidCounterType(k)) {
+                if (ensureCounterColumn(k)) {
+                    canonicalCols[low] = std::string(k);
+                    it = canonicalCols.find(low);
+                }
+            } else if (logicalTable == "Users" &&
+                       !isNonOAuthUserMetadataKey(low) &&
+                       util::isValidOAuthProviderName(k)) {
+                if (ensureUserOAuthColumn(k)) {
+                    canonicalCols[low] = std::string(k);
+                    it = canonicalCols.find(low);
+                }
+            }
         }
-        if (!validCols.contains(std::string(k))) continue;
-        cols.emplace_back(k);
+        if (it == canonicalCols.end()) continue;
+        if (yyjson_is_null(val) && isNotNullColumn(logicalTable, low)) continue;
+
+        seenLower.insert(low);
+        cols.push_back(it->second);
         vals.push_back(val);
     }
 
@@ -2063,8 +2192,13 @@ std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::strin
         if (!setSql.empty()) setSql += ", ";
         setSql += "\"" + c + "\" = ?";
     }
-    if (!setSql.empty()) setSql += ", ";
-    setSql += "\"updatedAt\" = ?";
+    if (canonicalCols.contains("updatedat")) {
+        if (!setSql.empty()) setSql += ", ";
+        setSql += "\"" + canonicalCols["updatedat"] + "\" = ?";
+    }
+    if (setSql.empty()) {
+        return "[]";
+    }
 
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
@@ -2073,13 +2207,19 @@ std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::strin
     );
     int bIdx = 1;
     for (yyjson_val* v : vals) bindJsonVal(sg.stmt, bIdx++, v);
-    bindText(sg.stmt, bIdx++, util::formatIso8601Utc(util::nowEpochMs()));
+    if (canonicalCols.contains("updatedat")) {
+        bindText(sg.stmt, bIdx++, util::formatIso8601Utc(util::nowEpochMs()));
+    }
     bindText(sg.stmt, bIdx++, objectId);
 
     json::WriteDoc doc;
     yyjson_mut_val* arr = doc.arr();
-    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) {
         doc.appendVal(arr, stmtRowToJson(sg.stmt, doc));
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Update row failed: ") + sqlite3_errmsg(mWriteConn));
     }
     doc.setRoot(arr);
     if (logicalTable == "Counter") mCounterGen.fetch_add(1, std::memory_order_release);

@@ -18,12 +18,14 @@ namespace xaline::waline {
 // ============================================================================
 
 http::Response WalineService::handleUserGet(const RequestCtx& ctx) {
-    // Admin single user lookup by ?email=...
-    if (auto emailOpt = ctx.req.query.get("email"); emailOpt && !emailOpt->empty()) {
+    // Admin single user lookup by ?email=... (used by @waline/admin migration import)
+    if (ctx.req.query.has("email")) {
         if (!ctx.isLoggedIn()) return failResponse(401, 401, "UNAUTHORIZED", "", ctx.deprecated);
         if (!ctx.isAdmin()) return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
 
-        auto u = mStore.getUserByEmail(*emailOpt);
+        auto email = ctx.req.query.get("email").value_or("");
+        if (email.empty()) return okEmptyResponse(ctx.deprecated);
+        auto u = mStore.getUserByEmail(email);
         if (!u) return okEmptyResponse(ctx.deprecated);
         json::WriteDoc doc;
         doc.setRoot(formatUserJson(*u, doc));

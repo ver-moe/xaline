@@ -1,5 +1,6 @@
 #include "waline/WalineService.h"
 
+#include "util/Log.h"
 #include "util/StringUtil.h"
 
 namespace xaline::waline {
@@ -35,8 +36,13 @@ http::Response WalineService::handleDbPost(const RequestCtx& ctx) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"data","rule":"object"})");
     }
 
-    std::string inserted = mStore.importRowJson(table, bodyDoc.root());
-    return okResponse(inserted, false, ctx.deprecated);
+    try {
+        std::string inserted = mStore.importRowJson(table, bodyDoc.root());
+        return okResponse(inserted, false, ctx.deprecated);
+    } catch (const std::exception& ex) {
+        log::error("DB import (POST /api/db?table={}) failed: {}", table, ex.what());
+        return failResponse(500, 500, ex.what(), "", ctx.deprecated);
+    }
 }
 
 http::Response WalineService::handleDbPut(const RequestCtx& ctx) {
@@ -58,8 +64,13 @@ http::Response WalineService::handleDbPut(const RequestCtx& ctx) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"data","rule":"object"})");
     }
 
-    std::string updated = mStore.updateRowJson(table, objectId, bodyDoc.root());
-    return okResponse(updated, false, ctx.deprecated);
+    try {
+        std::string updated = mStore.updateRowJson(table, objectId, bodyDoc.root());
+        return okResponse(updated, false, ctx.deprecated);
+    } catch (const std::exception& ex) {
+        log::error("DB update (PUT /api/db?table={}&objectId={}) failed: {}", table, objectId, ex.what());
+        return failResponse(500, 500, ex.what(), "", ctx.deprecated);
+    }
 }
 
 http::Response WalineService::handleDbDelete(const RequestCtx& ctx) {

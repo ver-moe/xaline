@@ -224,8 +224,8 @@ private:
     sqlite3* openConnection(bool readOnly);
     void execSql(sqlite3* conn, const std::string& sql);
     void refreshSchemaColumns();
-    void ensureCounterColumn(std::string_view col);
-    void ensureUserOAuthColumn(std::string_view col);
+    bool ensureCounterColumn(std::string_view col);
+    bool ensureUserOAuthColumn(std::string_view col);
     static CommentRow readCommentRow(sqlite3_stmt* stmt);
     static UserRow readUserRow(sqlite3_stmt* stmt);
     static yyjson_mut_val* stmtRowToJson(sqlite3_stmt* stmt, json::WriteDoc& doc);
