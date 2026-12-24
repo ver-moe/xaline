@@ -129,6 +129,8 @@ public:
     std::vector<CommentRow> listRecentComments(int count, std::string_view viewerUserId);
 
     AdminCommentPageResult listCommentsForAdmin(
+        bool filterMine,
+        std::string_view ownerUserId,
         std::string_view ownerMail,
         std::string_view status,
         std::string_view keyword,

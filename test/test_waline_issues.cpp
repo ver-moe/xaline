@@ -1938,6 +1938,231 @@ int main() {
                     "Restored reply relationship missing: " + rTree.body);
     });
 
+    // Real-world Profile Email Change E2E regression:
+    // Changing email in /ui/profile (PUT /api/user) must atomically update ALL of the user's comments
+    // (logged-in with mail, logged-in with NULL/empty mail, unlinked/imported approved comments with old email,
+    // and orphaned-user_id comments with old email), preserve "Mine" (owner=mine) association, invalidate public
+    // read cache, keep RSS/export/levels/leaderboard consistent, and NEVER touch other users' or waiting/spam rows.
+    runIssue("PROFILE-EMAIL-SYNC", "fixed", "Changing user email updates all own comments completely and preserves owner=mine", [&] {
+        Config eCfg;
+        eCfg.disableOAuthDiscovery = true;
+        eCfg.levels = std::vector<int>{0, 2, 5};
+        eCfg.readCacheMaxBytes = 256 * 1024;
+        TestServer eSrv(eCfg);
+
+        std::string adminId, otherId;
+        std::string adminTok = eSrv.registerAndLogin("old-owner@site.com", "OwnerPass123", "OldOwner", &adminId);
+        std::string otherTok = eSrv.registerAndLogin("other-user@site.com", "OtherPass123", "OtherUser", &otherId);
+
+        // 1) Logged-in comment with old email
+        auto r1 = eSrv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/email-test","nick":"OldOwner","mail":"old-owner@site.com","link":"https://old.site","comment":"Owned with mail"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(r1.status == 200, "Create c1 failed: " + r1.body);
+        std::string c1Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
+
+        // 2) Logged-in comment posted without mail field (must still get user's mail & stay linked)
+        auto r2 = eSrv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/email-test","comment":"Owned without mail field"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(r2.status == 200, "Create c2 failed: " + r2.body);
+        std::string c2Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r2.body).root(), "data"), "objectId")));
+
+        // 3) Legacy/imported approved comment with old email (mixed case) and NO user_id
+        auto r3 = eSrv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/email-test","nick":"OldOwner","mail":"OLD-OWNER@site.com","link":"https://old.site","comment":"Legacy unlinked approved","status":"approved"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(r3.status == 200, "Import legacy c3 failed: " + r3.body);
+        std::string c3Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r3.body).root(), "data"), "objectId")));
+
+        // 4) Legacy/imported comment with orphaned user_id ("9999") and old email
+        auto r4 = eSrv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/email-test","user_id":"9999","nick":"OldOwner","mail":"old-owner@site.com","link":"https://old.site","comment":"Orphaned user_id comment","status":"approved"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(r4.status == 200, "Import orphan c4 failed: " + r4.body);
+        std::string c4Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r4.body).root(), "data"), "objectId")));
+
+        // 5) Spoofed waiting comment with old email and NO user_id (MUST NOT be rewritten on email change!)
+        auto rSpoof = eSrv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/email-test","nick":"Spoofer","mail":"old-owner@site.com","comment":"Waiting spoof","status":"waiting"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rSpoof.status == 200, "Import spoof failed: " + rSpoof.body);
+        std::string spoofId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rSpoof.body).root(), "data"), "objectId")));
+
+        // 6) Another registered user's comment (plus reply to c1 for RSS verification)
+        auto rOther = eSrv.sendJson(
+            "POST", "/api/comment",
+            "{\"url\":\"/email-test\",\"comment\":\"Reply from OtherUser\",\"pid\":" + json::quoteString(c1Id) +
+            ",\"rid\":" + json::quoteString(c1Id) + "}",
+            {{"Authorization", "Bearer " + otherTok}}
+        );
+        EXPECT_TRUE(rOther.status == 200, "Create other comment failed: " + rOther.body);
+        std::string otherCmtId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rOther.body).root(), "data"), "objectId")));
+
+        // 7) Anonymous no-email visitor comment (must remain untouched)
+        auto rAnon = eSrv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/email-test","nick":"Anon","comment":"Anonymous no mail"})"
+        );
+        EXPECT_TRUE(rAnon.status == 200, "Create anon failed: " + rAnon.body);
+
+        // Warm anonymous public read cache before email change
+        auto rWarm = runtime::HttpClient::get(eSrv.base + "/api/comment?path=%2Femail-test");
+        EXPECT_TRUE(rWarm.status == 200, "Warm cache GET failed");
+
+        // Change email, display_name, and url in profile settings (exact @waline/admin PUT /api/user payload)
+        auto rPut = eSrv.sendJson(
+            "PUT", "/api/user",
+            R"({"display_name":"NewOwner","url":"https://new.site","label":"Admin","email":"new-owner@site.com"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rPut.status == 200 &&
+                    *json::asInt(yyjson_obj_get(json::ReadDoc::parse(rPut.body).root(), "errno")) == 0,
+                    "PUT /api/user failed: " + rPut.body);
+
+        const std::string expectedAvatar = "https://seccdn.libravatar.org/avatar/" + crypto::md5Hex("new-owner@site.com");
+
+        // Verify A: Admin "Mine" (owner=mine&status=approved) returns ALL 4 of owner's comments (c1, c2, c3, c4)
+        // and EXCLUDES otherUser and anon comments!
+        auto rMine = runtime::HttpClient::get(
+            eSrv.base + "/api/comment?type=list&owner=mine&status=approved&page=1&pageSize=20",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rMine.status == 200, "GET owner=mine failed: " + rMine.body);
+        auto mineDoc = json::ReadDoc::parse(rMine.body);
+        yyjson_val* mineData = yyjson_obj_get(yyjson_obj_get(mineDoc.root(), "data"), "data");
+        EXPECT_TRUE(yyjson_arr_size(mineData) == 4,
+                    "Expected 4 comments in owner=mine after email change, got " +
+                    std::to_string(yyjson_arr_size(mineData)) + " | body: " + rMine.body);
+
+        std::unordered_set<std::string> mineIds;
+        std::size_t idx = 0, max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(mineData, idx, max, item) {
+            std::string oid(*json::asString(yyjson_obj_get(item, "objectId")));
+            std::string mail(*json::asString(yyjson_obj_get(item, "mail")));
+            std::string nick(*json::asString(yyjson_obj_get(item, "nick")));
+            std::string link(*json::asString(yyjson_obj_get(item, "link")));
+            std::string av(*json::asString(yyjson_obj_get(item, "avatar")));
+            mineIds.insert(oid);
+            EXPECT_TRUE(mail == "new-owner@site.com", "Stale mail on comment " + oid + ": " + mail);
+            EXPECT_TRUE(nick == "NewOwner", "Stale nick on comment " + oid + ": " + nick);
+            EXPECT_TRUE(link == "https://new.site", "Stale link on comment " + oid + ": " + link);
+            EXPECT_TRUE(av == expectedAvatar, "Stale avatar on comment " + oid + ": " + av);
+        }
+        EXPECT_TRUE(mineIds.contains(c1Id) && mineIds.contains(c2Id) && mineIds.contains(c3Id) && mineIds.contains(c4Id),
+                    "Missing one of owner's comments in owner=mine");
+        EXPECT_TRUE(!mineIds.contains(otherCmtId), "Other user's comment leaked into owner=mine!");
+
+        // Verify B: Spoofed waiting comment was NOT rewritten to new-owner@site.com
+        auto rWait = runtime::HttpClient::get(
+            eSrv.base + "/api/comment?type=list&owner=all&status=waiting",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        auto waitDoc = json::ReadDoc::parse(rWait.body);
+        yyjson_val* waitArr = yyjson_obj_get(yyjson_obj_get(waitDoc.root(), "data"), "data");
+        EXPECT_TRUE(yyjson_arr_size(waitArr) == 1, "Expected 1 waiting spoof comment");
+        yyjson_val* w0 = yyjson_arr_get_first(waitArr);
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(w0, "objectId")) == spoofId &&
+                    *json::asString(yyjson_obj_get(w0, "mail")) == "old-owner@site.com",
+                    "Waiting spoof comment should NOT have been rewritten: " + rWait.body);
+
+        // Verify C: Public GET /api/comment?path=/email-test reflects fresh avatar/nick/link (cache invalidated!)
+        auto rPub = runtime::HttpClient::get(eSrv.base + "/api/comment?path=%2Femail-test&pageSize=20");
+        EXPECT_TRUE(rPub.status == 200, "Public GET failed");
+        auto pubDoc = json::ReadDoc::parse(rPub.body);
+        yyjson_val* pubArr = yyjson_obj_get(yyjson_obj_get(pubDoc.root(), "data"), "data");
+        int updatedPubCount = 0;
+        yyjson_arr_foreach(pubArr, idx, max, item) {
+            std::string oid(*json::asString(yyjson_obj_get(item, "objectId")));
+            if (oid == c1Id || oid == c2Id || oid == c3Id || oid == c4Id) {
+                EXPECT_TRUE(*json::asString(yyjson_obj_get(item, "nick")) == "NewOwner", "Public nick stale for " + oid);
+                EXPECT_TRUE(*json::asString(yyjson_obj_get(item, "avatar")) == expectedAvatar, "Public avatar stale for " + oid);
+                if (oid == c1Id || oid == c2Id) {
+                    // 2 approved comments owned by user_id -> level 1 (thresholds {0, 2, 5})
+                    EXPECT_TRUE(*json::asInt(yyjson_obj_get(item, "level")) == 1,
+                                "Expected level=1 for user_id comments, body=" + rPub.body);
+                }
+                ++updatedPubCount;
+            }
+        }
+        EXPECT_TRUE(updatedPubCount == 4, "Expected all 4 owner roots in public GET");
+
+        // Verify D: Posting a new comment while logged in with stale body.mail stores canonical new email
+        auto rStalePost = eSrv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/email-test","nick":"OldOwner","mail":"old-owner@site.com","link":"https://old.site","comment":"Post from stale browser tab"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rStalePost.status == 200, "Post from stale tab failed: " + rStalePost.body);
+        std::string c5Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rStalePost.body).root(), "data"), "objectId")));
+
+        // Verify E: Raw DB export (/api/db) has new-owner@site.com on ALL 5 of owner's comments (no stale DB mail!)
+        auto rDb = runtime::HttpClient::get(eSrv.base + "/api/db", {{"Authorization", "Bearer " + adminTok}});
+        auto dbDoc = json::ReadDoc::parse(rDb.body);
+        yyjson_val* dbComments = yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(dbDoc.root(), "data"), "data"), "Comment");
+        int syncedInDb = 0;
+        yyjson_arr_foreach(dbComments, idx, max, item) {
+            std::string oid(*json::asString(yyjson_obj_get(item, "objectId")));
+            if (oid == c1Id || oid == c2Id || oid == c3Id || oid == c4Id || oid == c5Id) {
+                EXPECT_TRUE(*json::asString(yyjson_obj_get(item, "mail")) == "new-owner@site.com",
+                            "DB row still has stale mail for " + oid + ": " + rDb.body);
+                ++syncedInDb;
+            }
+        }
+        EXPECT_TRUE(syncedInDb == 5, "Expected all 5 owner comments synced in DB");
+
+        // Verify F: RSS reply feed using new email finds reply to c1 (originally posted under old email)
+        auto rRss = runtime::HttpClient::get(eSrv.base + "/api/comment/rss?email=new-owner%40site.com");
+        EXPECT_TRUE(rRss.status == 200 && rRss.body.find("Reply from OtherUser") != std::string::npos,
+                    "RSS by new email missed reply to prior comment: " + rRss.body);
+
+        // Verify G: Login works with new email (case-insensitive) and fails with old email
+        auto rOldLogin = eSrv.sendJson("POST", "/api/token", R"({"email":"old-owner@site.com","password":"OwnerPass123"})");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rOldLogin.body).root(), "errno")) != 0,
+                    "Old email should no longer log in!");
+        auto rNewLogin = eSrv.sendJson("POST", "/api/token", R"({"email":"NEW-OWNER@site.com","password":"OwnerPass123"})");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rNewLogin.body).root(), "errno")) == 0,
+                    "New email login failed: " + rNewLogin.body);
+
+        // Verify H: OAuth-only admin with empty email setting email for first time does NOT hijack anonymous no-email comments
+        Config oaCfg;
+        oaCfg.disableOAuthDiscovery = true;
+        TestServer oaSrv(oaCfg);
+        // Bootstrap an admin, then clear email directly via /api/db?table=Users to simulate OAuth-only admin
+        std::string oaAdminId;
+        std::string oaTok = oaSrv.registerAndLogin("temp-oa@site.com", "Pass123456", "OAuthAdmin", &oaAdminId);
+        auto rClrMail = oaSrv.sendJson("PUT", "/api/db?table=Users&objectId=" + oaAdminId,
+                                       R"({"email":""})", {{"Authorization", "Bearer " + oaTok}});
+        EXPECT_TRUE(rClrMail.status == 200, "Clear email failed");
+        auto rOaAnon = oaSrv.sendJson("POST", "/api/comment", R"({"url":"/oa","nick":"Guest","comment":"Guest no email"})");
+        EXPECT_TRUE(rOaAnon.status == 200, "Guest no-email post failed");
+        auto rOaMineEmpty = runtime::HttpClient::get(oaSrv.base + "/api/comment?type=list&owner=mine&status=approved",
+                                                     {{"Authorization", "Bearer " + oaTok}});
+        auto oaMineDoc = json::ReadDoc::parse(rOaMineEmpty.body);
+        EXPECT_TRUE(yyjson_arr_size(yyjson_obj_get(yyjson_obj_get(oaMineDoc.root(), "data"), "data")) == 0,
+                    "OAuth-only admin owner=mine leaked anonymous comments: " + rOaMineEmpty.body);
+        auto rOaSetMail = oaSrv.sendJson("PUT", "/api/user", R"({"email":"bound@site.com"})",
+                                         {{"Authorization", "Bearer " + oaTok}});
+        EXPECT_TRUE(rOaSetMail.status == 200, "OAuth admin bind email failed");
+        auto rOaAll = runtime::HttpClient::get(oaSrv.base + "/api/comment?type=list&owner=all&status=approved",
+                                               {{"Authorization", "Bearer " + oaTok}});
+        auto oaAllDoc = json::ReadDoc::parse(rOaAll.body);
+        yyjson_val* oaFirst = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(oaAllDoc.root(), "data"), "data"));
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(oaFirst, "mail")) == "",
+                    "OAuth admin binding first email must NOT overwrite anonymous no-email comment: " + rOaAll.body);
+    });
+
     // ========================================================================
     // Final Summary
     // ========================================================================

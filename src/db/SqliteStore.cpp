@@ -354,6 +354,7 @@ void SqliteStore::init() {
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_mail\" ON " + tComment + " (\"mail\");");
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_user_id\" ON " + tComment + " (\"user_id\");");
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "users_email\" ON " + tUsers + " (\"email\");");
+    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "users_email_lower\" ON " + tUsers + " (LOWER(\"email\"));");
 
     // Try creating UNIQUE index on Counter(url) for atomic ON CONFLICT upsert; fall back safely on dirty legacy DBs
     try {
@@ -772,6 +773,8 @@ std::vector<CommentRow> SqliteStore::listRecentComments(int count, std::string_v
 }
 
 AdminCommentPageResult SqliteStore::listCommentsForAdmin(
+    bool filterMine,
+    std::string_view ownerUserId,
     std::string_view ownerMail,
     std::string_view status,
     std::string_view keyword,
@@ -780,13 +783,31 @@ AdminCommentPageResult SqliteStore::listCommentsForAdmin(
 ) {
     ReadLease lease(this);
     const std::string t = tableName("Comment");
+    const std::string tUsers = tableName("Users");
     AdminCommentPageResult res;
 
     std::vector<std::string> clauses;
     std::vector<std::string> binds;
-    if (!ownerMail.empty()) {
-        clauses.push_back("\"mail\" = ?");
-        binds.emplace_back(ownerMail);
+    if (filterMine) {
+        std::string_view mailTrimmed = util::trimView(ownerMail);
+        if (!ownerUserId.empty() && !mailTrimmed.empty()) {
+            clauses.push_back(
+                "(CAST(\"user_id\" AS TEXT) = ? OR ("
+                "(COALESCE(CAST(\"user_id\" AS TEXT), '') IN ('', '0') "
+                "OR NOT EXISTS (SELECT 1 FROM " + tUsers + " AS u WHERE CAST(u.\"id\" AS TEXT) = CAST(" + t + ".\"user_id\" AS TEXT))) "
+                "AND LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?)))"
+            );
+            binds.emplace_back(ownerUserId);
+            binds.emplace_back(mailTrimmed);
+        } else if (!ownerUserId.empty()) {
+            clauses.push_back("CAST(\"user_id\" AS TEXT) = ?");
+            binds.emplace_back(ownerUserId);
+        } else if (!mailTrimmed.empty()) {
+            clauses.push_back("LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?)");
+            binds.emplace_back(mailTrimmed);
+        } else {
+            clauses.push_back("1=0");
+        }
     }
     if (!status.empty()) {
         if (status == "approved") {
@@ -934,9 +955,17 @@ std::vector<AuthorCount> SqliteStore::topCommenters(int limit) {
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
         lease.conn->db,
-        "SELECT CAST(\"user_id\" AS TEXT), \"mail\", COUNT(*) AS cnt FROM " + t +
+        "SELECT "
+        "CASE WHEN COALESCE(CAST(\"user_id\" AS TEXT), '') NOT IN ('', '0') "
+        "THEN CAST(\"user_id\" AS TEXT) ELSE '' END AS grp_uid, "
+        "MAX(LOWER(TRIM(COALESCE(\"mail\", '')))) AS any_mail, "
+        "COUNT(*) AS cnt FROM " + t +
         " WHERE COALESCE(\"status\", '') NOT IN ('waiting', 'spam') "
-        "GROUP BY CAST(\"user_id\" AS TEXT), \"mail\" ORDER BY cnt DESC LIMIT ?"
+        "AND (COALESCE(CAST(\"user_id\" AS TEXT), '') NOT IN ('', '0') OR TRIM(COALESCE(\"mail\", '')) != '') "
+        "GROUP BY grp_uid, "
+        "CASE WHEN COALESCE(CAST(\"user_id\" AS TEXT), '') NOT IN ('', '0') "
+        "THEN '' ELSE LOWER(TRIM(COALESCE(\"mail\", ''))) END "
+        "ORDER BY cnt DESC LIMIT ?"
     );
     sqlite3_bind_int(sg.stmt, 1, limit);
     std::vector<AuthorCount> out;
@@ -951,9 +980,10 @@ std::optional<CommentRow> SqliteStore::findLatestCommentByMail(std::string_view 
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
         lease.conn->db,
-        "SELECT * FROM " + tableName("Comment") + " WHERE \"mail\" = ? ORDER BY \"id\" DESC LIMIT 1"
+        "SELECT * FROM " + tableName("Comment") +
+        " WHERE LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?) ORDER BY \"id\" DESC LIMIT 1"
     );
-    bindText(sg.stmt, 1, mail);
+    bindText(sg.stmt, 1, util::trimView(mail));
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) return readCommentRow(sg.stmt);
     return std::nullopt;
 }
@@ -1343,14 +1373,25 @@ std::vector<CommentRow> SqliteStore::listRssComments(
     }
 
     if (!email.empty() || !userId.empty()) {
-        std::string cond;
-        if (!email.empty() && !userId.empty()) {
-            cond = "(\"mail\" = ? OR CAST(\"user_id\" AS TEXT) = ?)";
-        } else if (!email.empty()) {
-            cond = "\"mail\" = ?";
-        } else {
-            cond = "CAST(\"user_id\" AS TEXT) = ?";
+        const std::string tUsers = tableName("Users");
+        std::string_view mailTrimmed = util::trimView(email);
+        std::vector<std::string> condParts;
+        std::vector<std::string> condBinds;
+        if (!mailTrimmed.empty()) {
+            condParts.push_back(
+                "(LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?) "
+                "OR CAST(\"user_id\" AS TEXT) IN (SELECT CAST(\"id\" AS TEXT) FROM " + tUsers + " WHERE LOWER(\"email\") = LOWER(?)))"
+            );
+            condBinds.emplace_back(mailTrimmed);
+            condBinds.emplace_back(mailTrimmed);
         }
+        if (!userId.empty()) {
+            condParts.push_back("CAST(\"user_id\" AS TEXT) = ?");
+            condBinds.emplace_back(userId);
+        }
+        std::string cond = (condParts.size() == 2)
+            ? ("(" + condParts[0] + " OR " + condParts[1] + ")")
+            : condParts[0];
         StmtGuard sg;
         sg.stmt = prepareOrThrow(
             lease.conn->db,
@@ -1361,8 +1402,7 @@ std::vector<CommentRow> SqliteStore::listRssComments(
             ") ORDER BY \"insertedAt\" DESC, \"id\" DESC LIMIT ?"
         );
         int idx = 1;
-        if (!email.empty()) bindText(sg.stmt, idx++, email);
-        if (!userId.empty()) bindText(sg.stmt, idx++, userId);
+        for (const auto& b : condBinds) bindText(sg.stmt, idx++, b);
         sqlite3_bind_int(sg.stmt, idx++, limit);
         std::vector<CommentRow> out;
         while (sqlite3_step(sg.stmt) == SQLITE_ROW) out.push_back(readCommentRow(sg.stmt));
@@ -1629,11 +1669,12 @@ std::optional<UserRow> SqliteStore::getUserById(std::string_view id, bool exclud
 }
 
 std::optional<UserRow> SqliteStore::getUserByEmail(std::string_view email) {
+    email = util::trimView(email);
     if (email.empty()) return std::nullopt;
     ReadLease lease(this);
     CachedStmt sg(
         *lease.conn,
-        "SELECT * FROM " + tableName("Users") + " WHERE \"email\" = ? LIMIT 1"
+        "SELECT * FROM " + tableName("Users") + " WHERE LOWER(\"email\") = LOWER(?) LIMIT 1"
     );
     bindText(sg.stmt, 1, email);
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
@@ -1717,8 +1758,8 @@ std::optional<UserRow> SqliteStore::createUserAccount(const UserRow& user, bool 
         std::optional<UserRow> existing;
         if (!user.email.empty()) {
             StmtGuard check;
-            check.stmt = prepareOrThrow(mWriteConn, "SELECT * FROM " + t + " WHERE \"email\" = ? LIMIT 1");
-            bindText(check.stmt, 1, user.email);
+            check.stmt = prepareOrThrow(mWriteConn, "SELECT * FROM " + t + " WHERE LOWER(\"email\") = LOWER(?) LIMIT 1");
+            bindText(check.stmt, 1, util::trimView(user.email));
             if (sqlite3_step(check.stmt) == SQLITE_ROW) {
                 existing = readUserRow(check.stmt);
             }
@@ -1838,29 +1879,128 @@ std::optional<UserRow> SqliteStore::updateUser(std::string_view id, const UserPa
     }
     if (sets.empty()) return std::nullopt;
 
+    const std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
     sets.push_back("\"updatedAt\" = ?");
-    binds.push_back(util::formatIso8601Utc(util::nowEpochMs()));
+    binds.push_back(nowIso);
 
     std::string setSql;
     for (std::size_t i = 0; i < sets.size(); ++i) {
         if (i > 0) setSql += ", ";
         setSql += sets[i];
     }
-    StmtGuard sg;
-    sg.stmt = prepareOrThrow(
-        mWriteConn,
-        "UPDATE " + tableName("Users") + " SET " + setSql + " WHERE CAST(\"id\" AS TEXT) = ? RETURNING *"
-    );
-    int idx = 1;
-    for (const auto& b : binds) bindText(sg.stmt, idx++, b);
-    bindText(sg.stmt, idx++, id);
-    if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-        UserRow row = readUserRow(sg.stmt);
-        drainStmt(sg.stmt);
+
+    const std::string tUsers = tableName("Users");
+    const std::string tComment = tableName("Comment");
+
+    execSql(mWriteConn, "BEGIN IMMEDIATE;");
+    try {
+        std::optional<UserRow> oldUser;
+        {
+            StmtGuard sel;
+            sel.stmt = prepareOrThrow(mWriteConn, "SELECT * FROM " + tUsers + " WHERE CAST(\"id\" AS TEXT) = ? LIMIT 1");
+            bindText(sel.stmt, 1, id);
+            if (sqlite3_step(sel.stmt) == SQLITE_ROW) {
+                oldUser = readUserRow(sel.stmt);
+                drainStmt(sel.stmt);
+            }
+        }
+        if (!oldUser) {
+            execSql(mWriteConn, "ROLLBACK;");
+            return std::nullopt;
+        }
+
+        std::optional<UserRow> updatedUser;
+        {
+            StmtGuard sg;
+            sg.stmt = prepareOrThrow(
+                mWriteConn,
+                "UPDATE " + tUsers + " SET " + setSql + " WHERE CAST(\"id\" AS TEXT) = ? RETURNING *"
+            );
+            int idx = 1;
+            for (const auto& b : binds) bindText(sg.stmt, idx++, b);
+            bindText(sg.stmt, idx++, id);
+            if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+                updatedUser = readUserRow(sg.stmt);
+                drainStmt(sg.stmt);
+            }
+        }
+        if (!updatedUser) {
+            execSql(mWriteConn, "ROLLBACK;");
+            return std::nullopt;
+        }
+
+        // Propagate profile changes (email / display_name / url) to the user's comments atomically
+        // so DB fields, admin "mine" filtering, RSS, levels, exports, and unlinked legacy comments stay consistent.
+        if (patch.email || patch.displayName || patch.url) {
+            std::vector<std::string> cSets;
+            std::vector<std::string> cBinds;
+            if (patch.email) {
+                cSets.push_back("\"mail\" = ?");
+                cBinds.push_back(*patch.email);
+            }
+            if (patch.displayName) {
+                cSets.push_back("\"nick\" = ?");
+                cBinds.push_back(*patch.displayName);
+            }
+            if (patch.url) {
+                cSets.push_back("\"link\" = ?");
+                cBinds.push_back(*patch.url);
+            }
+            cSets.push_back("\"updatedAt\" = ?");
+            cBinds.push_back(nowIso);
+
+            std::string cSetSql;
+            for (std::size_t i = 0; i < cSets.size(); ++i) {
+                if (i > 0) cSetSql += ", ";
+                cSetSql += cSets[i];
+            }
+
+            // 1) All comments linked via user_id (including any previously stale or NULL mail rows)
+            {
+                StmtGuard updByUid;
+                updByUid.stmt = prepareOrThrow(
+                    mWriteConn,
+                    "UPDATE " + tComment + " SET " + cSetSql + " WHERE CAST(\"user_id\" AS TEXT) = ?"
+                );
+                int idx = 1;
+                for (const auto& b : cBinds) bindText(updByUid.stmt, idx++, b);
+                bindText(updByUid.stmt, idx++, id);
+                sqlite3_step(updByUid.stmt);
+            }
+
+            // 2) Unlinked/orphaned approved comments matching the user's previous non-empty email
+            //    (e.g. pre-login comments or migrated Valine/Waline rows without user_id).
+            //    Never touch waiting/spam comments, empty emails, or comments owned by another user.
+            std::string_view oldEmailTrimmed = util::trimView(oldUser->email);
+            bool activeAccount = !oldUser->type.starts_with("verify:") && oldUser->type != "banned";
+            bool profileChanged =
+                (patch.email && oldUser->email != *patch.email) ||
+                (patch.displayName && oldUser->displayName != *patch.displayName) ||
+                (patch.url && oldUser->url != *patch.url);
+            if (activeAccount && !oldEmailTrimmed.empty() && profileChanged) {
+                StmtGuard updByMail;
+                updByMail.stmt = prepareOrThrow(
+                    mWriteConn,
+                    "UPDATE " + tComment + " SET " + cSetSql +
+                    " WHERE (COALESCE(CAST(\"user_id\" AS TEXT), '') IN ('', '0') "
+                    "OR NOT EXISTS (SELECT 1 FROM " + tUsers + " AS u WHERE CAST(u.\"id\" AS TEXT) = CAST(" + tComment + ".\"user_id\" AS TEXT))) "
+                    "AND COALESCE(\"status\", '') NOT IN ('waiting', 'spam') "
+                    "AND LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?)"
+                );
+                int idx = 1;
+                for (const auto& b : cBinds) bindText(updByMail.stmt, idx++, b);
+                bindText(updByMail.stmt, idx++, oldEmailTrimmed);
+                sqlite3_step(updByMail.stmt);
+            }
+        }
+
+        execSql(mWriteConn, "COMMIT;");
         mCommentGen.fetch_add(1, std::memory_order_release);
-        return row;
+        return updatedUser;
+    } catch (...) {
+        sqlite3_exec(mWriteConn, "ROLLBACK;", nullptr, nullptr, nullptr);
+        throw;
     }
-    return std::nullopt;
 }
 
 bool SqliteStore::upgradeUserPasswordIfMatch(
@@ -1896,11 +2036,13 @@ void SqliteStore::deleteUser(std::string_view id) {
 }
 
 bool SqliteStore::emailExistsForOtherUser(std::string_view email, std::string_view excludeUserId) {
+    email = util::trimView(email);
+    if (email.empty()) return false;
     ReadLease lease(this);
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
         lease.conn->db,
-        "SELECT 1 FROM " + tableName("Users") + " WHERE \"email\" = ? AND CAST(\"id\" AS TEXT) != ? LIMIT 1"
+        "SELECT 1 FROM " + tableName("Users") + " WHERE LOWER(\"email\") = LOWER(?) AND CAST(\"id\" AS TEXT) != ? LIMIT 1"
     );
     bindText(sg.stmt, 1, email);
     bindText(sg.stmt, 2, excludeUserId);

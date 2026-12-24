@@ -114,9 +114,14 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
         std::string_view owner = ctx.req.query.get("owner").value_or("");
         std::string_view status = ctx.req.query.get("status").value_or("");
         std::string_view keyword = ctx.req.query.get("keyword").value_or("");
-        std::string_view ownerMail = (owner == "mine") ? std::string_view(ctx.user->email) : std::string_view{};
+        bool filterMine = (owner == "mine");
 
-        auto res = mStore.listCommentsForAdmin(ownerMail, status, keyword, page, pageSize);
+        auto res = mStore.listCommentsForAdmin(
+            filterMine,
+            filterMine ? std::string_view(ctx.user->objectId) : std::string_view{},
+            filterMine ? std::string_view(ctx.user->email) : std::string_view{},
+            status, keyword, page, pageSize
+        );
 
         std::unordered_set<std::string> uidSet;
         for (const auto& r : res.rows) {
@@ -232,9 +237,10 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
             if (!mCfg.levels.has_value()) return std::nullopt;
             int64_t cnt = 0;
             for (const auto& ac : authorCounts) {
-                if (!c.userId.empty() ? (ac.userId == c.userId) : (ac.mail == c.mail)) {
-                    cnt = ac.count;
-                    break;
+                if (!c.userId.empty()) {
+                    if (ac.userId == c.userId) cnt += ac.count;
+                } else if (ac.userId.empty() && util::iequals(ac.mail, c.mail)) {
+                    cnt += ac.count;
                 }
             }
             return computeLevel(*mCfg.levels, cnt);
@@ -460,6 +466,9 @@ std::optional<http::Response> WalineService::prepareCommentPost(
     row.insertedAt = util::formatIso8601Utc(util::nowEpochMs());
     if (ctx.isLoggedIn()) {
         row.userId = ctx.user->objectId;
+        if (!ctx.user->email.empty()) row.mail = ctx.user->email;
+        if (!ctx.user->displayName.empty()) row.nick = ctx.user->displayName;
+        row.link = ctx.user->url;
     }
 
     outItem.skipChecks = ctx.isAdmin();
