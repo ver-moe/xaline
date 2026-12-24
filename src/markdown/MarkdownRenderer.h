@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <deque>
+#include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
