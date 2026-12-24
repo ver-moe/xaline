@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  YYJSON_VERSION: "0.12.0"
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libssl-dev \
+            libsqlite3-dev \
+            libmimalloc-dev
+
+      - name: Cache yyjson static build
+        id: cache-yyjson
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/yyjson-install
+          key: yyjson-${{ env.YYJSON_VERSION }}-${{ matrix.os }}-${{ matrix.arch }}
+
+      - name: Build & install yyjson (static)
+        run: |
+          if [ "${{ steps.cache-yyjson.outputs.cache-hit }}" != "true" ]; then
+            git clone --depth 1 --branch "${YYJSON_VERSION}" https://github.com/ibireme/yyjson.git "${RUNNER_TEMP}/yyjson-src"
+            cmake -S "${RUNNER_TEMP}/yyjson-src" -B "${RUNNER_TEMP}/yyjson-build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/yyjson-install"
+            cmake --build "${RUNNER_TEMP}/yyjson-build"
+            cmake --install "${RUNNER_TEMP}/yyjson-build"
+          fi
+          sudo cp -a "${RUNNER_TEMP}/yyjson-install/." /usr/local/
+
+      - name: Configure & build
+        run: |
+          cmake -S . -B build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DXALINE_PORTABLE_LINUX=ON
+          cmake --build build/release
+
+      - name: Run tests
+        run: ctest --test-dir build/release --output-on-failure
+
+  windows:
+    name: Windows (x64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: vcpkg-x64-windows-${{ hashFiles('packaging/windows/vcpkg.json') }}
+          restore-keys: |
+            vcpkg-x64-windows-
+
+      - name: Configure & build
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          cmake -S . -B build/windows-x64-release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_MANIFEST_DIR="$PWD/packaging/windows" `
+            -DVCPKG_INSTALLED_DIR="$PWD/build/vcpkg_installed" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_APPLOCAL_DEPS=ON
+          cmake --build build/windows-x64-release
+
+      - name: Run tests
+        shell: pwsh
+        run: ctest --test-dir build/windows-x64-release --output-on-failure

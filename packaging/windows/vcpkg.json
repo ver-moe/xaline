@@ -1,0 +1,10 @@
+{
+  "name": "xaline",
+  "version-semver": "0.1.0",
+  "dependencies": [
+    "openssl",
+    "sqlite3",
+    "yyjson",
+    "mimalloc"
+  ]
+}
