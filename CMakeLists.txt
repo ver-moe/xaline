@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(xaline VERSION 1.0.0 LANGUAGES C CXX)
+project(xaline VERSION 0.1.0 LANGUAGES C CXX)
+
+option(XALINE_PORTABLE_LINUX "Link libstdc++/libgcc statically and embed $ORIGIN RPATH for portable Linux releases" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 17)
@@ -100,6 +102,10 @@ if(XALINE_MIMALLOC_TARGET)
     target_link_libraries(xaline-common INTERFACE ${XALINE_MIMALLOC_TARGET})
 endif()
 
+target_compile_definitions(xaline-common INTERFACE
+    XALINE_VERSION="${PROJECT_VERSION}"
+)
+
 target_link_libraries(xaline-common INTERFACE
     OpenSSL::SSL
     OpenSSL::Crypto
@@ -146,6 +152,17 @@ target_link_libraries(xaline-core PUBLIC xaline-common)
 
 add_executable(xaline src/main.cpp)
 target_link_libraries(xaline PRIVATE xaline-core)
+
+if(XALINE_PORTABLE_LINUX AND UNIX AND NOT APPLE)
+    target_link_options(xaline PRIVATE
+        -static-libstdc++
+        -static-libgcc
+    )
+    set_target_properties(xaline PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "\$ORIGIN/../lib/xaline:\$ORIGIN/lib"
+    )
+endif()
 
 include(GNUInstallDirs)
 if(MSVC)

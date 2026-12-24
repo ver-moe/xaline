@@ -1,0 +1,26 @@
+[Unit]
+Description=xaline - Ultra-fast C++20 Waline Comment Server
+Documentation=https://waline.js.org
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xaline
+Group=xaline
+WorkingDirectory=/var/lib/xaline
+EnvironmentFile=-/etc/xaline/xaline.env
+ExecStart=/usr/bin/xaline --env /etc/xaline/xaline.env
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+
+# Hardening (VPS-friendly)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/xaline
+
+[Install]
+WantedBy=multi-user.target

@@ -121,7 +121,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         Response r = Response::json(
             "{\"errno\":" + std::to_string(code) + ",\"errmsg\":\"" + std::string(msg) + "\"}", code
         );
-        r.setHeader("Server", "xaline/1.0");
+        r.setHeader("Server", "xaline/" XALINE_VERSION);
         std::string hdr = r.serializeHeaders(false, cachedDateHeader());
         co_await sock.sendvAll(hdr.data(), hdr.size(), r.body.data(), r.body.size());
     };
@@ -322,7 +322,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             applyCorsHeaders(req, resp);
         }
 
-        if (!resp.hasHeader("Server")) resp.setHeader("Server", "xaline/1.0");
+        if (!resp.hasHeader("Server")) resp.setHeader("Server", "xaline/" XALINE_VERSION);
         if (!resp.hasHeader("X-Waline-Version")) resp.setHeader("X-Waline-Version", "1.45.0");
 
         std::string hdrWire = resp.serializeHeaders(req.keepAlive, cachedDateHeader());

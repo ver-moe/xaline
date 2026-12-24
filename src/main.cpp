@@ -51,7 +51,7 @@ void posixSignalHandler(int) {
 
 void printUsage() {
     std::printf(
-        "xaline - Ultra-fast, ultra-low-footprint C++20 Waline server (protocol v1.45.0)\n\n"
+        "xaline " XALINE_VERSION " - Ultra-fast, ultra-low-footprint C++20 Waline server (protocol v1.45.0)\n\n"
         "Usage: xaline [options]\n"
         "  --host <addr>      Bind address (default: 0.0.0.0, env: HOST)\n"
         "  --port <port>      Listen port (default: 8360, env: PORT)\n"
@@ -59,6 +59,7 @@ void printUsage() {
         "  --env <file>       Path to .env file (default: .env)\n"
         "  --threads <n>      Worker thread count (env: XALINE_THREADS)\n"
         "  --log-level <lvl>  debug|info|warn|error|silent (env: LOG_LEVEL)\n"
+        "  -v, --version      Print version and exit\n"
         "  -h, --help         Show this help message\n"
     );
 }
@@ -79,6 +80,10 @@ int main(int argc, char** argv) {
     std::string envPath = ".env";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
+        if (arg == "-v" || arg == "--version") {
+            std::printf("xaline %s (Waline protocol v1.45.0)\n", XALINE_VERSION);
+            return 0;
+        }
         if (arg == "-h" || arg == "--help") {
             printUsage();
             return 0;
@@ -157,8 +162,8 @@ int main(int argc, char** argv) {
         }
 
         xaline::log::info(
-            "xaline listening on http://{}:{} | io={} | db={} | workers={} | readers={} | cache={}KiB | readCache={}KiB | mimalloc={}",
-            cfg.host, server.boundPort(),
+            "xaline {} listening on http://{}:{} | io={} | db={} | workers={} | readers={} | cache={}KiB | readCache={}KiB | mimalloc={}",
+            XALINE_VERSION, cfg.host, server.boundPort(),
 #ifdef _WIN32
             "IOCP",
 #else

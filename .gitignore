@@ -3,7 +3,9 @@
 /.vs
 /build
 /bin
+/dist
 /.env
 /*.sqlite
 /*.sqlite-wal
 /*.sqlite-shm
+
