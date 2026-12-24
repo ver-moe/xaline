@@ -9,6 +9,12 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 
 #include "config/Config.h"
@@ -33,24 +39,39 @@
 
 static std::string rawTcpExchange(uint16_t port, std::string_view wire) {
     xaline::runtime::WinsockGuard::ensureInit();
+#ifdef _WIN32
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     CHECK(s != INVALID_SOCKET);
+#else
+    int s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(s >= 0);
+#endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     CHECK(::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+#ifdef _WIN32
     DWORD tv = 5000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
     CHECK(::send(s, wire.data(), static_cast<int>(wire.size()), 0) == static_cast<int>(wire.size()));
+#else
+    timeval tv{5, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    CHECK(::send(s, wire.data(), wire.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(wire.size()));
+#endif
     std::string out;
     char buf[4096];
     while (true) {
-        int n = ::recv(s, buf, sizeof(buf), 0);
+        int n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
         if (n <= 0) break;
         out.append(buf, static_cast<std::size_t>(n));
     }
+#ifdef _WIN32
     closesocket(s);
+#else
+    ::close(s);
+#endif
     return out;
 }
 
@@ -376,7 +397,7 @@ int main() {
             "Host: 127.0.0.1\r\n"
             "Connection: keep-alive\r\n\r\n";
         std::string chunkBody = R"({"path":"/chunked","type":"time","action":"inc"})";
-        char hexLen[16];
+        char hexLen[32];
         std::snprintf(hexLen, sizeof(hexLen), "%zx", chunkBody.size());
         std::string req2 =
             "POST /api/article HTTP/1.1\r\n"

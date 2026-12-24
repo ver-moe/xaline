@@ -50,7 +50,7 @@ inline void writeLine(Level lvl, std::string_view msg) {
 #else
     localtime_r(&tt, &tmBuf);
 #endif
-    char timeBuf[32];
+    char timeBuf[80];
     std::snprintf(
         timeBuf, sizeof(timeBuf), "%04d-%02d-%02d %02d:%02d:%02d",
         tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,

@@ -18,7 +18,7 @@ namespace xaline::runtime {
 
 struct IoResult {
     std::size_t bytes = 0;
-    int error = 0; // 0 = success, otherwise Win32/WSA error code
+    int error = 0; // 0 = success, otherwise OS error code (WSA / errno)
 };
 
 class WinsockGuard {
@@ -31,6 +31,8 @@ class TcpSocket {
     SOCKET mSock = INVALID_SOCKET;
     LPFN_ACCEPTEX mAcceptEx = nullptr;
     LPFN_GETACCEPTEXSOCKADDRS mGetAcceptExSockaddrs = nullptr;
+#else
+    int mFd = -1;
 #endif
     IoContext* mIo = nullptr;
     std::string mPeerIp;
@@ -50,7 +52,7 @@ public:
 #ifdef _WIN32
         return mSock != INVALID_SOCKET;
 #else
-        return false;
+        return mFd >= 0;
 #endif
     }
 

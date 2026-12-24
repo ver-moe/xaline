@@ -455,7 +455,7 @@ std::string formatIso8601Utc(int64_t epochMs) {
 #else
     gmtime_r(&tt, &tmBuf);
 #endif
-    char buf[32];
+    char buf[80];
     std::snprintf(
         buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
         tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
@@ -477,7 +477,7 @@ std::string formatRfc1123Utc(int64_t epochMs) {
 #else
     gmtime_r(&tt, &tmBuf);
 #endif
-    char buf[40];
+    char buf[80];
     std::snprintf(
         buf, sizeof(buf), "%s, %02d %s %04d %02d:%02d:%02d GMT",
         kDays[tmBuf.tm_wday % 7], tmBuf.tm_mday, kMonths[tmBuf.tm_mon % 12],

@@ -10,7 +10,12 @@
 #include <windows.h>
 #endif
 
+#ifdef XALINE_USE_MIMALLOC
 #include <mimalloc.h>
+#ifndef _WIN32
+#include <mimalloc-new-delete.h>
+#endif
+#endif
 
 #include "config/Config.h"
 #include "http/HttpServer.h"
@@ -61,9 +66,15 @@ void printUsage() {
 } // namespace
 
 int main(int argc, char** argv) {
-    // Ensure mimalloc dynamic override is bound on Windows and purge unused OS pages promptly (VPS-friendly)
-    const int miVer = mi_version();
+    int miVer = 0;
+#ifdef XALINE_USE_MIMALLOC
+    // Ensure mimalloc is bound and purge unused OS pages promptly (VPS-friendly)
+    miVer = mi_version();
     mi_option_set(mi_option_purge_delay, 100);
+#endif
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     std::string envPath = ".env";
     for (int i = 1; i < argc; ++i) {
@@ -146,9 +157,14 @@ int main(int argc, char** argv) {
         }
 
         xaline::log::info(
-            "xaline listening on http://{}:{} | db={} | workers={} | readers={} | cache={}KiB | mimalloc={}",
-            cfg.host, server.boundPort(), cfg.sqlitePath,
-            cfg.workerThreads, cfg.dbReaders, cfg.sqliteCacheKb, miVer
+            "xaline listening on http://{}:{} | io={} | db={} | workers={} | readers={} | cache={}KiB | mimalloc={}",
+            cfg.host, server.boundPort(),
+#ifdef _WIN32
+            "IOCP",
+#else
+            "epoll",
+#endif
+            cfg.sqlitePath, cfg.workerThreads, cfg.dbReaders, cfg.sqliteCacheKb, miVer
         );
 
         io.run();

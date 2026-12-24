@@ -348,7 +348,7 @@ http::Response WalineService::handleTokenPost(const RequestCtx& ctx) {
 
     std::string token = crypto::jwtSignHs256(account->objectId, mCfg.jwtSecret);
     json::WriteDoc doc;
-    doc.setRoot(formatUserJson(*account, doc, true, token, true, account->type == "administrator"));
+    doc.setRoot(formatUserJson(*account, doc, true, token, true, false));
     return okResponse(doc.dump(), false, ctx.deprecated);
 }
 

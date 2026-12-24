@@ -6,6 +6,17 @@
 #include <stdexcept>
 #include <utility>
 
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
+
 namespace xaline::runtime {
 
 void WinsockGuard::ensureInit() {
@@ -27,7 +38,7 @@ TcpSocket::TcpSocket(TcpSocket&& o) noexcept
       mAcceptEx(std::exchange(o.mAcceptEx, nullptr)),
       mGetAcceptExSockaddrs(std::exchange(o.mGetAcceptExSockaddrs, nullptr)),
 #else
-    :
+    : mFd(std::exchange(o.mFd, -1)),
 #endif
       mIo(std::exchange(o.mIo, nullptr)),
       mPeerIp(std::move(o.mPeerIp)),
@@ -40,6 +51,8 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
         mSock = std::exchange(o.mSock, INVALID_SOCKET);
         mAcceptEx = std::exchange(o.mAcceptEx, nullptr);
         mGetAcceptExSockaddrs = std::exchange(o.mGetAcceptExSockaddrs, nullptr);
+#else
+        mFd = std::exchange(o.mFd, -1);
 #endif
         mIo = std::exchange(o.mIo, nullptr);
         mPeerIp = std::move(o.mPeerIp);
@@ -54,6 +67,12 @@ void TcpSocket::close() noexcept {
         closesocket(mSock);
         mSock = INVALID_SOCKET;
     }
+#else
+    if (mFd >= 0) {
+        if (mIo) mIo->removeFd(mFd);
+        ::close(mFd);
+        mFd = -1;
+    }
 #endif
 }
 
@@ -61,6 +80,10 @@ void TcpSocket::cancelIo() noexcept {
 #ifdef _WIN32
     if (mSock != INVALID_SOCKET) {
         CancelIoEx(reinterpret_cast<HANDLE>(mSock), nullptr);
+    }
+#else
+    if (mFd >= 0 && mIo) {
+        mIo->cancelFd(mFd);
     }
 #endif
 }
@@ -85,7 +108,11 @@ int TcpSocket::openTcpV4(IoContext& io) {
     setsockopt(mSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     return 0;
 #else
-    return -1;
+    mFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (mFd < 0) return errno;
+    int nodelay = 1;
+    setsockopt(mFd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    return 0;
 #endif
 }
 
@@ -125,7 +152,6 @@ int TcpSocket::listen(std::string_view bindHost, uint16_t port, int backlog) {
         return WSAGetLastError();
     }
 
-    // Cache AcceptEx & GetAcceptExSockaddrs once on the listening socket
     GUID acceptGuid = WSAID_ACCEPTEX;
     DWORD bytes = 0;
     if (WSAIoctl(mSock, SIO_GET_EXTENSION_FUNCTION_POINTER, &acceptGuid, sizeof(acceptGuid),
@@ -139,7 +165,42 @@ int TcpSocket::listen(std::string_view bindHost, uint16_t port, int backlog) {
     }
     return 0;
 #else
-    return -1;
+    if (mFd < 0 || !mIo) return EINVAL;
+
+    int reuse = 1;
+    setsockopt(mFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+    setsockopt(mFd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "*") {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else {
+        std::string hostStr(bindHost);
+        if (inet_pton(AF_INET, hostStr.c_str(), &addr.sin_addr) != 1) {
+            return EINVAL;
+        }
+    }
+
+    if (::bind(mFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        return errno;
+    }
+
+    sockaddr_in bound{};
+    socklen_t boundLen = sizeof(bound);
+    if (getsockname(mFd, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+        mLocalPort = ntohs(bound.sin_port);
+    } else {
+        mLocalPort = port;
+    }
+
+    if (::listen(mFd, backlog) < 0) {
+        return errno;
+    }
+    return 0;
 #endif
 }
 
@@ -219,7 +280,52 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
     }
     co_return 0;
 #else
-    co_return -1;
+    if (!mIo || mFd < 0) co_return EINVAL;
+
+    while (true) {
+        if (mIo->isStopping() || mFd < 0) co_return ECANCELED;
+
+        sockaddr_storage ss{};
+        socklen_t ssLen = sizeof(ss);
+        int cfd = ::accept4(mFd, reinterpret_cast<sockaddr*>(&ss), &ssLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            int nodelay = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            clientOut.close();
+            clientOut.mIo = mIo;
+            clientOut.mFd = cfd;
+            clientOut.mPeerIp.clear();
+            if (ss.ss_family == AF_INET) {
+                char ipBuf[INET_ADDRSTRLEN]{};
+                auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+                if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+                    clientOut.mPeerIp = ipBuf;
+                }
+            } else if (ss.ss_family == AF_INET6) {
+                char ipBuf[INET6_ADDRSTRLEN]{};
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+                if (inet_ntop(AF_INET6, &sin6->sin6_addr, ipBuf, sizeof(ipBuf))) {
+                    clientOut.mPeerIp = ipBuf;
+                }
+            }
+            co_return 0;
+        }
+
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            struct WaitRead {
+                IoContext* io;
+                int fd;
+                bool await_ready() const noexcept { return false; }
+                void await_suspend(std::coroutine_handle<> h) { io->watchRead(fd, h); }
+                void await_resume() const noexcept {}
+            };
+            co_await WaitRead{mIo, mFd};
+            continue;
+        }
+        co_return err;
+    }
 #endif
 }
 
@@ -273,7 +379,54 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
     aw.timeoutMs = timeoutMs;
     co_return co_await aw;
 #else
-    co_return IoResult{0, -1};
+    if (!mIo || mFd < 0) co_return IoResult{0, EINVAL};
+
+    while (true) {
+        if (mIo->isStopping() || mFd < 0) co_return IoResult{0, ECANCELED};
+
+        ssize_t n = ::recv(mFd, buf, std::min<std::size_t>(len, 1u << 24), MSG_DONTWAIT);
+        if (n >= 0) {
+            co_return IoResult{static_cast<std::size_t>(n), 0};
+        }
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            struct WaitReadTimeout {
+                IoContext* io;
+                int fd;
+                int timeoutMs;
+                TimerHandle timer;
+                bool timedOut = false;
+
+                bool await_ready() const noexcept { return false; }
+
+                void await_suspend(std::coroutine_handle<> h) {
+                    io->watchRead(fd, h);
+                    if (timeoutMs > 0) {
+                        int targetFd = fd;
+                        IoContext* targetIo = io;
+                        bool* flag = &timedOut;
+                        timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [targetIo, targetFd, flag]() {
+                            if (auto waiter = targetIo->takeReadWaiter(targetFd)) {
+                                *flag = true;
+                                waiter.resume();
+                            }
+                        });
+                    }
+                }
+
+                bool await_resume() noexcept {
+                    timer.cancel();
+                    return timedOut;
+                }
+            };
+
+            bool timedOut = co_await WaitReadTimeout{mIo, mFd, timeoutMs, {}, false};
+            if (timedOut) co_return IoResult{0, ETIMEDOUT};
+            continue;
+        }
+        co_return IoResult{0, err};
+    }
 #endif
 }
 
@@ -368,7 +521,91 @@ coro::Task<int> TcpSocket::sendvAll(
     }
     co_return 0;
 #else
-    co_return -1;
+    if (!mIo || mFd < 0) co_return EINVAL;
+
+    const char* p1 = static_cast<const char*>(buf1);
+    const char* p2 = static_cast<const char*>(buf2);
+    std::size_t rem1 = len1;
+    std::size_t rem2 = len2;
+
+    while (rem1 > 0 || rem2 > 0) {
+        if (mIo->isStopping() || mFd < 0) co_return ECANCELED;
+
+        iovec iov[2]{};
+        std::size_t iovCnt = 0;
+        if (rem1 > 0) {
+            iov[iovCnt].iov_base = const_cast<char*>(p1);
+            iov[iovCnt].iov_len = std::min<std::size_t>(rem1, 1u << 24);
+            ++iovCnt;
+        }
+        if (rem2 > 0) {
+            iov[iovCnt].iov_base = const_cast<char*>(p2);
+            iov[iovCnt].iov_len = std::min<std::size_t>(rem2, 1u << 24);
+            ++iovCnt;
+        }
+
+        msghdr msg{};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovCnt;
+
+        ssize_t n = ::sendmsg(mFd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            std::size_t sent = static_cast<std::size_t>(n);
+            if (rem1 > 0) {
+                std::size_t take = std::min(rem1, sent);
+                p1 += take;
+                rem1 -= take;
+                sent -= take;
+            }
+            if (sent > 0 && rem2 > 0) {
+                std::size_t take = std::min(rem2, sent);
+                p2 += take;
+                rem2 -= take;
+            }
+            continue;
+        }
+        if (n == 0) co_return ECONNRESET;
+
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            struct WaitWriteTimeout {
+                IoContext* io;
+                int fd;
+                int timeoutMs;
+                TimerHandle timer;
+                bool timedOut = false;
+
+                bool await_ready() const noexcept { return false; }
+
+                void await_suspend(std::coroutine_handle<> h) {
+                    io->watchWrite(fd, h);
+                    if (timeoutMs > 0) {
+                        int targetFd = fd;
+                        IoContext* targetIo = io;
+                        bool* flag = &timedOut;
+                        timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [targetIo, targetFd, flag]() {
+                            if (auto waiter = targetIo->takeWriteWaiter(targetFd)) {
+                                *flag = true;
+                                waiter.resume();
+                            }
+                        });
+                    }
+                }
+
+                bool await_resume() noexcept {
+                    timer.cancel();
+                    return timedOut;
+                }
+            };
+
+            bool timedOut = co_await WaitWriteTimeout{mIo, mFd, timeoutMs, {}, false};
+            if (timedOut) co_return ETIMEDOUT;
+            continue;
+        }
+        co_return err;
+    }
+    co_return 0;
 #endif
 }
 

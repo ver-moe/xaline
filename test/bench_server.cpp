@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -13,9 +14,20 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
+#ifdef XALINE_USE_MIMALLOC
 #include <mimalloc.h>
+#ifndef _WIN32
+#include <mimalloc-new-delete.h>
+#endif
+#endif
 
 #include "config/Config.h"
 #include "http/HttpServer.h"
@@ -36,6 +48,17 @@ void printMemoryUsage(const char* tag) {
         double privMb = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
         std::printf("[MEM %-18s] RSS (WorkingSet): %.2f MiB | Private: %.2f MiB\n", tag, wssMb, privMb);
     }
+#else
+    std::ifstream ifs("/proc/self/status");
+    std::string line;
+    long vmRssKb = 0;
+    long rssAnonKb = 0;
+    while (std::getline(ifs, line)) {
+        if (line.starts_with("VmRSS:")) std::sscanf(line.c_str(), "VmRSS: %ld", &vmRssKb);
+        else if (line.starts_with("RssAnon:")) std::sscanf(line.c_str(), "RssAnon: %ld", &rssAnonKb);
+    }
+    std::printf("[MEM %-18s] VmRSS: %.2f MiB | RssAnon: %.2f MiB\n",
+                tag, static_cast<double>(vmRssKb) / 1024.0, static_cast<double>(rssAnonKb) / 1024.0);
 #endif
 }
 
@@ -60,19 +83,25 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
 
     for (int c = 0; c < concurrency; ++c) {
         threads.emplace_back([&, c]() {
+#ifdef _WIN32
             SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (s == INVALID_SOCKET) {
-                errors.fetch_add(reqsPerClient);
-                return;
-            }
+            if (s == INVALID_SOCKET) { errors.fetch_add(reqsPerClient); return; }
             BOOL nodelay = TRUE;
             setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+            auto closeSock = [](SOCKET fd) { closesocket(fd); };
+#else
+            int s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s < 0) { errors.fetch_add(reqsPerClient); return; }
+            int nodelay = 1;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            auto closeSock = [](int fd) { ::close(fd); };
+#endif
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_port = htons(port);
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
             if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-                closesocket(s);
+                closeSock(s);
                 errors.fetch_add(reqsPerClient);
                 return;
             }
@@ -85,7 +114,11 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
 
             for (int i = 0; i < reqsPerClient; ++i) {
                 auto reqStart = std::chrono::steady_clock::now();
+#ifdef _WIN32
                 if (::send(s, rawReq.data(), static_cast<int>(rawReq.size()), 0) != static_cast<int>(rawReq.size())) {
+#else
+                if (::send(s, rawReq.data(), rawReq.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(rawReq.size())) {
+#endif
                     errors.fetch_add(1);
                     break;
                 }
@@ -108,7 +141,7 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
                     if (headerEnd != std::string::npos && recvBuf.size() >= expectedTotal) {
                         break;
                     }
-                    int n = ::recv(s, tmp, sizeof(tmp), 0);
+                    int n = static_cast<int>(::recv(s, tmp, sizeof(tmp), 0));
                     if (n <= 0) {
                         errors.fetch_add(1);
                         goto done_client;
@@ -121,7 +154,7 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
                 recvBuf.erase(0, expectedTotal);
             }
         done_client:
-            closesocket(s);
+            closeSock(s);
         });
     }
 
@@ -150,8 +183,10 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
 } // namespace
 
 int main() {
+#ifdef XALINE_USE_MIMALLOC
     mi_version();
     mi_option_set(mi_option_purge_delay, 100);
+#endif
     using namespace xaline;
     log::setLevel(log::Level::Error);
 

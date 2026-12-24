@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -74,6 +75,24 @@ class IoContext {
     static constexpr ULONG_PTR kKeyStop = 1;
     static constexpr ULONG_PTR kKeyWakeTimer = 2;
     static constexpr ULONG_PTR kKeyResumeCoro = 3;
+#else
+    struct FdWatch {
+        std::coroutine_handle<> readWaiter{};
+        std::coroutine_handle<> writeWaiter{};
+        bool registered = false;
+    };
+
+    int mEpollFd = -1;
+    int mWakeFd = -1;
+    std::atomic<bool> mWakePending{false};
+    std::mutex mPostMutex;
+    std::vector<std::coroutine_handle<>> mPosted;
+    std::mutex mWatchMutex;
+    std::vector<FdWatch> mWatches;
+
+    void wakeLoop() noexcept;
+    void ensureRegisteredLocked(int fd, FdWatch& w) noexcept;
+    FdWatch& getWatchLocked(int fd);
 #endif
 
     std::mutex mTimerMutex;
@@ -94,6 +113,13 @@ public:
     bool valid() const noexcept;
 #ifdef _WIN32
     bool attach(HANDLE handle) const noexcept;
+#else
+    void watchRead(int fd, std::coroutine_handle<> h);
+    void watchWrite(int fd, std::coroutine_handle<> h);
+    std::coroutine_handle<> takeReadWaiter(int fd);
+    std::coroutine_handle<> takeWriteWaiter(int fd);
+    void cancelFd(int fd);
+    void removeFd(int fd);
 #endif
 
     void post(std::coroutine_handle<> h) noexcept;
@@ -104,8 +130,7 @@ public:
     bool isStopping() const noexcept { return mStopRequested.load(std::memory_order_acquire); }
 
 private:
-    void processExpiredTimers();
-    uint32_t nextTimeoutMs();
+    uint32_t processTimersAndNextTimeoutMs();
 };
 
 // Offload blocking/CPU work onto ThreadPool and resume coroutine back on IoContext.

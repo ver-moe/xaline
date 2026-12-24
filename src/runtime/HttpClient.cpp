@@ -9,6 +9,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincrypt.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include <openssl/err.h>
@@ -22,6 +31,16 @@
 namespace xaline::runtime {
 
 namespace {
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
+inline void closeNativeSocket(NativeSocket s) noexcept { closesocket(s); }
+#else
+using NativeSocket = int;
+constexpr NativeSocket kInvalidSocket = -1;
+inline void closeNativeSocket(NativeSocket s) noexcept { ::close(s); }
+#endif
 
 SSL_CTX* getSharedSslCtx() {
     static std::once_flag once;
@@ -52,8 +71,7 @@ SSL_CTX* getSharedSslCtx() {
     return ctx;
 }
 
-#ifdef _WIN32
-SOCKET connectWithTimeout(const std::string& host, uint16_t port, int timeoutMs, std::string& errOut) {
+NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int timeoutMs, std::string& errOut) {
     WinsockGuard::ensureInit();
 
     addrinfo hints{};
@@ -66,31 +84,27 @@ SOCKET connectWithTimeout(const std::string& host, uint16_t port, int timeoutMs,
     int gai = getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res);
     if (gai != 0 || !res) {
         errOut = "DNS resolution failed";
-        return INVALID_SOCKET;
+        return kInvalidSocket;
     }
 
-    SOCKET sock = INVALID_SOCKET;
+    NativeSocket sock = kInvalidSocket;
     for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-        sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (sock == INVALID_SOCKET) continue;
+        sock = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sock == kInvalidSocket) continue;
 
-        // Non-blocking connect with select timeout
+#ifdef _WIN32
         u_long nonBlocking = 1;
         ioctlsocket(sock, FIONBIO, &nonBlocking);
-
         int rc = ::connect(sock, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
         if (rc == SOCKET_ERROR) {
             int wsaErr = WSAGetLastError();
             if (wsaErr == WSAEWOULDBLOCK || wsaErr == WSAEINPROGRESS) {
-                fd_set writeSet;
-                fd_set errSet;
+                fd_set writeSet, errSet;
                 FD_ZERO(&writeSet);
                 FD_ZERO(&errSet);
                 FD_SET(sock, &writeSet);
                 FD_SET(sock, &errSet);
-                timeval tv{};
-                tv.tv_sec = timeoutMs / 1000;
-                tv.tv_usec = (timeoutMs % 1000) * 1000;
+                timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
                 int sel = select(0, nullptr, &writeSet, &errSet, &tv);
                 int soErr = 0;
                 int soLen = sizeof(soErr);
@@ -101,7 +115,6 @@ SOCKET connectWithTimeout(const std::string& host, uint16_t port, int timeoutMs,
                 }
             }
         }
-
         if (rc == 0) {
             u_long blocking = 0;
             ioctlsocket(sock, FIONBIO, &blocking);
@@ -112,17 +125,44 @@ SOCKET connectWithTimeout(const std::string& host, uint16_t port, int timeoutMs,
             setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
             break;
         }
-        closesocket(sock);
-        sock = INVALID_SOCKET;
+#else
+        int flags = fcntl(sock, F_GETFL, 0);
+        if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+        int rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
+        if (rc < 0 && errno == EINPROGRESS) {
+            fd_set writeSet;
+            FD_ZERO(&writeSet);
+            FD_SET(sock, &writeSet);
+            timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+            int sel = ::select(sock + 1, nullptr, &writeSet, nullptr, &tv);
+            int soErr = 0;
+            socklen_t soLen = sizeof(soErr);
+            if (sel > 0 && FD_ISSET(sock, &writeSet) &&
+                getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                rc = 0;
+            }
+        }
+        if (rc == 0) {
+            if (flags >= 0) fcntl(sock, F_SETFL, flags);
+            int ms = std::max(500, timeoutMs);
+            timeval tv{ms / 1000, (ms % 1000) * 1000};
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            int nodelay = 1;
+            setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            break;
+        }
+#endif
+        closeNativeSocket(sock);
+        sock = kInvalidSocket;
     }
 
     freeaddrinfo(res);
-    if (sock == INVALID_SOCKET) {
+    if (sock == kInvalidSocket) {
         errOut = "TCP connect failed or timed out";
     }
     return sock;
 }
-#endif
 
 } // namespace
 
@@ -134,9 +174,8 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
         return resp;
     }
 
-#ifdef _WIN32
-    SOCKET sock = connectWithTimeout(parsed->host, parsed->port, req.timeoutMs, resp.error);
-    if (sock == INVALID_SOCKET) return resp;
+    NativeSocket sock = connectWithTimeout(parsed->host, parsed->port, req.timeoutMs, resp.error);
+    if (sock == kInvalidSocket) return resp;
 
     SSL* ssl = nullptr;
     auto cleanup = [&]() {
@@ -145,9 +184,9 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
             SSL_free(ssl);
             ssl = nullptr;
         }
-        if (sock != INVALID_SOCKET) {
-            closesocket(sock);
-            sock = INVALID_SOCKET;
+        if (sock != kInvalidSocket) {
+            closeNativeSocket(sock);
+            sock = kInvalidSocket;
         }
     };
 
@@ -177,9 +216,14 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
     auto writeAll = [&](const char* data, std::size_t len) -> bool {
         std::size_t off = 0;
         while (off < len) {
+            int chunk = static_cast<int>(std::min<std::size_t>(len - off, 16384));
+#ifdef _WIN32
+            int n = ssl ? SSL_write(ssl, data + off, chunk) : ::send(sock, data + off, chunk, 0);
+#else
             int n = ssl
-                ? SSL_write(ssl, data + off, static_cast<int>(std::min<std::size_t>(len - off, 16384)))
-                : ::send(sock, data + off, static_cast<int>(std::min<std::size_t>(len - off, 16384)), 0);
+                ? SSL_write(ssl, data + off, chunk)
+                : static_cast<int>(::send(sock, data + off, static_cast<std::size_t>(chunk), MSG_NOSIGNAL));
+#endif
             if (n <= 0) return false;
             off += static_cast<std::size_t>(n);
         }
@@ -187,9 +231,11 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
     };
 
     auto readSome = [&](char* buf, std::size_t cap) -> int {
-        return ssl
-            ? SSL_read(ssl, buf, static_cast<int>(cap))
-            : ::recv(sock, buf, static_cast<int>(cap), 0);
+#ifdef _WIN32
+        return ssl ? SSL_read(ssl, buf, static_cast<int>(cap)) : ::recv(sock, buf, static_cast<int>(cap), 0);
+#else
+        return ssl ? SSL_read(ssl, buf, static_cast<int>(cap)) : static_cast<int>(::recv(sock, buf, cap, 0));
+#endif
     };
 
     // Build HTTP/1.1 request
@@ -286,10 +332,6 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
     }
     resp.body = std::move(body);
     return resp;
-#else
-    resp.error = "HttpClient not yet ported to this platform";
-    return resp;
-#endif
 }
 
 ClientResponse HttpClient::get(

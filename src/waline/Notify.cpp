@@ -6,6 +6,11 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 #include <openssl/ssl.h>
 
@@ -91,9 +96,18 @@ bool NotifyService::sendViaResend(std::string_view to, std::string_view subject,
 }
 
 bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, std::string_view htmlBody) const {
-#ifdef _WIN32
     if (mCfg.smtpHost.empty()) return false;
     runtime::WinsockGuard::ensureInit();
+
+#ifdef _WIN32
+    using SockT = SOCKET;
+    constexpr SockT kBadSock = INVALID_SOCKET;
+    auto closeSock = [](SockT s) { closesocket(s); };
+#else
+    using SockT = int;
+    constexpr SockT kBadSock = -1;
+    auto closeSock = [](SockT s) { ::close(s); };
+#endif
 
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -105,29 +119,37 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
         return false;
     }
 
-    SOCKET sock = INVALID_SOCKET;
+    SockT sock = kBadSock;
     for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-        sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (sock == INVALID_SOCKET) continue;
+        sock = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sock == kBadSock) continue;
+#ifdef _WIN32
         DWORD tv = 8000;
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
         if (::connect(sock, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
-        closesocket(sock);
-        sock = INVALID_SOCKET;
+#else
+        timeval tv{8, 0};
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (::connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) break;
+#endif
+        closeSock(sock);
+        sock = kBadSock;
     }
     freeaddrinfo(res);
-    if (sock == INVALID_SOCKET) {
+    if (sock == kBadSock) {
         log::warn("SMTP connect failed for {}:{}", mCfg.smtpHost, mCfg.smtpPort);
         return false;
     }
 
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx) SSL_CTX_set_default_verify_paths(ctx);
     SSL* ssl = nullptr;
     auto cleanup = [&]() {
         if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
         if (ctx) SSL_CTX_free(ctx);
-        if (sock != INVALID_SOCKET) closesocket(sock);
+        if (sock != kBadSock) closeSock(sock);
     };
 
     auto attachTls = [&]() -> bool {
@@ -142,9 +164,15 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
     auto sendStr = [&](std::string_view s) -> bool {
         std::size_t off = 0;
         while (off < s.size()) {
+#ifdef _WIN32
             int n = ssl
                 ? SSL_write(ssl, s.data() + off, static_cast<int>(s.size() - off))
                 : ::send(sock, s.data() + off, static_cast<int>(s.size() - off), 0);
+#else
+            int n = ssl
+                ? SSL_write(ssl, s.data() + off, static_cast<int>(s.size() - off))
+                : static_cast<int>(::send(sock, s.data() + off, s.size() - off, MSG_NOSIGNAL));
+#endif
             if (n <= 0) return false;
             off += static_cast<std::size_t>(n);
         }
@@ -158,7 +186,7 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
         while (true) {
             line.clear();
             while (true) {
-                int n = ssl ? SSL_read(ssl, &c, 1) : ::recv(sock, &c, 1, 0);
+                int n = ssl ? SSL_read(ssl, &c, 1) : static_cast<int>(::recv(sock, &c, 1, 0));
                 if (n <= 0) return -1;
                 line.push_back(c);
                 if (c == '\n' || line.size() > 2048) break;
@@ -216,9 +244,6 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
     sendStr("QUIT\r\n");
     cleanup();
     return ok;
-#else
-    return false;
-#endif
 }
 
 bool NotifyService::sendEmail(std::string_view to, std::string_view subject, std::string_view htmlBody) const {

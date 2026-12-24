@@ -31,12 +31,12 @@ int main() {
         CHECK(h1.find("<del>strike</del>") != std::string::npos);
         CHECK(h1.find("H<sub>2</sub>O") != std::string::npos);
         CHECK(h1.find("x<sup>2</sup>") != std::string::npos);
-        CHECK(h1.find("class=\"spoiler\"") != std::string::npos);
+        CHECK(h1.find("class=\"wl-spoiler\"") != std::string::npos);
         CHECK(h1.find("🚀") != std::string::npos);
 
         // Code spans must NOT interpret spoiler/emoji/html
         std::string code = md.render("`!!not-spoiler!! <script>x</script>`");
-        CHECK(code.find("class=\"spoiler\"") == std::string::npos);
+        CHECK(code.find("wl-spoiler") == std::string::npos);
         CHECK(code.find("&lt;script&gt;") != std::string::npos);
 
         // XSS vectors must be neutralized

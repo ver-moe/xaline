@@ -12,9 +12,34 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 find_package(OpenSSL REQUIRED)
-find_package(mimalloc CONFIG REQUIRED)
-find_package(unofficial-sqlite3 CONFIG REQUIRED)
-find_package(yyjson CONFIG REQUIRED)
+
+# SQLite3: support both vcpkg (unofficial-sqlite3) and system SQLite3 (Linux/macOS)
+find_package(unofficial-sqlite3 CONFIG QUIET)
+if(TARGET unofficial::sqlite3::sqlite3)
+    set(XALINE_SQLITE_TARGET unofficial::sqlite3::sqlite3)
+else()
+    find_package(SQLite3 REQUIRED)
+    set(XALINE_SQLITE_TARGET SQLite::SQLite3)
+endif()
+
+# yyjson: support both CMake config package (vcpkg / Ubuntu libyyjson-dev) and pkg-config
+find_package(yyjson CONFIG QUIET)
+if(TARGET yyjson::yyjson)
+    set(XALINE_YYJSON_TARGET yyjson::yyjson)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(YYJSON REQUIRED IMPORTED_TARGET yyjson)
+    set(XALINE_YYJSON_TARGET PkgConfig::YYJSON)
+endif()
+
+# mimalloc: optional on minimal distros, automatically enabled when installed
+find_package(mimalloc CONFIG QUIET)
+set(XALINE_MIMALLOC_TARGET "")
+if(TARGET mimalloc-static)
+    set(XALINE_MIMALLOC_TARGET mimalloc-static)
+elseif(TARGET mimalloc)
+    set(XALINE_MIMALLOC_TARGET mimalloc)
+endif()
 
 set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -65,18 +90,21 @@ else()
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND MSVC)
-    # clang-cl optimizations and debug info
     target_compile_options(xaline-common INTERFACE
         -Wno-unused-function
     )
 endif()
 
+if(XALINE_MIMALLOC_TARGET)
+    target_compile_definitions(xaline-common INTERFACE XALINE_USE_MIMALLOC=1)
+    target_link_libraries(xaline-common INTERFACE ${XALINE_MIMALLOC_TARGET})
+endif()
+
 target_link_libraries(xaline-common INTERFACE
-    $<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>
     OpenSSL::SSL
     OpenSSL::Crypto
-    unofficial::sqlite3::sqlite3
-    yyjson::yyjson
+    ${XALINE_SQLITE_TARGET}
+    ${XALINE_YYJSON_TARGET}
     md4c
     picohttpparser
 )

@@ -18,6 +18,7 @@ class ThreadPool {
     std::condition_variable mCv;
     std::condition_variable mIdleCv;
     std::size_t mInFlight = 0;
+    std::size_t mWaiting = 0;
     bool mStopping = false;
 
 public:
@@ -35,12 +36,16 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     bool post(std::function<void()> fn) {
+        bool shouldNotify = false;
         {
             std::lock_guard lock(mMutex);
             if (mStopping) return false;
             mQueue.push_back(std::move(fn));
+            shouldNotify = (mWaiting > 0);
         }
-        mCv.notify_one();
+        if (shouldNotify) {
+            mCv.notify_one();
+        }
         return true;
     }
 
@@ -66,27 +71,28 @@ public:
 
 private:
     void workerLoop() {
+        std::unique_lock lock(mMutex);
         while (true) {
-            std::function<void()> task;
-            {
-                std::unique_lock lock(mMutex);
+            if (mQueue.empty()) {
+                if (mInFlight == 0) {
+                    mIdleCv.notify_all();
+                }
+                if (mStopping) return;
+                ++mWaiting;
                 mCv.wait(lock, [this] { return mStopping || !mQueue.empty(); });
+                --mWaiting;
                 if (mStopping && mQueue.empty()) return;
-                task = std::move(mQueue.front());
-                mQueue.pop_front();
-                ++mInFlight;
             }
+            std::function<void()> task = std::move(mQueue.front());
+            mQueue.pop_front();
+            ++mInFlight;
+            lock.unlock();
             try {
                 task();
             } catch (...) {
             }
-            {
-                std::lock_guard lock(mMutex);
-                --mInFlight;
-                if (mQueue.empty() && mInFlight == 0) {
-                    mIdleCv.notify_all();
-                }
-            }
+            lock.lock();
+            --mInFlight;
         }
     }
 };
