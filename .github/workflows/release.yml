@@ -118,6 +118,9 @@ jobs:
         env:
           VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
           if ($env:VSINSTALLDIR) {
             $vsNinja = Join-Path $env:VSINSTALLDIR "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
             if (Test-Path (Join-Path $vsNinja "ninja.exe")) {
@@ -127,13 +130,21 @@ jobs:
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
           }
-          ninja --version
+          $ninjaExe = (Get-Command ninja).Source
+          Write-Host "Using Ninja: $ninjaExe"
+          & $ninjaExe --version
+
+          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $env:VCPKG_ROOT = $vcpkgRoot
+          Write-Host "Using VCPKG_ROOT: $vcpkgRoot"
+
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           cmake -S . -B build/windows-x64-release -G Ninja `
+            -DCMAKE_MAKE_PROGRAM="$ninjaExe" `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=cl `
             -DCMAKE_CXX_COMPILER=cl `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_MANIFEST_DIR="$PWD/packaging/windows" `
             -DVCPKG_INSTALLED_DIR="$PWD/build/vcpkg_installed" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
