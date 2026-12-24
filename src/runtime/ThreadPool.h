@@ -9,10 +9,20 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <climits>
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
 namespace xaline::runtime {
 
 class ThreadPool {
+#ifdef _WIN32
     std::vector<std::thread> mWorkers;
+#else
+    std::vector<pthread_t> mWorkers;
+#endif
     std::deque<std::function<void()>> mQueue;
     mutable std::mutex mMutex;
     std::condition_variable mCv;
@@ -21,13 +31,47 @@ class ThreadPool {
     std::size_t mWaiting = 0;
     bool mStopping = false;
 
+#ifndef _WIN32
+    static void* posixWorkerEntry(void* arg) {
+        static_cast<ThreadPool*>(arg)->workerLoop();
+        return nullptr;
+    }
+#endif
+
 public:
-    explicit ThreadPool(int numThreads = 2) {
+    explicit ThreadPool(int numThreads = 1) {
         if (numThreads < 1) numThreads = 1;
         mWorkers.reserve(static_cast<std::size_t>(numThreads));
+#ifdef _WIN32
         for (int i = 0; i < numThreads; ++i) {
             mWorkers.emplace_back([this] { workerLoop(); });
         }
+#else
+        // Use compact 512 KiB worker thread stack instead of glibc's 8 MiB default (saves 7.5 MiB VM/worker)
+        std::size_t stackBytes = 512u * 1024u;
+#ifdef PTHREAD_STACK_MIN
+        std::size_t sysMin = static_cast<std::size_t>(PTHREAD_STACK_MIN);
+        if (sysMin > stackBytes) stackBytes = sysMin;
+#endif
+        pthread_attr_t attr;
+        bool hasAttr = (pthread_attr_init(&attr) == 0);
+        if (hasAttr) {
+            pthread_attr_setstacksize(&attr, stackBytes);
+        }
+        for (int i = 0; i < numThreads; ++i) {
+            pthread_t tid{};
+            int rc = pthread_create(&tid, hasAttr ? &attr : nullptr, &ThreadPool::posixWorkerEntry, this);
+            if (rc != 0 && hasAttr) {
+                rc = pthread_create(&tid, nullptr, &ThreadPool::posixWorkerEntry, this);
+            }
+            if (rc == 0) {
+                mWorkers.push_back(tid);
+            }
+        }
+        if (hasAttr) {
+            pthread_attr_destroy(&attr);
+        }
+#endif
     }
 
     ~ThreadPool() { shutdown(); }
@@ -61,9 +105,15 @@ public:
             mStopping = true;
         }
         mCv.notify_all();
+#ifdef _WIN32
         for (auto& t : mWorkers) {
             if (t.joinable()) t.join();
         }
+#else
+        for (pthread_t tid : mWorkers) {
+            pthread_join(tid, nullptr);
+        }
+#endif
         mWorkers.clear();
     }
 

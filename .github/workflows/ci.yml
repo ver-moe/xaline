@@ -77,6 +77,39 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build/release --output-on-failure
 
+  linux-musl:
+    name: Linux Static musl (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build, test & verify static musl binary in Alpine 3.21
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e YYJSON_VERSION="${{ env.YYJSON_VERSION }}" \
+            alpine:3.21 \
+            sh packaging/linux/build_musl_static.sh 0.2.0 "${{ matrix.arch }}"
+
+      - name: Verify FROM scratch micro-container (amd64)
+        if: matrix.arch == 'amd64'
+        run: |
+          docker build -f packaging/docker/Dockerfile -t xaline:scratch-ci .
+          docker images xaline:scratch-ci --format "Scratch image size: {{.Size}}"
+          docker run --rm xaline:scratch-ci --version
+
   windows:
     name: Windows (x64 MSVC)
     runs-on: windows-latest

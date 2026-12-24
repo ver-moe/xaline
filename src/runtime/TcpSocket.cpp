@@ -1,6 +1,7 @@
 #include "runtime/TcpSocket.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -10,10 +11,13 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <filesystem>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -39,6 +43,8 @@ TcpSocket::TcpSocket(TcpSocket&& o) noexcept
       mGetAcceptExSockaddrs(std::exchange(o.mGetAcceptExSockaddrs, nullptr)),
 #else
     : mFd(std::exchange(o.mFd, -1)),
+      mIsUnix(std::exchange(o.mIsUnix, false)),
+      mUnixPath(std::move(o.mUnixPath)),
 #endif
       mIo(std::exchange(o.mIo, nullptr)),
       mPeerIp(std::move(o.mPeerIp)),
@@ -53,6 +59,8 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
         mGetAcceptExSockaddrs = std::exchange(o.mGetAcceptExSockaddrs, nullptr);
 #else
         mFd = std::exchange(o.mFd, -1);
+        mIsUnix = std::exchange(o.mIsUnix, false);
+        mUnixPath = std::move(o.mUnixPath);
 #endif
         mIo = std::exchange(o.mIo, nullptr);
         mPeerIp = std::move(o.mPeerIp);
@@ -73,6 +81,11 @@ void TcpSocket::close() noexcept {
         ::close(mFd);
         mFd = -1;
     }
+    if (!mUnixPath.empty()) {
+        ::unlink(mUnixPath.c_str());
+        mUnixPath.clear();
+    }
+    mIsUnix = false;
 #endif
 }
 
@@ -200,6 +213,78 @@ int TcpSocket::listen(std::string_view bindHost, uint16_t port, int backlog) {
     if (::listen(mFd, backlog) < 0) {
         return errno;
     }
+#ifdef TCP_FASTOPEN
+    int tfoQlen = 128;
+    setsockopt(mFd, IPPROTO_TCP, TCP_FASTOPEN, &tfoQlen, sizeof(tfoQlen));
+#endif
+#ifdef TCP_DEFER_ACCEPT
+    int deferSec = 5;
+    setsockopt(mFd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &deferSec, sizeof(deferSec));
+#endif
+    return 0;
+#endif
+}
+
+int TcpSocket::openUnix(IoContext& io) {
+#ifdef _WIN32
+    (void)io;
+    return WSAEOPNOTSUPP;
+#else
+    close();
+    mIo = &io;
+    mFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (mFd < 0) return errno;
+    mIsUnix = true;
+    return 0;
+#endif
+}
+
+int TcpSocket::listenUnix(std::string_view path, uint32_t mode, int backlog) {
+#ifdef _WIN32
+    (void)path;
+    (void)mode;
+    (void)backlog;
+    return WSAEOPNOTSUPP;
+#else
+    if (mFd < 0 || !mIo || !mIsUnix || path.empty()) return EINVAL;
+
+    sockaddr_un addr{};
+    if (path.size() >= sizeof(addr.sun_path)) return ENAMETOOLONG;
+
+    std::string pathStr(path);
+    std::filesystem::path fsPath(pathStr);
+    if (fsPath.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(fsPath.parent_path(), ec);
+    }
+
+    // Safely remove stale socket file only if it really is a socket (never unlink regular files)
+    struct stat st{};
+    if (::lstat(pathStr.c_str(), &st) == 0) {
+        if (S_ISSOCK(st.st_mode)) {
+            ::unlink(pathStr.c_str());
+        } else {
+            return EADDRINUSE;
+        }
+    }
+
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, pathStr.data(), pathStr.size());
+    addr.sun_path[pathStr.size()] = '\0';
+
+    socklen_t addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + pathStr.size() + 1);
+    if (::bind(mFd, reinterpret_cast<sockaddr*>(&addr), addrLen) < 0) {
+        return errno;
+    }
+    ::chmod(pathStr.c_str(), static_cast<mode_t>(mode & 0777u));
+
+    if (::listen(mFd, backlog) < 0) {
+        int err = errno;
+        ::unlink(pathStr.c_str());
+        return err;
+    }
+    mUnixPath = std::move(pathStr);
+    mLocalPort = 0;
     return 0;
 #endif
 }
@@ -289,13 +374,18 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
         socklen_t ssLen = sizeof(ss);
         int cfd = ::accept4(mFd, reinterpret_cast<sockaddr*>(&ss), &ssLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
-            int nodelay = 1;
-            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            if (!mIsUnix) {
+                int nodelay = 1;
+                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            }
             clientOut.close();
             clientOut.mIo = mIo;
             clientOut.mFd = cfd;
+            clientOut.mIsUnix = mIsUnix;
             clientOut.mPeerIp.clear();
-            if (ss.ss_family == AF_INET) {
+            if (mIsUnix || ss.ss_family == AF_UNIX) {
+                clientOut.mPeerIp = "127.0.0.1";
+            } else if (ss.ss_family == AF_INET) {
                 char ipBuf[INET_ADDRSTRLEN]{};
                 auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
                 if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
@@ -650,5 +740,59 @@ coro::Task<int> TcpSocket::sendvAll(
     co_return 0;
 #endif
 }
+
+#ifndef _WIN32
+coro::Task<int> TcpSocket::waitReadable(int timeoutMs) {
+    if (!mIo || mFd < 0) co_return EINVAL;
+    if (mIo->isStopping()) co_return ECANCELED;
+
+    struct WaitReadOnly {
+        IoContext* io;
+        int fd;
+        int timeoutMs;
+        IoTimerNode timerNode;
+        bool timedOut = false;
+
+        ~WaitReadOnly() noexcept {
+            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                io->cancelIoTimer(timerNode);
+            }
+        }
+
+        static void onTimeout(void* p) noexcept {
+            auto* self = static_cast<WaitReadOnly*>(p);
+            if (auto waiter = self->io->takeReadWaiter(self->fd)) {
+                self->timedOut = true;
+                waiter.resume();
+            }
+        }
+
+        bool await_ready() const noexcept { return false; }
+
+        void await_suspend(std::coroutine_handle<> h) {
+            io->watchRead(fd, h);
+            if (timeoutMs > 0) {
+                io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
+            }
+        }
+
+        bool await_resume() noexcept {
+            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                io->cancelIoTimer(timerNode);
+            }
+            return timedOut;
+        }
+    };
+
+    WaitReadOnly waitAw{};
+    waitAw.io = mIo;
+    waitAw.fd = mFd;
+    waitAw.timeoutMs = timeoutMs;
+    bool timedOut = co_await waitAw;
+    if (timedOut) co_return ETIMEDOUT;
+    if (mIo->isStopping() || mFd < 0) co_return ECANCELED;
+    co_return 0;
+}
+#endif
 
 } // namespace xaline::runtime

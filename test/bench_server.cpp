@@ -261,10 +261,34 @@ int main() {
     );
 
     runCase(
-        "GET /api/comment (p=10)",
+        "GET /api/comment (raw)",
         "GET /api/comment?path=%2Fbench&page=1&pageSize=10 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
         16, 1000
     );
+
+    runCase(
+        "GET /api/comment (gzip)",
+        "GET /api/comment?path=%2Fbench&page=1&pageSize=10 HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n",
+        16, 1000
+    );
+
+    // Fetch current ETag once to benchmark I/O-thread 0-alloc 304 Not Modified path
+    {
+        auto probe = service.tryFastPublicCacheHit([&]() {
+            http::Request r;
+            r.method = "GET";
+            r.path = "/api/comment";
+            r.rawTarget = "/api/comment?path=%2Fbench&page=1&pageSize=10";
+            return r;
+        }());
+        if (probe && !probe->etagView().empty()) {
+            std::string req304 =
+                "GET /api/comment?path=%2Fbench&page=1&pageSize=10 HTTP/1.1\r\nHost: localhost\r\n"
+                "Accept-Encoding: gzip\r\nIf-None-Match: " + std::string(probe->etagView()) +
+                "\r\nConnection: keep-alive\r\n\r\n";
+            runCase("GET /api/comment (304)", req304, 16, 1500);
+        }
+    }
 
     std::string postBody = R"({"path":"/bench","type":"time","action":"inc"})";
     runCase(

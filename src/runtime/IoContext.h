@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,12 @@
 #include "runtime/ThreadPool.h"
 
 namespace xaline::runtime {
+
+enum class IoEngine {
+    Auto,    // Linux: try io_uring, automatically fall back to epoll if blocked/unsupported
+    IoUring, // Linux: prefer io_uring (still falls back to epoll if kernel blocks io_uring_setup)
+    Epoll    // Linux: force epoll
+};
 
 #ifdef _WIN32
 struct IoOperation : public OVERLAPPED {
@@ -70,6 +77,7 @@ struct TimerHandle {
 
 class IoContext {
     using Clock = std::chrono::steady_clock;
+    static constexpr uint32_t kInfiniteTimeout = std::numeric_limits<uint32_t>::max();
 
     struct TimerPred {
         bool operator()(const std::shared_ptr<TimerHandle::State>& a,
@@ -87,17 +95,48 @@ class IoContext {
     struct FdWatch {
         std::coroutine_handle<> readWaiter{};
         std::coroutine_handle<> writeWaiter{};
+        uint32_t readGen = 0;
+        uint32_t writeGen = 0;
         bool registered = false;
     };
 
     int mEpollFd = -1;
     int mWakeFd = -1;
+    bool mUseIoUring = false;
+    struct UringRing {
+        int fd = -1;
+        void* sqRingPtr = nullptr;
+        std::size_t sqRingSize = 0;
+        void* cqRingPtr = nullptr;
+        std::size_t cqRingSize = 0;
+        bool singleMmap = false;
+        void* sqesPtr = nullptr;
+        std::size_t sqesSize = 0;
+        uint32_t* sqHead = nullptr;
+        uint32_t* sqTail = nullptr;
+        uint32_t* sqMask = nullptr;
+        uint32_t* sqArray = nullptr;
+        uint32_t sqEntries = 0;
+        uint32_t* cqHead = nullptr;
+        uint32_t* cqTail = nullptr;
+        uint32_t* cqMask = nullptr;
+        void* cqesPtr = nullptr;
+        bool wakeArmed = false;
+        std::mutex sqMutex;
+    };
+    UringRing mUring;
+
     std::atomic<bool> mWakePending{false};
     std::mutex mPostMutex;
     std::vector<std::coroutine_handle<>> mPosted;
     std::mutex mWatchMutex;
     std::vector<FdWatch> mWatches;
 
+    bool initIoUring() noexcept;
+    void destroyIoUring() noexcept;
+    void uringQueuePollAdd(int fd, uint32_t events, uint64_t userData) noexcept;
+    void uringQueuePollRemove(uint64_t targetUserData) noexcept;
+    void runIoUring();
     void wakeLoop() noexcept;
     void ensureRegisteredLocked(int fd, FdWatch& w) noexcept;
     FdWatch& getWatchLocked(int fd);
@@ -117,13 +156,14 @@ class IoContext {
     void fastHeapRemoveLocked(std::size_t idx) noexcept;
 
 public:
-    IoContext();
+    explicit IoContext(IoEngine engine = IoEngine::Auto);
     ~IoContext();
 
     IoContext(const IoContext&) = delete;
     IoContext& operator=(const IoContext&) = delete;
 
     bool valid() const noexcept;
+    const char* engineName() const noexcept;
 #ifdef _WIN32
     bool attach(HANDLE handle) const noexcept;
 #else

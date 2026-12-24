@@ -83,6 +83,46 @@ jobs:
             dist/xaline-${{ steps.meta.outputs.version }}-ubuntu-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
+  linux-musl:
+    name: Build Static musl (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          TAG="${{ github.event.release.tag_name }}"
+          VERSION="${TAG#[vV]}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, test & package static musl binary in Alpine 3.21
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e YYJSON_VERSION="${{ env.YYJSON_VERSION }}" \
+            alpine:3.21 \
+            sh packaging/linux/build_musl_static.sh "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Upload Static musl ${{ matrix.arch }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaline-linux-musl-${{ matrix.arch }}
+          path: dist/xaline-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}-musl.tar.gz
+          if-no-files-found: error
+
   windows:
     name: Build Windows (x64)
     runs-on: windows-latest
@@ -185,7 +225,7 @@ jobs:
 
   publish:
     name: Publish release assets
-    needs: [linux, windows]
+    needs: [linux, linux-musl, windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts

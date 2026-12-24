@@ -6,6 +6,7 @@
 
 #include <picohttpparser.h>
 
+#include "util/Gzip.h"
 #include "util/Log.h"
 #include "util/StringUtil.h"
 
@@ -19,10 +20,18 @@ HttpServer::~HttpServer() {
 }
 
 int HttpServer::start() {
-    int err = mListener.openTcpV4(mIo);
-    if (err != 0) return err;
-    err = mListener.listen(mOpts.bindHost, mOpts.port);
-    if (err != 0) return err;
+    int err = 0;
+    if (!mOpts.unixSocketPath.empty()) {
+        err = mListener.openUnix(mIo);
+        if (err != 0) return err;
+        err = mListener.listenUnix(mOpts.unixSocketPath, mOpts.unixSocketMode);
+        if (err != 0) return err;
+    } else {
+        err = mListener.openTcpV4(mIo);
+        if (err != 0) return err;
+        err = mListener.listen(mOpts.bindHost, mOpts.port);
+        if (err != 0) return err;
+    }
 
     mRunning.store(true, std::memory_order_release);
     mConnScope.spawn(acceptLoop());
@@ -126,69 +135,339 @@ void resolveServerOriginInto(const Request& req, bool trustProxy, std::string& o
     out.append(host.data(), host.size());
 }
 
+// Thread-local micro buffer pools on I/O thread: 0 heap allocs on active keep-alive bursts,
+// and 0 bytes of I/O buffer pinned on idle keep-alive connections!
+constexpr std::size_t kInitialBufSize = 2048;
+constexpr std::size_t kMaxPooledBufs = 16;
+
+std::vector<std::vector<char>>& threadReadBufPool() {
+    thread_local std::vector<std::vector<char>> pool;
+    return pool;
+}
+
+std::vector<std::string>& threadHdrWirePool() {
+    thread_local std::vector<std::string> pool;
+    return pool;
+}
+
+std::vector<char> borrowReadBuf() {
+    auto& pool = threadReadBufPool();
+    if (!pool.empty()) {
+        auto b = std::move(pool.back());
+        pool.pop_back();
+        if (b.size() < kInitialBufSize) b.resize(kInitialBufSize);
+        return b;
+    }
+    return std::vector<char>(kInitialBufSize);
+}
+
+void returnReadBuf(std::vector<char>&& b) noexcept {
+    if (b.capacity() == 0 || b.capacity() > 4096) {
+        std::vector<char>().swap(b);
+        return;
+    }
+    auto& pool = threadReadBufPool();
+    if (pool.size() < kMaxPooledBufs) {
+        if (b.size() != kInitialBufSize) b.resize(kInitialBufSize);
+        pool.push_back(std::move(b));
+    }
+}
+
+std::string borrowHdrWire() {
+    auto& pool = threadHdrWirePool();
+    if (!pool.empty()) {
+        auto s = std::move(pool.back());
+        pool.pop_back();
+        s.clear();
+        return s;
+    }
+    std::string s;
+    s.reserve(512);
+    return s;
+}
+
+void returnHdrWire(std::string&& s) noexcept {
+    if (s.capacity() == 0 || s.capacity() > 4096) {
+        std::string().swap(s);
+        return;
+    }
+    auto& pool = threadHdrWirePool();
+    if (pool.size() < kMaxPooledBufs) {
+        s.clear();
+        pool.push_back(std::move(s));
+    }
+}
+
+struct PooledReadBuf {
+    std::vector<char> buf;
+    ~PooledReadBuf() noexcept { returnReadBuf(std::move(buf)); }
+    void ensure() {
+        if (buf.empty()) buf = borrowReadBuf();
+    }
+    void release() noexcept {
+        if (!buf.empty()) returnReadBuf(std::move(buf));
+    }
+};
+
+struct PooledHdrWire {
+    std::string str;
+    ~PooledHdrWire() noexcept { returnHdrWire(std::move(str)); }
+    void acquire() {
+        if (str.capacity() == 0) str = borrowHdrWire();
+        str.clear();
+    }
+    void release() noexcept {
+        if (str.capacity() > 0) returnHdrWire(std::move(str));
+    }
+};
+
+struct ParsedHead {
+    int headerBytes = -2; // >0 ok, -1 error, -2 incomplete
+    bool hasContentLength = false;
+    std::size_t contentLength = 0;
+    bool hasTransferEncoding = false;
+    bool isChunked = false;
+    int errorCode = 0;
+    const char* errorMsg = nullptr;
+};
+
+// Non-coroutine stack helper: keeps phr_header rawHeaders[100] (3,200 B!) purely on the CPU stack
+// instead of baking 3.2 KiB into EVERY active connection's heap-allocated coroutine frame!
+ParsedHead parseHttpHeadSync(
+    const char* data,
+    std::size_t dataLen,
+    std::size_t prevLen,
+    std::string_view peerIp,
+    Request& req
+) {
+    ParsedHead res{};
+    const char* methodPtr = nullptr;
+    std::size_t methodLen = 0;
+    const char* targetPtr = nullptr;
+    std::size_t targetLen = 0;
+    int minorVer = 1;
+    phr_header rawHeaders[100];
+    std::size_t numHeaders = 100;
+
+    res.headerBytes = phr_parse_request(
+        data, dataLen, &methodPtr, &methodLen,
+        &targetPtr, &targetLen, &minorVer, rawHeaders, &numHeaders, prevLen
+    );
+    if (res.headerBytes == -2) return res;
+    if (res.headerBytes == -1) {
+        res.errorCode = 400;
+        res.errorMsg = "Bad Request";
+        return res;
+    }
+
+    req.rawMethod.assign(methodPtr, methodLen);
+    req.method.assign(methodPtr, methodLen);
+    req.rawTarget.assign(targetPtr, targetLen);
+    req.path.clear();
+    req.queryString.clear();
+    req.body.clear();
+    req.minorVersion = minorVer;
+    req.remoteIp.assign(peerIp.data(), peerIp.size());
+    req.headers.resize(numHeaders);
+
+    bool connClose = (minorVer == 0);
+    bool connKeepAlive = false;
+
+    for (std::size_t i = 0; i < numHeaders; ++i) {
+        std::string_view k(rawHeaders[i].name, rawHeaders[i].name_len);
+        std::string_view v(rawHeaders[i].value, rawHeaders[i].value_len);
+        req.headers[i].name.assign(k.data(), k.size());
+        req.headers[i].value.assign(v.data(), v.size());
+
+        if (util::iequals(k, "content-length")) {
+            auto trimmedLen = util::trimView(v);
+            if (!util::isDigitsOnly(trimmedLen)) {
+                res.errorCode = 400;
+                res.errorMsg = "Invalid Content-Length";
+                return res;
+            }
+            auto parsedLen = util::parseInt64(trimmedLen);
+            if (!parsedLen || *parsedLen < 0) {
+                res.errorCode = 400;
+                res.errorMsg = "Invalid Content-Length";
+                return res;
+            }
+            std::size_t nextLen = static_cast<std::size_t>(*parsedLen);
+            if (res.hasContentLength && nextLen != res.contentLength) {
+                res.errorCode = 400;
+                res.errorMsg = "Conflicting Content-Length";
+                return res;
+            }
+            res.hasContentLength = true;
+            res.contentLength = nextLen;
+        } else if (util::iequals(k, "transfer-encoding")) {
+            res.hasTransferEncoding = true;
+            if (util::icontains(v, "chunked")) {
+                res.isChunked = true;
+            }
+        } else if (util::iequals(k, "connection")) {
+            if (util::icontains(v, "close")) connClose = true;
+            if (util::icontains(v, "keep-alive")) connKeepAlive = true;
+        }
+    }
+    // RFC 9112 §6.3: reject requests carrying both Transfer-Encoding and Content-Length (request smuggling)
+    if (res.hasTransferEncoding && res.hasContentLength) {
+        res.errorCode = 400;
+        res.errorMsg = "Ambiguous Transfer-Encoding and Content-Length";
+        return res;
+    }
+    if (res.hasTransferEncoding && !res.isChunked) {
+        res.errorCode = 400;
+        res.errorMsg = "Unsupported Transfer-Encoding";
+        return res;
+    }
+    req.keepAlive = !connClose && (minorVer >= 1 || connKeepAlive);
+    return res;
+}
+
+// Separate sub-coroutine so chunked decoder + 4 KiB read scratch are NEVER allocated in normal GET coroutine frames!
+struct ChunkedReadResult {
+    int errorCode = 0; // 0 ok, -1 io closed/error, 400/413 HTTP error
+    const char* errorMsg = nullptr;
+};
+
+coro::Task<ChunkedReadResult> readChunkedBody(
+    runtime::TcpSocket& sock,
+    std::vector<char>& buf,
+    std::size_t& dataLen,
+    std::size_t headerBytes,
+    std::size_t maxBodyBytes,
+    int readTimeoutMs,
+    std::string& outBody
+) {
+    phr_chunked_decoder decoder{};
+    decoder.consume_trailer = 1;
+    std::string chunkBuf(buf.data() + headerBytes, dataLen - headerBytes);
+    std::size_t decodedTotal = 0;
+    const std::size_t maxChunkRawBytes = maxBodyBytes + 65536;
+
+    while (true) {
+        std::size_t chunkLen = chunkBuf.size() - decodedTotal;
+        ssize_t ret = phr_decode_chunked(&decoder, chunkBuf.data() + decodedTotal, &chunkLen);
+        if (ret == -1) {
+            co_return ChunkedReadResult{400, "Malformed chunked body"};
+        }
+        decodedTotal += chunkLen;
+        if (decodedTotal > maxBodyBytes || chunkBuf.size() > maxChunkRawBytes) {
+            co_return ChunkedReadResult{413, "Payload Too Large"};
+        }
+        if (ret >= 0) {
+            std::size_t leftover = static_cast<std::size_t>(ret);
+            outBody.assign(chunkBuf.data(), decodedTotal);
+            if (leftover > 0) {
+                if (buf.size() < leftover) buf.resize(leftover);
+                std::memmove(buf.data(), chunkBuf.data() + decodedTotal, leftover);
+                dataLen = leftover;
+            } else {
+                dataLen = 0;
+            }
+            co_return ChunkedReadResult{0, nullptr};
+        }
+        // ret == -2: need more bytes
+        chunkBuf.resize(decodedTotal);
+        std::size_t oldSz = chunkBuf.size();
+        chunkBuf.resize(oldSz + 4096);
+        auto rr = co_await sock.recv(chunkBuf.data() + oldSz, 4096, readTimeoutMs);
+        if (rr.error != 0 || rr.bytes == 0) {
+            co_return ChunkedReadResult{-1, nullptr};
+        }
+        chunkBuf.resize(oldSz + rr.bytes);
+        if (chunkBuf.size() > maxChunkRawBytes) {
+            co_return ChunkedReadResult{413, "Payload Too Large"};
+        }
+    }
+}
+
+bool isCompressibleContentType(const Response& resp) noexcept {
+    std::string_view ct;
+    if (resp.contentType) {
+        ct = resp.contentType;
+    } else {
+        for (const auto& h : resp.headers) {
+            if (util::iequals(h.name, "content-type")) {
+                ct = h.value;
+                break;
+            }
+        }
+    }
+    return util::icontains(ct, "application/json") ||
+           util::icontains(ct, "text/") ||
+           util::icontains(ct, "xml") ||
+           util::icontains(ct, "javascript");
+}
+
 } // namespace
 
 coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
-    constexpr std::size_t kInitialBufSize = 2048;
-    std::vector<char> buf(kInitialBufSize);
+    PooledReadBuf readBuf;
     std::size_t dataLen = 0;
     Request req;
-    req.headers.reserve(16);
-    req.query.pairs.reserve(8);
-    std::string hdrWire;
-    hdrWire.reserve(512);
+    PooledHdrWire hdrWire;
 
     auto sendQuickError = [&](int code, std::string_view msg) -> coro::Task<void> {
         Response r = Response::json(
             "{\"errno\":" + std::to_string(code) + ",\"errmsg\":\"" + std::string(msg) + "\"}", code
         );
-        r.serializeHeadersInto(hdrWire, false, cachedDateHeaderView());
+        hdrWire.acquire();
+        r.serializeHeadersInto(hdrWire.str, false, cachedDateHeaderView());
         auto bv = r.bodyView();
-        co_await sock.sendvAll(hdrWire.data(), hdrWire.size(), bv.data(), bv.size());
+        co_await sock.sendvAll(hdrWire.str.data(), hdrWire.str.size(), bv.data(), bv.size());
+        hdrWire.release();
     };
 
     while (mRunning.load(std::memory_order_acquire) && !mIo.isStopping()) {
         std::size_t prevLen = 0;
-        int headerBytes = -2;
-        const char* methodPtr = nullptr;
-        std::size_t methodLen = 0;
-        const char* targetPtr = nullptr;
-        std::size_t targetLen = 0;
-        int minorVer = 1;
-        phr_header rawHeaders[100];
-        std::size_t numHeaders = 100;
+        ParsedHead head{};
 
-        // Parse headers (may already have pipelined data in buf)
+        // Parse headers (may already have pipelined data in readBuf.buf)
         while (true) {
             if (dataLen > 0) {
-                numHeaders = 100;
-                headerBytes = phr_parse_request(
-                    buf.data(), dataLen, &methodPtr, &methodLen,
-                    &targetPtr, &targetLen, &minorVer, rawHeaders, &numHeaders, prevLen
-                );
-                if (headerBytes > 0) break;
-                if (headerBytes == -1) {
-                    co_await sendQuickError(400, "Bad Request");
+                head = parseHttpHeadSync(readBuf.buf.data(), dataLen, prevLen, sock.peerIp(), req);
+                if (head.errorCode != 0) {
+                    co_await sendQuickError(head.errorCode, head.errorMsg);
                     co_return;
                 }
+                if (head.headerBytes > 0) break;
             }
 
             if (dataLen >= mOpts.maxHeaderBytes) {
                 co_await sendQuickError(431, "Request Header Fields Too Large");
                 co_return;
             }
-            if (dataLen == buf.size()) {
-                buf.resize(std::min(buf.size() * 2, mOpts.maxHeaderBytes));
-            }
 
             prevLen = dataLen;
             int timeoutMs = (dataLen == 0) ? (mOpts.idleTimeoutSec * 1000) : (mOpts.readTimeoutSec * 1000);
             runtime::IoResult rr{};
 #ifdef _WIN32
-            rr = co_await sock.recvDirect(buf.data() + dataLen, buf.size() - dataLen, timeoutMs);
+            readBuf.ensure();
+            if (dataLen == readBuf.buf.size()) {
+                readBuf.buf.resize(std::min(readBuf.buf.size() * 2, mOpts.maxHeaderBytes));
+            }
+            rr = co_await sock.recvDirect(readBuf.buf.data() + dataLen, readBuf.buf.size() - dataLen, timeoutMs);
 #else
-            if (!sock.tryRecvNow(buf.data() + dataLen, buf.size() - dataLen, rr)) {
-                rr = co_await sock.recv(buf.data() + dataLen, buf.size() - dataLen, timeoutMs);
+            if (dataLen == 0) {
+                readBuf.ensure();
+                if (!sock.tryRecvNow(readBuf.buf.data(), readBuf.buf.size(), rr)) {
+                    // Connection is idle: release 2 KiB read buffer back to pool before suspending!
+                    readBuf.release();
+                    int waitErr = co_await sock.waitReadable(timeoutMs);
+                    if (waitErr != 0) co_return;
+                    readBuf.ensure();
+                    rr = co_await sock.recv(readBuf.buf.data(), readBuf.buf.size(), mOpts.readTimeoutSec * 1000);
+                }
+            } else {
+                readBuf.ensure();
+                if (dataLen == readBuf.buf.size()) {
+                    readBuf.buf.resize(std::min(readBuf.buf.size() * 2, mOpts.maxHeaderBytes));
+                }
+                if (!sock.tryRecvNow(readBuf.buf.data() + dataLen, readBuf.buf.size() - dataLen, rr)) {
+                    rr = co_await sock.recv(readBuf.buf.data() + dataLen, readBuf.buf.size() - dataLen, timeoutMs);
+                }
             }
 #endif
             if (rr.error != 0 || rr.bytes == 0) {
@@ -197,136 +476,45 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             dataLen += rr.bytes;
         }
 
-        req.rawMethod.assign(methodPtr, methodLen);
-        req.method.assign(methodPtr, methodLen);
-        req.rawTarget.assign(targetPtr, targetLen);
-        req.path.clear();
-        req.queryString.clear();
-        req.body.clear();
-        req.minorVersion = minorVer;
-        req.remoteIp.assign(sock.peerIp().data(), sock.peerIp().size());
-        req.headers.resize(numHeaders);
-
-        bool hasContentLength = false;
-        std::size_t contentLength = 0;
-        bool hasTransferEncoding = false;
-        bool isChunked = false;
-        bool connClose = (minorVer == 0);
-        bool connKeepAlive = false;
-
-        for (std::size_t i = 0; i < numHeaders; ++i) {
-            std::string_view k(rawHeaders[i].name, rawHeaders[i].name_len);
-            std::string_view v(rawHeaders[i].value, rawHeaders[i].value_len);
-            req.headers[i].name.assign(k.data(), k.size());
-            req.headers[i].value.assign(v.data(), v.size());
-
-            if (util::iequals(k, "content-length")) {
-                auto trimmedLen = util::trimView(v);
-                if (!util::isDigitsOnly(trimmedLen)) {
-                    co_await sendQuickError(400, "Invalid Content-Length");
-                    co_return;
-                }
-                auto parsedLen = util::parseInt64(trimmedLen);
-                if (!parsedLen || *parsedLen < 0) {
-                    co_await sendQuickError(400, "Invalid Content-Length");
-                    co_return;
-                }
-                std::size_t nextLen = static_cast<std::size_t>(*parsedLen);
-                if (hasContentLength && nextLen != contentLength) {
-                    co_await sendQuickError(400, "Conflicting Content-Length");
-                    co_return;
-                }
-                hasContentLength = true;
-                contentLength = nextLen;
-            } else if (util::iequals(k, "transfer-encoding")) {
-                hasTransferEncoding = true;
-                if (util::icontains(v, "chunked")) {
-                    isChunked = true;
-                }
-            } else if (util::iequals(k, "connection")) {
-                if (util::icontains(v, "close")) connClose = true;
-                if (util::icontains(v, "keep-alive")) connKeepAlive = true;
-            }
-        }
-        // RFC 9112 §6.3: reject requests carrying both Transfer-Encoding and Content-Length (request smuggling)
-        if (hasTransferEncoding && hasContentLength) {
-            co_await sendQuickError(400, "Ambiguous Transfer-Encoding and Content-Length");
-            co_return;
-        }
-        if (hasTransferEncoding && !isChunked) {
-            co_await sendQuickError(400, "Unsupported Transfer-Encoding");
-            co_return;
-        }
-        req.keepAlive = !connClose && (minorVer >= 1 || connKeepAlive);
-
         // Read body if present
-        std::size_t consumedTotal = static_cast<std::size_t>(headerBytes);
-        if (isChunked) {
-            phr_chunked_decoder decoder{};
-            decoder.consume_trailer = 1;
-            std::string chunkBuf(buf.data() + headerBytes, dataLen - static_cast<std::size_t>(headerBytes));
-            std::size_t decodedTotal = 0;
-            const std::size_t maxChunkRawBytes = mOpts.maxBodyBytes + 65536;
-
-            while (true) {
-                std::size_t chunkLen = chunkBuf.size() - decodedTotal;
-                ssize_t ret = phr_decode_chunked(&decoder, chunkBuf.data() + decodedTotal, &chunkLen);
-                if (ret == -1) {
-                    co_await sendQuickError(400, "Malformed chunked body");
-                    co_return;
-                }
-                decodedTotal += chunkLen;
-                if (decodedTotal > mOpts.maxBodyBytes || chunkBuf.size() > maxChunkRawBytes) {
-                    co_await sendQuickError(413, "Payload Too Large");
-                    co_return;
-                }
-                if (ret >= 0) {
-                    // ret is trailing undecoded bytes starting at offset decodedTotal
-                    std::size_t leftover = static_cast<std::size_t>(ret);
-                    req.body.assign(chunkBuf.data(), decodedTotal);
-                    if (leftover > 0) {
-                        if (buf.size() < leftover) buf.resize(leftover);
-                        std::memmove(buf.data(), chunkBuf.data() + decodedTotal, leftover);
-                        dataLen = leftover;
-                    } else {
-                        dataLen = 0;
-                    }
-                    consumedTotal = 0; // already shifted
-                    break;
-                }
-                // ret == -2: need more bytes
-                chunkBuf.resize(decodedTotal);
-                char tmp[4096];
-                auto rr = co_await sock.recv(tmp, sizeof(tmp), mOpts.readTimeoutSec * 1000);
-                if (rr.error != 0 || rr.bytes == 0) co_return;
-                chunkBuf.append(tmp, rr.bytes);
-                if (chunkBuf.size() > maxChunkRawBytes) {
-                    co_await sendQuickError(413, "Payload Too Large");
-                    co_return;
-                }
+        std::size_t consumedTotal = static_cast<std::size_t>(head.headerBytes);
+        if (head.isChunked) {
+            auto cr = co_await readChunkedBody(
+                sock, readBuf.buf, dataLen, static_cast<std::size_t>(head.headerBytes),
+                mOpts.maxBodyBytes, mOpts.readTimeoutSec * 1000, req.body
+            );
+            if (cr.errorCode == -1) co_return;
+            if (cr.errorCode != 0) {
+                co_await sendQuickError(cr.errorCode, cr.errorMsg);
+                co_return;
             }
-        } else if (hasContentLength && contentLength > 0) {
-            if (contentLength > mOpts.maxBodyBytes) {
+            consumedTotal = 0; // already shifted
+        } else if (head.hasContentLength && head.contentLength > 0) {
+            if (head.contentLength > mOpts.maxBodyBytes) {
                 co_await sendQuickError(413, "Payload Too Large");
                 co_return;
             }
-            std::size_t needed = static_cast<std::size_t>(headerBytes) + contentLength;
-            if (buf.size() < needed) {
-                buf.resize(needed);
+            std::size_t needed = static_cast<std::size_t>(head.headerBytes) + head.contentLength;
+            if (readBuf.buf.size() < needed) {
+                readBuf.buf.resize(needed);
             }
             while (dataLen < needed) {
                 runtime::IoResult rr{};
 #ifdef _WIN32
-                rr = co_await sock.recvDirect(buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000);
+                rr = co_await sock.recvDirect(
+                    readBuf.buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000
+                );
 #else
-                if (!sock.tryRecvNow(buf.data() + dataLen, needed - dataLen, rr)) {
-                    rr = co_await sock.recv(buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000);
+                if (!sock.tryRecvNow(readBuf.buf.data() + dataLen, needed - dataLen, rr)) {
+                    rr = co_await sock.recv(
+                        readBuf.buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000
+                    );
                 }
 #endif
                 if (rr.error != 0 || rr.bytes == 0) co_return;
                 dataLen += rr.bytes;
             }
-            req.body.assign(buf.data() + headerBytes, contentLength);
+            req.body.assign(readBuf.buf.data() + head.headerBytes, head.contentLength);
             consumedTotal = needed;
         }
 
@@ -334,7 +522,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         if (consumedTotal > 0) {
             std::size_t leftover = dataLen - consumedTotal;
             if (leftover > 0) {
-                std::memmove(buf.data(), buf.data() + consumedTotal, leftover);
+                std::memmove(readBuf.buf.data(), readBuf.buf.data() + consumedTotal, leftover);
             }
             dataLen = leftover;
         }
@@ -361,7 +549,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         resolveClientIpInto(req, mOpts.trustProxy, req.clientIp);
         resolveServerOriginInto(req, mOpts.trustProxy, req.serverOrigin);
 
-        // Dispatch request (check zero-coro-alloc fast sync path first, e.g., PublicReadCache hits!)
+        // Dispatch request (check zero-coro-alloc fast sync path first, e.g., PublicReadCache / 304 hits!)
         Response resp;
         bool isHead = (req.method == "HEAD");
         if (req.method == "OPTIONS") {
@@ -387,29 +575,44 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             }
         }
 
-        // Serialize headers directly into reusable hdrWire (with CORS & security headers inlined, zero extra Header allocs!)
-        resp.serializeHeadersInto(hdrWire, req.keepAlive, cachedDateHeaderView());
+        // Dynamic Gzip for large non-cached compressible responses (e.g. /api/db export, /api/comment/rss, /ui)
+        if (mOpts.enableGzip && !isHead && resp.status == 200 &&
+            !resp.hasHeader("content-encoding") && resp.bodyView().size() >= 512 &&
+            isCompressibleContentType(resp) &&
+            util::acceptsGzipEncoding(req.header("accept-encoding").value_or(""))) {
+            if (auto gz = util::gzipCompress(resp.bodyView(), true)) {
+                resp.sharedBody.reset();
+                resp.body = std::move(*gz);
+                resp.contentEncoding = "gzip";
+                resp.varyAcceptEncoding = true;
+            }
+        }
+
+        // Serialize headers directly into pooled hdrWire (with CORS & security headers inlined, zero extra allocs!)
+        hdrWire.acquire();
+        resp.serializeHeadersInto(hdrWire.str, req.keepAlive, cachedDateHeaderView());
         // Insert CORS headers right before final "\r\n"
-        if (hdrWire.size() >= 2) {
-            hdrWire.resize(hdrWire.size() - 2);
-            appendCorsHeadersRaw(req, hdrWire);
-            hdrWire += "\r\n";
+        if (hdrWire.str.size() >= 2) {
+            hdrWire.str.resize(hdrWire.str.size() - 2);
+            appendCorsHeadersRaw(req, hdrWire.str);
+            hdrWire.str += "\r\n";
         }
         auto bv = resp.bodyView();
-        const char* bodyPtr = isHead ? nullptr : bv.data();
-        const std::size_t bodyLen = isHead ? 0 : bv.size();
+        const bool suppressBody = isHead || resp.status == 304;
+        const char* bodyPtr = suppressBody ? nullptr : bv.data();
+        const std::size_t bodyLen = suppressBody ? 0 : bv.size();
         int sendErr = 0;
 #ifdef _WIN32
-        const std::size_t totalToSend = hdrWire.size() + bodyLen;
-        auto sr = co_await sock.sendvDirect(hdrWire.data(), hdrWire.size(), bodyPtr, bodyLen);
+        const std::size_t totalToSend = hdrWire.str.size() + bodyLen;
+        auto sr = co_await sock.sendvDirect(hdrWire.str.data(), hdrWire.str.size(), bodyPtr, bodyLen);
         if (sr.error != 0) {
             sendErr = sr.error;
         } else if (sr.bytes == 0 && totalToSend > 0) {
             sendErr = WSAECONNRESET;
         } else if (sr.bytes < totalToSend) {
             std::size_t sent = sr.bytes;
-            const char* p1 = hdrWire.data();
-            std::size_t rem1 = hdrWire.size();
+            const char* p1 = hdrWire.str.data();
+            std::size_t rem1 = hdrWire.str.size();
             const char* p2 = bodyPtr;
             std::size_t rem2 = bodyLen;
             std::size_t take1 = std::min(rem1, sent);
@@ -420,10 +623,10 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         }
 #else
         std::size_t sentNow = 0;
-        int fastSend = sock.trySendvNow(hdrWire.data(), hdrWire.size(), bodyPtr, bodyLen, sentNow);
+        int fastSend = sock.trySendvNow(hdrWire.str.data(), hdrWire.str.size(), bodyPtr, bodyLen, sentNow);
         if (fastSend == -1) {
-            const char* p1 = hdrWire.data();
-            std::size_t rem1 = hdrWire.size();
+            const char* p1 = hdrWire.str.data();
+            std::size_t rem1 = hdrWire.str.size();
             const char* p2 = bodyPtr;
             std::size_t rem2 = bodyLen;
             std::size_t take1 = std::min(rem1, sentNow);
@@ -435,15 +638,16 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             sendErr = fastSend;
         }
 #endif
+        hdrWire.release();
         if (sendErr != 0 || !req.keepAlive) {
             co_return;
         }
 
         // Reclaim buffer memory after large requests so idle keep-alive connections stay tiny
-        if (buf.size() > 8192 && dataLen <= kInitialBufSize) {
+        if (readBuf.buf.size() > 8192 && dataLen <= kInitialBufSize) {
             std::vector<char> shrunk(kInitialBufSize);
-            if (dataLen > 0) std::memcpy(shrunk.data(), buf.data(), dataLen);
-            buf.swap(shrunk);
+            if (dataLen > 0) std::memcpy(shrunk.data(), readBuf.buf.data(), dataLen);
+            readBuf.buf.swap(shrunk);
         }
         if (req.body.capacity() > 8192) {
             std::string().swap(req.body);

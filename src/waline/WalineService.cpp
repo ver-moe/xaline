@@ -5,10 +5,13 @@
 
 #ifdef XALINE_USE_MIMALLOC
 #include <mimalloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
 #endif
 
 #include "runtime/HttpClient.h"
 #include "util/Crypto.h"
+#include "util/Gzip.h"
 #include "util/Locale.h"
 #include "util/Log.h"
 #include "util/StringUtil.h"
@@ -41,6 +44,44 @@ WalineService::WalineService(Config cfg, runtime::ThreadPool& pool, runtime::IoC
         mCommentCache.setMaxBytes(commentBudget);
         mCounterCache.setMaxBytes(counterBudget);
     }
+}
+
+WalineService::~WalineService() {
+    mIo.cancelIoTimer(mIdleTimer);
+}
+
+void WalineService::markActivity() const noexcept {
+    mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
+    if (mIdleReclaimed.load(std::memory_order_relaxed)) {
+        mIdleReclaimed.store(false, std::memory_order_release);
+    }
+    if (!mIdleTimerArmed.exchange(true, std::memory_order_acq_rel)) {
+        mIo.armIoTimer(
+            mIdleTimer,
+            std::chrono::milliseconds(mIdleThresholdMs),
+            &WalineService::onIdleTimer,
+            const_cast<WalineService*>(this)
+        );
+    }
+}
+
+void WalineService::onIdleTimer(void* user) noexcept {
+    auto* self = static_cast<WalineService*>(user);
+    if (!self || self->mIo.isStopping()) {
+        if (self) self->mIdleTimerArmed.store(false, std::memory_order_release);
+        return;
+    }
+    int64_t nowMs = util::nowEpochMs();
+    int64_t lastMs = self->mLastActivityMs.load(std::memory_order_relaxed);
+    int64_t elapsed = nowMs - lastMs;
+    if (lastMs > 0 && elapsed < self->mIdleThresholdMs) {
+        int64_t rem = std::max<int64_t>(50, self->mIdleThresholdMs - elapsed);
+        self->mIo.armIoTimer(self->mIdleTimer, std::chrono::milliseconds(rem), &WalineService::onIdleTimer, self);
+        return;
+    }
+    // Disarm completely -> event loop enters 0-Hz tickless sleep until the next request arrives!
+    self->mIdleTimerArmed.store(false, std::memory_order_release);
+    self->maybeReclaimIdleMemory(0);
 }
 
 bool WalineService::isFastInlineReadRoute(const http::Request& req) const noexcept {
@@ -341,17 +382,21 @@ coro::Task<http::Response> WalineService::handleCommentPostAsync(const http::Req
 void WalineService::maybeReclaimIdleMemory(int64_t idleThresholdMs) {
     if (mIdleReclaimed.load(std::memory_order_acquire)) return;
     int64_t lastMs = mLastActivityMs.load(std::memory_order_relaxed);
-    if (lastMs == 0 || (util::nowEpochMs() - lastMs) < idleThresholdMs) return;
+    if (lastMs == 0 || (idleThresholdMs > 0 && (util::nowEpochMs() - lastMs) < idleThresholdMs)) return;
     if (!mIdleReclaimed.exchange(true, std::memory_order_acq_rel)) {
-        // Offload SQLite release + worker-thread mimalloc purge to worker pool, and purge ioThread heap here
+        // Offload SQLite release + worker-thread allocator purge to worker pool, and purge ioThread heap here
         mPool.post([this]() {
             mStore.releaseMemory();
 #ifdef XALINE_USE_MIMALLOC
             mi_collect(true);
+#elif defined(__GLIBC__)
+            malloc_trim(0);
 #endif
         });
 #ifdef XALINE_USE_MIMALLOC
         mi_collect(true);
+#elif defined(__GLIBC__)
+        malloc_trim(0);
 #endif
     }
 }
@@ -714,23 +759,21 @@ std::optional<http::Response> WalineService::tryFastPublicCacheHit(const http::R
         keyView = heapBuf;
     }
 
+    bool clientAcceptsGzip = mCfg.enableGzip &&
+                             util::acceptsGzipEncoding(req.header("accept-encoding").value_or(""));
+    std::string_view ifNoneMatch = req.header("if-none-match").value_or("");
+
     auto hit = isArticle
-        ? mCounterCache.get(keyView, mStore.counterGeneration())
-        : mCommentCache.get(keyView, mStore.commentGeneration());
+        ? mCounterCache.get(keyView, mStore.counterGeneration(), mCfg.enableGzip, clientAcceptsGzip, ifNoneMatch)
+        : mCommentCache.get(keyView, mStore.commentGeneration(), mCfg.enableGzip, clientAcceptsGzip, ifNoneMatch);
     if (hit) {
-        mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
-        if (mIdleReclaimed.load(std::memory_order_relaxed)) {
-            mIdleReclaimed.store(false, std::memory_order_release);
-        }
+        markActivity();
     }
     return hit;
 }
 
 coro::Task<http::Response> WalineService::handleRequest(const http::Request& req) {
-    mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
-    if (mIdleReclaimed.load(std::memory_order_relaxed)) {
-        mIdleReclaimed.store(false, std::memory_order_release);
-    }
+    markActivity();
 
     // Zero-copy I/O-thread cache hit fast path (avoids ThreadPool + IOCP/eventfd bounce on BOTH 1-core & multi-core!)
     if (auto hit = tryFastPublicCacheHit(req)) {
@@ -849,9 +892,12 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
     // /comment and /comment/:id
     if (subPath == "/comment") {
         if (req.method == "GET") {
-            bool cacheable = !ctx.isLoggedIn() && mCfg.readCacheMaxBytes > 0 &&
-                             req.query.get("type").value_or("") != "list";
+            bool cacheable = !ctx.isLoggedIn() && req.query.get("type").value_or("") != "list";
             if (cacheable) {
+                bool clientAcceptsGzip = mCfg.enableGzip &&
+                                         util::acceptsGzipEncoding(req.header("accept-encoding").value_or(""));
+                std::string_view ifNoneMatch = req.header("if-none-match").value_or("");
+
                 std::string cacheKey;
                 cacheKey.reserve(req.rawTarget.size() + ctx.lang.size() + 4);
                 cacheKey += deprecated ? "D|" : "M|";
@@ -860,11 +906,16 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
                 cacheKey += req.rawTarget;
 
                 uint64_t gen = mStore.commentGeneration();
-                if (auto hit = mCommentCache.get(cacheKey, gen)) {
-                    return *hit;
+                if (mCfg.readCacheMaxBytes > 0) {
+                    if (auto hit = mCommentCache.get(cacheKey, gen, mCfg.enableGzip, clientAcceptsGzip, ifNoneMatch)) {
+                        return *hit;
+                    }
                 }
                 http::Response resp = handleCommentGet(ctx);
-                mCommentCache.put(cacheKey, gen, mStore.commentGeneration(), resp, deprecated);
+                mCommentCache.putAndDecorate(
+                    cacheKey, gen, mStore.commentGeneration(), resp, deprecated,
+                    mCfg.enableGzip, clientAcceptsGzip, ifNoneMatch
+                );
                 return resp;
             }
             return handleCommentGet(ctx);
@@ -883,23 +934,29 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
     // /article
     if (subPath == "/article") {
         if (req.method == "GET") {
-            if (mCfg.readCacheMaxBytes > 0) {
-                std::string cacheKey;
-                cacheKey.reserve(req.rawTarget.size() + ctx.lang.size() + 4);
-                cacheKey += deprecated ? "D|" : "M|";
-                cacheKey += ctx.lang;
-                cacheKey.push_back('|');
-                cacheKey += req.rawTarget;
+            bool clientAcceptsGzip = mCfg.enableGzip &&
+                                     util::acceptsGzipEncoding(req.header("accept-encoding").value_or(""));
+            std::string_view ifNoneMatch = req.header("if-none-match").value_or("");
 
-                uint64_t gen = mStore.counterGeneration();
-                if (auto hit = mCounterCache.get(cacheKey, gen)) {
+            std::string cacheKey;
+            cacheKey.reserve(req.rawTarget.size() + ctx.lang.size() + 4);
+            cacheKey += deprecated ? "D|" : "M|";
+            cacheKey += ctx.lang;
+            cacheKey.push_back('|');
+            cacheKey += req.rawTarget;
+
+            uint64_t gen = mStore.counterGeneration();
+            if (mCfg.readCacheMaxBytes > 0) {
+                if (auto hit = mCounterCache.get(cacheKey, gen, mCfg.enableGzip, clientAcceptsGzip, ifNoneMatch)) {
                     return *hit;
                 }
-                http::Response resp = handleArticleGet(ctx);
-                mCounterCache.put(cacheKey, gen, mStore.counterGeneration(), resp, deprecated);
-                return resp;
             }
-            return handleArticleGet(ctx);
+            http::Response resp = handleArticleGet(ctx);
+            mCounterCache.putAndDecorate(
+                cacheKey, gen, mStore.counterGeneration(), resp, deprecated,
+                mCfg.enableGzip, clientAcceptsGzip, ifNoneMatch
+            );
+            return resp;
         }
         if (req.method == "POST") return handleArticlePost(ctx);
     }

@@ -181,7 +181,7 @@ SqliteStore::ReadLease::~ReadLease() {
 SqliteStore::SqliteStore(std::string dbPath, std::string tablePrefix, int readerCount, int cacheKb)
     : mDbPath(std::move(dbPath)),
       mPrefix(std::move(tablePrefix)),
-      mCacheKb(std::max(512, cacheKb)),
+      mCacheKb(std::max(256, cacheKb)),
       mIsMemory(mDbPath == ":memory:") {
     if (!util::isValidSqlIdentifier(mPrefix)) mPrefix = "wl_";
     if (!mIsMemory) {
@@ -236,6 +236,8 @@ sqlite3* SqliteStore::openConnection(bool readOnly) {
         if (conn) sqlite3_close_v2(conn);
         throw std::runtime_error("Cannot open SQLite DB '" + mDbPath + "': " + err);
     }
+    // Shrink SQLite per-connection lookaside buffer from default 120 KiB (1200x100B) to 16 KiB (32x512B)
+    sqlite3_db_config(conn, SQLITE_DBCONFIG_LOOKASIDE, nullptr, 512, 32);
     sqlite3_busy_timeout(conn, 5000);
     if (!mIsMemory) {
         if (!readOnly) {
@@ -261,6 +263,7 @@ void SqliteStore::releaseMemory() {
                 sqlite3_wal_checkpoint_v2(mWriteConn.db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
             }
             sqlite3_db_release_memory(mWriteConn.db);
+            sqlite3_exec(mWriteConn.db, "PRAGMA shrink_memory;", nullptr, nullptr, nullptr);
         }
     }
     if (!mIsMemory) {
@@ -268,6 +271,7 @@ void SqliteStore::releaseMemory() {
         for (PooledConn* rc : mReadPool) {
             if (rc && rc->db) {
                 sqlite3_db_release_memory(rc->db);
+                sqlite3_exec(rc->db, "PRAGMA shrink_memory;", nullptr, nullptr, nullptr);
             }
         }
     }

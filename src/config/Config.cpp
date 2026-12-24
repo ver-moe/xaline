@@ -170,31 +170,79 @@ public:
 
 } // namespace
 
-Config Config::loadFromEnvironment(const std::string& envFilePath) {
+Config Config::loadFromEnvironment(const std::string& envFilePath, std::string_view profileOverride) {
     EnvReader env(envFilePath);
     Config cfg;
 
+    cfg.profile = !profileOverride.empty()
+        ? util::toLower(profileOverride)
+        : util::toLower(env.getStr("XALINE_PROFILE", "eco"));
+    if (cfg.profile != "eco" && cfg.profile != "auto" && cfg.profile != "max") {
+        cfg.profile = "eco";
+    }
+
     cfg.host = env.getStr("HOST", env.getStr("XALINE_HOST", "0.0.0.0"));
     cfg.port = static_cast<uint16_t>(env.getInt("PORT", env.getInt("LEAN_PORT", 8360)));
+    cfg.unixSocketPath = util::trim(env.getStr("UNIX_SOCKET", env.getStr("XALINE_UNIX_SOCKET", "")));
+    if (cfg.unixSocketPath.empty() && cfg.host.starts_with("unix:")) {
+        cfg.unixSocketPath = util::trim(cfg.host.substr(5));
+    }
+    if (auto um = env.get("UNIX_SOCKET_MODE"); um && !um->empty()) {
+        char* endPtr = nullptr;
+        unsigned long parsedMode = std::strtoul(um->c_str(), &endPtr, 8);
+        if (endPtr && endPtr != um->c_str()) {
+            cfg.unixSocketMode = static_cast<uint32_t>(parsedMode & 0777u);
+        }
+    } else if (auto xum = env.get("XALINE_UNIX_SOCKET_MODE"); xum && !xum->empty()) {
+        char* endPtr = nullptr;
+        unsigned long parsedMode = std::strtoul(xum->c_str(), &endPtr, 8);
+        if (endPtr && endPtr != xum->c_str()) {
+            cfg.unixSocketMode = static_cast<uint32_t>(parsedMode & 0777u);
+        }
+    }
+
+    cfg.ioEngine = util::toLower(env.getStr("XALINE_IO_ENGINE", "auto"));
+    if (cfg.ioEngine != "auto" && cfg.ioEngine != "io_uring" && cfg.ioEngine != "epoll") {
+        cfg.ioEngine = "auto";
+    }
+    cfg.enableGzip = env.getBool("XALINE_GZIP", true);
+    cfg.enableSandbox = env.getBool("XALINE_SANDBOX", true);
 
     int effectiveCpus = detectEffectiveCpus();
     int64_t effectiveMemMb = detectEffectiveMemoryMb();
-    int defaultWorkers = effectiveCpus >= 4 ? 4 : (effectiveCpus >= 2 ? 2 : 1);
-    int defaultReaders = (effectiveCpus <= 1) ? 1 : std::min(defaultWorkers, 4);
-    int defaultCacheKb = (effectiveMemMb > 0 && effectiveMemMb <= 128)
-                             ? 1024
-                             : ((effectiveMemMb > 0 && effectiveMemMb <= 256) ? 2048 : 4096);
-    int defaultReadCacheKb = (effectiveMemMb > 0 && effectiveMemMb <= 128) ? 256 : 512;
-    int defaultMdCache = (effectiveMemMb > 0 && effectiveMemMb <= 128) ? 128 : 256;
+    int defaultWorkers = 1;
+    int defaultReaders = 1;
+    int defaultCacheKb = 512;
+    int defaultReadCacheKb = 256;
+    int defaultMdCache = 96;
+    int defaultMaxConns = 1024;
+
+    if (cfg.profile == "max") {
+        defaultWorkers = std::clamp(effectiveCpus, 2, 8);
+        defaultReaders = std::clamp(effectiveCpus, 2, 8);
+        defaultCacheKb = 8192;
+        defaultReadCacheKb = 2048;
+        defaultMdCache = 512;
+        defaultMaxConns = 4096;
+    } else if (cfg.profile == "auto") {
+        defaultWorkers = effectiveCpus >= 4 ? 4 : (effectiveCpus >= 2 ? 2 : 1);
+        defaultReaders = (effectiveCpus <= 1) ? 1 : std::min(defaultWorkers, 4);
+        defaultCacheKb = (effectiveMemMb > 0 && effectiveMemMb <= 128)
+                             ? 512
+                             : ((effectiveMemMb > 0 && effectiveMemMb <= 256) ? 1024 : 2048);
+        defaultReadCacheKb = (effectiveMemMb > 0 && effectiveMemMb <= 128) ? 256 : 512;
+        defaultMdCache = (effectiveMemMb > 0 && effectiveMemMb <= 128) ? 128 : 256;
+        defaultMaxConns = 2048;
+    }
 
     cfg.workerThreads = std::max(1, env.getInt("XALINE_THREADS", defaultWorkers));
     cfg.dbReaders = std::max(1, env.getInt("XALINE_DB_READERS", defaultReaders));
-    cfg.sqliteCacheKb = std::max(512, env.getInt("XALINE_SQLITE_CACHE_KB", defaultCacheKb));
+    cfg.sqliteCacheKb = std::max(256, env.getInt("XALINE_SQLITE_CACHE_KB", defaultCacheKb));
     int readCacheKb = std::max(0, env.getInt("XALINE_READ_CACHE_KB", defaultReadCacheKb));
     cfg.readCacheMaxBytes = static_cast<std::size_t>(readCacheKb) * 1024u;
     cfg.httpIdleTimeoutSec = std::max(5, env.getInt("XALINE_IDLE_TIMEOUT", 30));
     cfg.httpReadTimeoutSec = std::max(5, env.getInt("XALINE_READ_TIMEOUT", 15));
-    cfg.maxConnections = static_cast<std::size_t>(std::max(16, env.getInt("XALINE_MAX_CONNS", 2048)));
+    cfg.maxConnections = static_cast<std::size_t>(std::max(16, env.getInt("XALINE_MAX_CONNS", defaultMaxConns)));
     cfg.trustProxy = env.getBool("TRUST_PROXY", true);
     cfg.logLevel = util::toLower(env.getStr("LOG_LEVEL", env.getStr("XALINE_LOG_LEVEL", "info")));
 

@@ -3,22 +3,29 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xaline {
 
 struct Config {
     // Server & Network
+    std::string profile = "eco"; // eco (multi-service VPS default) | auto (cgroup) | max
     std::string host = "0.0.0.0";
     uint16_t port = 8360; // Official Waline default port
-    int workerThreads = 2;
-    int dbReaders = 2;
-    int sqliteCacheKb = 4096; // Default SQLite page cache per connection (auto-scaled on low-RAM Linux)
+    std::string unixSocketPath; // Optional POSIX AF_UNIX path (UNIX_SOCKET or HOST=unix:/path)
+    uint32_t unixSocketMode = 0660;
+    std::string ioEngine = "auto"; // auto (io_uring -> epoll) | io_uring | epoll
+    bool enableGzip = true; // Pre-compressed PublicReadCache + dynamic gzip for large responses
+    bool enableSandbox = true; // Linux Landlock + PR_SET_NO_NEW_PRIVS self-sandbox
+    int workerThreads = 1;
+    int dbReaders = 1;
+    int sqliteCacheKb = 512; // Default SQLite page cache per connection (eco: 512 KiB)
     std::size_t readCacheMaxBytes = 256 * 1024; // Bounded strongly-consistent public GET cache (0 = off)
     int httpIdleTimeoutSec = 30;
     int httpReadTimeoutSec = 15;
     std::size_t maxBodyBytes = 5 * 1024 * 1024; // 5 MiB (matches Waline payload limit)
-    std::size_t maxConnections = 2048;
+    std::size_t maxConnections = 1024;
     bool trustProxy = true;
     std::string logLevel = "info";
 
@@ -128,7 +135,10 @@ struct Config {
         return (!resendApiKey.empty() && !senderEmail.empty()) || !smtpHost.empty();
     }
 
-    static Config loadFromEnvironment(const std::string& envFilePath = ".env");
+    static Config loadFromEnvironment(
+        const std::string& envFilePath = ".env",
+        std::string_view profileOverride = ""
+    );
 };
 
 } // namespace xaline

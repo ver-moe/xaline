@@ -19,12 +19,15 @@ namespace xaline::http {
 struct ServerOptions {
     std::string bindHost = "0.0.0.0";
     uint16_t port = 8360;
+    std::string unixSocketPath;
+    uint32_t unixSocketMode = 0660;
     int idleTimeoutSec = 30;
     int readTimeoutSec = 15;
     std::size_t maxHeaderBytes = 32 * 1024;
     std::size_t maxBodyBytes = 5 * 1024 * 1024;
-    std::size_t maxConnections = 2048;
+    std::size_t maxConnections = 1024;
     bool trustProxy = true;
+    bool enableGzip = true;
 };
 
 class HttpServer {

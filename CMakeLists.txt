@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(xaline VERSION 0.1.0 LANGUAGES C CXX)
+project(xaline VERSION 0.2.0 LANGUAGES C CXX)
 
 option(XALINE_PORTABLE_LINUX "Link libstdc++/libgcc statically and embed $ORIGIN RPATH for portable Linux releases" OFF)
+option(XALINE_STATIC_LINUX "Build a fully static Linux executable (musl) with zero runtime shared library dependencies" OFF)
+option(XALINE_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) in Release builds" ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 17)
@@ -12,6 +14,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+
+if(XALINE_STATIC_LINUX AND UNIX AND NOT APPLE)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+    set(OPENSSL_USE_STATIC_LIBS ON)
+endif()
 
 find_package(OpenSSL REQUIRED)
 
@@ -34,13 +41,15 @@ else()
     set(XALINE_YYJSON_TARGET PkgConfig::YYJSON)
 endif()
 
-# mimalloc: optional on minimal distros, automatically enabled when installed
-find_package(mimalloc CONFIG QUIET)
+# mimalloc: optional on minimal distros; skipped on static musl where musl's mallocng is ultra-lean
 set(XALINE_MIMALLOC_TARGET "")
-if(TARGET mimalloc-static)
-    set(XALINE_MIMALLOC_TARGET mimalloc-static)
-elseif(TARGET mimalloc)
-    set(XALINE_MIMALLOC_TARGET mimalloc)
+if(NOT XALINE_STATIC_LINUX)
+    find_package(mimalloc CONFIG QUIET)
+    if(TARGET mimalloc-static)
+        set(XALINE_MIMALLOC_TARGET mimalloc-static)
+    elseif(TARGET mimalloc)
+        set(XALINE_MIMALLOC_TARGET mimalloc)
+    endif()
 endif()
 
 set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
@@ -57,6 +66,8 @@ if(MSVC)
         /W4
         /wd4100 # unreferenced formal parameter
         /wd4267 # size_t narrowing in third-party interfaces
+        $<$<CONFIG:Release>:/Gw>
+        $<$<CONFIG:Release>:/Gy>
     )
     if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         target_compile_options(xaline-common INTERFACE /Zc:preprocessor)
@@ -75,6 +86,9 @@ else()
         -Wall
         -Wextra
         -Wno-unused-parameter
+        $<$<CONFIG:Release>:-ffunction-sections>
+        $<$<CONFIG:Release>:-fdata-sections>
+        $<$<CONFIG:Release>:-fvisibility=hidden>
     )
     if(WIN32)
         target_compile_definitions(xaline-common INTERFACE
@@ -125,6 +139,8 @@ set(XALINE_CORE_SOURCES
     src/config/Config.cpp
     src/util/StringUtil.cpp
     src/util/Crypto.cpp
+    src/util/Gzip.cpp
+    src/util/Sandbox.cpp
     src/util/UserAgent.cpp
     src/util/Ip2Region.cpp
     src/util/Locale.cpp
@@ -153,7 +169,31 @@ target_link_libraries(xaline-core PUBLIC xaline-common)
 add_executable(xaline src/main.cpp)
 target_link_libraries(xaline PRIVATE xaline-core)
 
-if(XALINE_PORTABLE_LINUX AND UNIX AND NOT APPLE)
+if(MSVC)
+    target_link_options(xaline PRIVATE
+        $<$<CONFIG:Release>:LINKER:/OPT:REF>
+        $<$<CONFIG:Release>:LINKER:/OPT:ICF>
+    )
+elseif(UNIX AND NOT APPLE)
+    target_link_options(xaline PRIVATE
+        $<$<CONFIG:Release>:-Wl,--gc-sections>
+    )
+endif()
+
+# Enable Release LTO globally (skip clang-cl + MSVC link.exe which requires lld-link for bitcode)
+if(XALINE_ENABLE_LTO AND NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND MSVC))
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT XALINE_IPO_SUPPORTED OUTPUT XALINE_IPO_ERR)
+    if(XALINE_IPO_SUPPORTED)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    else()
+        message(STATUS "xaline: IPO/LTO not supported on this toolchain (${XALINE_IPO_ERR}); skipping")
+    endif()
+endif()
+
+if(XALINE_STATIC_LINUX AND UNIX AND NOT APPLE)
+    target_link_options(xaline-common INTERFACE -static -Wl,--gc-sections)
+elseif(XALINE_PORTABLE_LINUX AND UNIX AND NOT APPLE)
     target_link_options(xaline PRIVATE
         -static-libstdc++
         -static-libgcc

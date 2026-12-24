@@ -25,6 +25,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -36,6 +37,7 @@
 #include "runtime/TcpSocket.h"
 #include "runtime/ThreadPool.h"
 #include "util/Crypto.h"
+#include "util/Gzip.h"
 #include "util/Json.h"
 #include "util/Log.h"
 #include "util/StringUtil.h"
@@ -470,8 +472,12 @@ struct TestServer {
         opts.bindHost = "127.0.0.1";
         opts.port = 0;
         opts.trustProxy = cfg.trustProxy;
+        opts.enableGzip = cfg.enableGzip;
         server = std::make_unique<http::HttpServer>(io, opts, [this](const http::Request& req) {
             return service->handleRequest(req);
+        });
+        server->setFastSyncHandler([this](const http::Request& req) {
+            return service->tryFastPublicCacheHit(req);
         });
         if (server->start() != 0) throw std::runtime_error("Failed to start TestServer");
         port = server->boundPort();
@@ -2739,6 +2745,223 @@ int main() {
         EXPECT_TRUE(finalComments == 80 && finalViews == 80,
                     "Concurrent stress count mismatch: comments=" + std::to_string(finalComments) +
                     " views=" + std::to_string(finalViews));
+    });
+
+    // ========================================================================
+    // v0.2.0 Physical-Limit "Small & Fast" E2E Suites
+    // ========================================================================
+    runIssue("PERF-V020-01", "fixed", "Pre-gzipped PublicReadCache, ETag/304 strong consistency & dynamic gzip RSS", [&] {
+        // Seed 12 comments on /v020-gzip so JSON exceeds 256 bytes and compresses strongly
+        for (int i = 0; i < 12; ++i) {
+            auto r = srv.sendJson(
+                "POST", "/api/comment",
+                "{\"url\":\"/v020-gzip\",\"nick\":\"Reader" + std::to_string(i) +
+                "\",\"comment\":\"Testing pre-gzipped PublicReadCache and ETag 304 consistency item #" +
+                std::to_string(i) + "\"}"
+            );
+            EXPECT_TRUE(r.status == 200, "Seed comment failed: " + r.body);
+        }
+
+        // 1. Plain baseline GET (no Accept-Encoding) -> populates cache & returns ETag
+        auto rPlain1 = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fv020-gzip&pageSize=20");
+        EXPECT_TRUE(rPlain1.status == 200, "Baseline plain GET failed");
+        std::string etag1;
+        for (const auto& [k, v] : rPlain1.headers) {
+            if (util::iequals(k, "etag")) etag1 = v;
+        }
+        EXPECT_TRUE(!etag1.empty() && etag1.starts_with("W/\""), "Missing weak ETag on public GET");
+
+        // 2. Gzip GET (hits compact pre-gzipped PublicReadCache entry directly on I/O thread!)
+        auto rGz = runtime::HttpClient::get(
+            srv.base + "/api/comment?path=%2Fv020-gzip&pageSize=20",
+            {{"Accept-Encoding", "gzip, deflate"}}
+        );
+        EXPECT_TRUE(rGz.status == 200, "Gzip GET failed");
+        std::string contentEnc, etagGz, varyHdr;
+        for (const auto& [k, v] : rGz.headers) {
+            if (util::iequals(k, "content-encoding")) contentEnc = v;
+            else if (util::iequals(k, "etag")) etagGz = v;
+            else if (util::iequals(k, "vary")) varyHdr = v;
+        }
+        EXPECT_TRUE(util::iequals(contentEnc, "gzip"), "Expected Content-Encoding: gzip, got '" + contentEnc + "'");
+        EXPECT_TRUE(etagGz == etag1, "ETag mismatch between plain and gzip cache responses");
+        EXPECT_TRUE(util::icontains(varyHdr, "Accept-Encoding"), "Missing Vary: Accept-Encoding");
+        EXPECT_TRUE(rGz.body.size() < rPlain1.body.size() / 2,
+                    "Expected >50% gzip savings: gz=" + std::to_string(rGz.body.size()) +
+                    " raw=" + std::to_string(rPlain1.body.size()));
+        auto inflated = util::gzipDecompress(rGz.body);
+        EXPECT_TRUE(inflated.has_value() && *inflated == rPlain1.body,
+                    "Inflated pre-gzipped body did not match raw JSON byte-for-byte!");
+
+        // 3. Non-gzip client hitting the compact gzip-only cache entry transparently receives plain JSON
+        auto rPlain2 = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fv020-gzip&pageSize=20");
+        EXPECT_TRUE(rPlain2.status == 200 && rPlain2.body == rPlain1.body,
+                    "Non-gzip client failed to receive transparent plain JSON from compact gzip cache");
+
+        // 4. Conditional GET with matching If-None-Match -> 304 Not Modified (0 bytes body!)
+        auto r304 = runtime::HttpClient::get(
+            srv.base + "/api/comment?path=%2Fv020-gzip&pageSize=20",
+            {{"Accept-Encoding", "gzip"}, {"If-None-Match", etag1}}
+        );
+        EXPECT_TRUE(r304.status == 304 && r304.body.empty(),
+                    "Expected 304 Not Modified with empty body, got status=" +
+                    std::to_string(r304.status) + " bodyLen=" + std::to_string(r304.body.size()));
+
+        // 5. Write a new comment -> generation bumps -> old If-None-Match MUST NOT return stale 304!
+        auto rPost = srv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/v020-gzip","nick":"FreshAuthor","comment":"Brand new comment invalidates ETag"})"
+        );
+        EXPECT_TRUE(rPost.status == 200, "Fresh comment POST failed");
+
+        auto rFresh = runtime::HttpClient::get(
+            srv.base + "/api/comment?path=%2Fv020-gzip&pageSize=20",
+            {{"Accept-Encoding", "gzip"}, {"If-None-Match", etag1}}
+        );
+        EXPECT_TRUE(rFresh.status == 200, "Stale 304 returned after comment write!");
+        std::string etag2;
+        for (const auto& [k, v] : rFresh.headers) {
+            if (util::iequals(k, "etag")) etag2 = v;
+        }
+        EXPECT_TRUE(!etag2.empty() && etag2 != etag1, "ETag did not change after write!");
+        auto inflatedFresh = util::gzipDecompress(rFresh.body);
+        EXPECT_TRUE(inflatedFresh.has_value() && inflatedFresh->find("Brand new comment invalidates ETag") != std::string::npos,
+                    "Fresh gzipped body missing newly posted comment!");
+
+        // 6. Dynamic gzip on non-cached large RSS XML response
+        auto rRss = runtime::HttpClient::get(
+            srv.base + "/api/comment/rss?path=%2Fv020-gzip",
+            {{"Accept-Encoding", "gzip"}}
+        );
+        EXPECT_TRUE(rRss.status == 200, "RSS gzip GET failed");
+        std::string rssEnc;
+        for (const auto& [k, v] : rRss.headers) {
+            if (util::iequals(k, "content-encoding")) rssEnc = v;
+        }
+        EXPECT_TRUE(util::iequals(rssEnc, "gzip"), "Expected dynamic Content-Encoding: gzip on RSS");
+        auto rssXml = util::gzipDecompress(rRss.body);
+        EXPECT_TRUE(rssXml.has_value() && rssXml->find("<rss") != std::string::npos &&
+                    rssXml->find("Brand new comment invalidates ETag") != std::string::npos,
+                    "Inflated RSS XML invalid!");
+    });
+
+    runIssue("PERF-V020-02", "fixed", "Eco profile defaults, tickless 0-Hz IoContext wake/stop & idle memory reclaim", [&] {
+        // Verify eco default profile & explicit max profile override via loadFromEnvironment
+        Config ecoCfg = Config::loadFromEnvironment("__nonexistent_xaline_env_file__", "eco");
+        EXPECT_TRUE(ecoCfg.profile == "eco" && ecoCfg.workerThreads == 1 && ecoCfg.dbReaders == 1 &&
+                    ecoCfg.sqliteCacheKb == 512 && ecoCfg.enableGzip && ecoCfg.enableSandbox,
+                    "Eco profile defaults mismatch");
+        Config maxCfg = Config::loadFromEnvironment("__nonexistent_xaline_env_file__", "max");
+        EXPECT_TRUE(maxCfg.profile == "max" && maxCfg.sqliteCacheKb == 8192 && maxCfg.workerThreads >= 2,
+                    "Max profile defaults mismatch");
+
+        // Verify IoContext with ZERO timers sleeps ticklessly and wakes immediately on stop()
+        runtime::IoContext ticklessIo(runtime::IoEngine::Auto);
+        EXPECT_TRUE(ticklessIo.valid(), "ticklessIo init failed");
+        std::atomic<bool> exited{false};
+        std::thread t([&] {
+            ticklessIo.run();
+            exited.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        auto t0 = std::chrono::steady_clock::now();
+        ticklessIo.stop();
+        t.join();
+        auto wakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0
+        ).count();
+        EXPECT_TRUE(exited.load() && wakeMs < 500, "Tickless IoContext failed to wake promptly on stop()");
+
+        // Verify idle memory reclamation works cleanly without breaking subsequent traffic
+        srv.service->maybeReclaimIdleMemory(0);
+        auto rAfter = runtime::HttpClient::get(srv.base + "/api/article?path=%2Fafter-reclaim");
+        EXPECT_TRUE(rAfter.status == 200 && rAfter.body.find("\"errno\":0") != std::string::npos,
+                    "Request after idle memory reclaim failed: " + rAfter.body);
+    });
+
+    runIssue("PERF-V020-03", "fixed", "UNIX domain socket listener & Linux io_uring/epoll dual-engine E2E", [&] {
+#ifdef _WIN32
+        runtime::IoContext winIo(runtime::IoEngine::Auto);
+        EXPECT_TRUE(std::string_view(winIo.engineName()) == "IOCP", "Expected IOCP engine on Windows");
+        runtime::TcpSocket s;
+        EXPECT_TRUE(s.openUnix(winIo) != 0, "Expected openUnix unsupported on Windows");
+#else
+        // Test both explicit Epoll and Auto (io_uring if kernel permits, else epoll) over AF_UNIX!
+        for (runtime::IoEngine eng : {runtime::IoEngine::Epoll, runtime::IoEngine::Auto}) {
+            std::string sockPath = (std::filesystem::temp_directory_path() /
+                ("xaline_uds_" + crypto::randomHex(6) + ".sock")).string();
+            std::string udsDb = (std::filesystem::temp_directory_path() /
+                ("xaline_uds_" + crypto::randomHex(6) + ".sqlite")).string();
+
+            Config uCfg;
+            uCfg.sqlitePath = udsDb;
+            uCfg.jwtSecret = "uds-test-secret";
+            uCfg.unixSocketPath = sockPath;
+            uCfg.unixSocketMode = 0660;
+            uCfg.disableOAuthDiscovery = true;
+
+            runtime::IoContext uIo(eng);
+            EXPECT_TRUE(uIo.valid(), "Failed to init IoContext for UDS test");
+            runtime::ThreadPool uPool(1);
+            waline::WalineService uSvc(uCfg, uPool, uIo);
+            http::ServerOptions uOpts;
+            uOpts.unixSocketPath = sockPath;
+            uOpts.unixSocketMode = 0660;
+            uOpts.trustProxy = true;
+            uOpts.enableGzip = true;
+            http::HttpServer uSrv(uIo, uOpts, [&](const http::Request& req) {
+                return uSvc.handleRequest(req);
+            });
+            uSrv.setFastSyncHandler([&](const http::Request& req) {
+                return uSvc.tryFastPublicCacheHit(req);
+            });
+            EXPECT_TRUE(uSrv.start() == 0, "Failed to start AF_UNIX server on " + sockPath);
+            std::thread uThread([&] { uIo.run(); });
+
+            // Connect raw AF_UNIX client socket
+            int cfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            EXPECT_TRUE(cfd >= 0, "AF_UNIX client socket failed");
+            sockaddr_un un{};
+            un.sun_family = AF_UNIX;
+            std::strncpy(un.sun_path, sockPath.c_str(), sizeof(un.sun_path) - 1);
+            int connRc = ::connect(cfd, reinterpret_cast<sockaddr*>(&un), sizeof(un));
+            EXPECT_TRUE(connRc == 0, "AF_UNIX connect failed");
+
+            std::string rawReq =
+                "GET /api/article?path=/uds-ok HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                "X-Real-IP: 203.0.113.9\r\n"
+                "Connection: close\r\n\r\n";
+            ssize_t sent = ::send(cfd, rawReq.data(), rawReq.size(), 0);
+            EXPECT_TRUE(sent == static_cast<ssize_t>(rawReq.size()), "AF_UNIX send failed");
+
+            std::string resp;
+            char buf[2048];
+            while (true) {
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<std::size_t>(n));
+            }
+            ::close(cfd);
+
+            uSrv.stop();
+            uIo.stop();
+            uThread.join();
+            uPool.waitIdle();
+            uPool.shutdown();
+
+            EXPECT_TRUE(resp.find("HTTP/1.1 200 OK") != std::string::npos &&
+                        resp.find("\"errno\":0") != std::string::npos,
+                        "AF_UNIX HTTP exchange failed: " + resp);
+            // Socket file must be automatically unlinked on stop()
+            EXPECT_TRUE(!std::filesystem::exists(sockPath), "AF_UNIX socket file not cleaned up on stop");
+
+            std::error_code ec;
+            std::filesystem::remove(udsDb, ec);
+            std::filesystem::remove(udsDb + "-wal", ec);
+            std::filesystem::remove(udsDb + "-shm", ec);
+        }
+#endif
     });
 
     // ========================================================================

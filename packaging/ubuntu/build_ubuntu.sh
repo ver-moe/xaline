@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.2.0}"
 VERSION="${VERSION#[vV]}"
 ARCH="${2:-$(dpkg --print-architecture)}"
 BUILD_DIR="$ROOT_DIR/build/ubuntu-${ARCH}-release"

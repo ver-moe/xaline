@@ -4,6 +4,7 @@
 #include <string>
 
 #include "util/Crypto.h"
+#include "util/Gzip.h"
 #include "util/Json.h"
 #include "util/StringUtil.h"
 #include "waline/PowService.h"
@@ -146,6 +147,69 @@ int main() {
 
         CHECK(pow.consume(proofDoc.root()));  // first consume passes
         CHECK(!pow.consume(proofDoc.root())); // replay fails
+    }
+
+    // 7. Zero-dependency RFC 1951/1952 Gzip compressor/decompressor & ETag / Accept-Encoding helpers
+    {
+        // Repetitive JSON payload (typical Waline comment thread)
+        std::string jsonPayload = "{\"errno\":0,\"errmsg\":\"\",\"data\":{\"count\":20,\"data\":[";
+        for (int i = 0; i < 20; ++i) {
+            if (i > 0) jsonPayload += ",";
+            jsonPayload += "{\"objectId\":\"" + std::to_string(i + 1) +
+                           "\",\"status\":\"approved\",\"nick\":\"Visitor" + std::to_string(i) +
+                           "\",\"avatar\":\"https://seccdn.libravatar.org/avatar/cb8419c1d471d55fbca0d63d1fb2b6ac\","
+                           "\"comment\":\"<p>Hello world from xaline C++20 ultra-fast comment engine!</p>\","
+                           "\"browser\":\"Chrome 131.0\",\"os\":\"Linux\",\"like\":0,\"children\":[]}";
+        }
+        jsonPayload += "]}}";
+
+        auto gz = util::gzipCompress(jsonPayload, true);
+        CHECK(gz.has_value());
+        CHECK(gz->size() < jsonPayload.size() / 3); // Must compress repetitive JSON by > 66%!
+        CHECK(static_cast<unsigned char>((*gz)[0]) == 0x1f && static_cast<unsigned char>((*gz)[1]) == 0x8b);
+
+        auto inflated = util::gzipDecompress(*gz);
+        CHECK(inflated.has_value());
+        CHECK(*inflated == jsonPayload);
+
+        // Large payload (> 48 KiB, spans > 32 KiB LZ77 sliding window boundary)
+        std::string largePayload;
+        largePayload.reserve(50000);
+        for (int i = 0; i < 500; ++i) {
+            largePayload += "Line " + std::to_string(i) + ": xaline-physical-limit-test-payload-abcdef0123456789\n";
+        }
+        auto gzLarge = util::gzipCompress(largePayload, true);
+        CHECK(gzLarge.has_value());
+        auto decLarge = util::gzipDecompress(*gzLarge);
+        CHECK(decLarge.has_value() && *decLarge == largePayload);
+
+        // Empty payload roundtrip when onlyIfSmaller=false
+        auto gzEmpty = util::gzipCompress("", false);
+        CHECK(gzEmpty.has_value());
+        auto decEmpty = util::gzipDecompress(*gzEmpty);
+        CHECK(decEmpty.has_value() && decEmpty->empty());
+
+        // Corrupted CRC-32 rejected
+        std::string badGz = *gz;
+        badGz[badGz.size() - 6] ^= 0x55;
+        CHECK(!util::gzipDecompress(badGz).has_value());
+
+        // Accept-Encoding & If-None-Match helpers
+        CHECK(util::acceptsGzipEncoding("gzip, deflate, br"));
+        CHECK(util::acceptsGzipEncoding("br, GZIP;q=0.8"));
+        CHECK(!util::acceptsGzipEncoding("br, deflate"));
+        CHECK(!util::acceptsGzipEncoding("gzip;q=0, br"));
+        CHECK(!util::acceptsGzipEncoding("gzip; q=0.000"));
+
+        char etagBuf[32]{};
+        std::size_t etagLen = util::formatWeakEtag(etagBuf, 42, jsonPayload);
+        std::string_view etag(etagBuf, etagLen);
+        CHECK(etag.starts_with("W/\"2a-") && etag.ends_with("\""));
+        CHECK(util::ifNoneMatchMatches(etag, etag));
+        CHECK(util::ifNoneMatchMatches(etag.substr(2), etag)); // Strong tag matches weak ETag
+        CHECK(util::ifNoneMatchMatches("\"other\", " + std::string(etag), etag));
+        CHECK(util::ifNoneMatchMatches("*", etag));
+        CHECK(!util::ifNoneMatchMatches("W/\"2b-000000000000\"", etag));
     }
 
     std::cout << "test_crypto: ALL PASSED\n";

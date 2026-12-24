@@ -40,6 +40,8 @@ class TcpSocket {
     LPFN_GETACCEPTEXSOCKADDRS mGetAcceptExSockaddrs = nullptr;
 #else
     int mFd = -1;
+    bool mIsUnix = false;
+    std::string mUnixPath;
 #endif
     IoContext* mIo = nullptr;
     std::string mPeerIp;
@@ -65,10 +67,26 @@ public:
 
     int openTcpV4(IoContext& io);
     int listen(std::string_view bindHost, uint16_t port, int backlog = 1024);
+    int openUnix(IoContext& io);
+    int listenUnix(std::string_view path, uint32_t mode = 0660, int backlog = 1024);
     void close() noexcept;
     void cancelIo() noexcept;
 
     uint16_t localPort() const noexcept { return mLocalPort; }
+    bool isUnix() const noexcept {
+#ifdef _WIN32
+        return false;
+#else
+        return mIsUnix;
+#endif
+    }
+    std::string_view unixPath() const noexcept {
+#ifdef _WIN32
+        return {};
+#else
+        return mUnixPath;
+#endif
+    }
     const std::string& peerIp() const noexcept { return mPeerIp; }
     IoContext* ioContext() const noexcept { return mIo; }
 
@@ -76,6 +94,10 @@ public:
     coro::Task<IoResult> recv(void* buf, std::size_t len, int timeoutMs = 0);
     coro::Task<int> sendAll(const void* buf, std::size_t len, int timeoutMs = 15000);
     coro::Task<int> sendvAll(const void* buf1, std::size_t len1, const void* buf2, std::size_t len2, int timeoutMs = 15000);
+#ifndef _WIN32
+    // Wait until socket becomes readable/closed without holding a receive buffer (zero-buffer idle keep-alive!)
+    coro::Task<int> waitReadable(int timeoutMs = 0);
+#endif
 
 #ifdef _WIN32
     // Direct zero-allocation awaiters (embed OVERLAPPED + IoTimerNode inside caller's coroutine frame)
