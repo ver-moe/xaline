@@ -13,7 +13,8 @@ struct Config {
     uint16_t port = 8360; // Official Waline default port
     int workerThreads = 2;
     int dbReaders = 2;
-    int sqliteCacheKb = 4096; // 4 MiB default SQLite page cache (VPS friendly)
+    int sqliteCacheKb = 4096; // Default SQLite page cache per connection (auto-scaled on low-RAM Linux)
+    std::size_t readCacheMaxBytes = 256 * 1024; // Bounded strongly-consistent public GET cache (0 = off)
     int httpIdleTimeoutSec = 30;
     int httpReadTimeoutSec = 15;
     std::size_t maxBodyBytes = 5 * 1024 * 1024; // 5 MiB (matches Waline payload limit)

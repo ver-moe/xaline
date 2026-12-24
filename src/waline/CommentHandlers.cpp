@@ -357,7 +357,11 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
     return formatThreadsResponse(pageRes.roots, page, pageSize, totalPages, pageRes.totalCount, false);
 }
 
-http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
+std::optional<http::Response> WalineService::prepareCommentPost(
+    const RequestCtx& ctx,
+    db::SqliteStore::CommentBatchItem& outItem,
+    std::string& outRawComment
+) {
     json::ReadDoc bodyDoc;
     parseBodyAsJson(ctx.req, bodyDoc);
     yyjson_val* body = bodyDoc.root();
@@ -435,8 +439,9 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
         }
     }
 
+    outRawComment = std::string(*commentOpt);
     db::CommentRow row;
-    row.comment = std::string(*commentOpt);
+    row.comment = outRawComment;
     if (pidOpt && !pidOpt->empty() && ctx.deprecated) {
         auto trimmedBody = util::trimView(row.comment);
         bool startsBlock = trimmedBody.starts_with("```") || trimmedBody.starts_with("~~~") ||
@@ -457,21 +462,18 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
         row.userId = ctx.user->objectId;
     }
 
+    outItem.skipChecks = ctx.isAdmin();
+    outItem.ipQpsSinceIso.clear();
     if (ctx.isAdmin()) {
         row.status = "approved";
     } else {
         if (isIpDisallowed(mCfg, ctx.req.clientIp)) {
             return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
         }
-        if (mStore.hasDuplicateComment(
-                row.url, row.userId, row.ip, row.mail, row.nick, row.link, row.comment, row.anchor)) {
-            return failLocalized(ctx, "Duplicate Content");
-        }
         if (mCfg.ipQps > 0 && !ctx.req.clientIp.empty()) {
-            std::string sinceIso = util::formatIso8601Utc(util::nowEpochMs() - static_cast<int64_t>(mCfg.ipQps) * 1000LL);
-            if (mStore.hasRecentCommentFromIp(ctx.req.clientIp, sinceIso)) {
-                return failLocalized(ctx, "Comment too fast!");
-            }
+            outItem.ipQpsSinceIso = util::formatIso8601Utc(
+                util::nowEpochMs() - static_cast<int64_t>(mCfg.ipQps) * 1000LL
+            );
         }
         row.status = mCfg.audit ? "waiting" : "approved";
         if (row.status == "approved" && !mCfg.akismetKey.empty()) {
@@ -479,13 +481,20 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
                 row.status = "spam";
             }
         }
-        if (row.status != "spam" && containsForbiddenWord(mCfg, *commentOpt)) {
+        if (row.status != "spam" && containsForbiddenWord(mCfg, outRawComment)) {
             row.status = "spam";
         }
     }
 
-    db::CommentRow saved = mStore.addComment(row);
+    outItem.row = std::move(row);
+    return std::nullopt;
+}
 
+http::Response WalineService::finishCommentPost(
+    const RequestCtx& ctx,
+    const db::CommentRow& saved,
+    std::string_view rawComment
+) {
     // Prepare formatted response
     std::unordered_map<std::string, db::UserRow> usersById;
     if (ctx.user) usersById[ctx.user->objectId] = *ctx.user;
@@ -520,7 +529,7 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
         selfPayload.link = ctx.user ? ctx.user->url : saved.link;
         selfPayload.url = saved.url;
         selfPayload.commentHtml = renderedHtml;
-        selfPayload.rawComment = std::string(*commentOpt);
+        selfPayload.rawComment = std::string(rawComment);
         selfPayload.status = saved.status;
         selfPayload.userId = saved.userId;
         selfPayload.userType = ctx.user ? ctx.user->type : "";
@@ -549,7 +558,7 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
             auto* cobj = wd.obj();
             wd.addStr(cobj, "objectId", saved.objectId);
             wd.addStr(cobj, "comment", saved.comment);
-            wd.addStr(cobj, "rawComment", *commentOpt);
+            wd.addStr(cobj, "rawComment", rawComment);
             wd.addStr(cobj, "nick", selfPayload.nick);
             wd.addStr(cobj, "mail", selfPayload.mail);
             wd.addStr(cobj, "url", saved.url);
@@ -581,6 +590,22 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
     }
 
     return okResponse(respJson, false, ctx.deprecated);
+}
+
+http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
+    db::SqliteStore::CommentBatchItem item;
+    std::string rawComment;
+    if (auto errResp = prepareCommentPost(ctx, item, rawComment)) {
+        return std::move(*errResp);
+    }
+    auto results = mStore.addCommentsBatch({std::move(item)});
+    if (results[0].status == db::SqliteStore::CommentBatchResult::Status::Duplicate) {
+        return failLocalized(ctx, "Duplicate Content");
+    }
+    if (results[0].status == db::SqliteStore::CommentBatchResult::Status::TooFast) {
+        return failLocalized(ctx, "Comment too fast!");
+    }
+    return finishCommentPost(ctx, results[0].saved, rawComment);
 }
 
 http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::string_view pathId) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -27,7 +28,7 @@ class SqliteStore {
     struct PooledConn {
         sqlite3* db = nullptr;
         std::unordered_map<std::string, sqlite3_stmt*> stmtCache;
-        static constexpr std::size_t kMaxCachedStmts = 32;
+        static constexpr std::size_t kMaxCachedStmts = 48;
 
         ~PooledConn() { close(); }
         operator sqlite3*() const noexcept { return db; }
@@ -65,6 +66,10 @@ class SqliteStore {
     std::unordered_set<std::string> mUserCols;
     bool mCounterUrlUnique = false;
 
+    // Monotonic write generation counters for strongly-consistent public GET cache invalidation
+    std::atomic<uint64_t> mCommentGen{1};
+    std::atomic<uint64_t> mCounterGen{1};
+
     struct ReadLease {
         SqliteStore* store = nullptr;
         PooledConn* conn = nullptr;
@@ -85,6 +90,9 @@ public:
 
     void init();
     const std::string& tablePrefix() const noexcept { return mPrefix; }
+    uint64_t commentGeneration() const noexcept { return mCommentGen.load(std::memory_order_acquire); }
+    uint64_t counterGeneration() const noexcept { return mCounterGen.load(std::memory_order_acquire); }
+    void releaseMemory();
 
     // --- Comments ---
     CommentPageResult listRootComments(
@@ -151,6 +159,18 @@ public:
     bool hasRecentCommentFromIp(std::string_view ip, std::string_view sinceIso);
 
     CommentRow addComment(const CommentRow& data);
+
+    struct CommentBatchItem {
+        CommentRow row;
+        bool skipChecks = false;
+        std::string ipQpsSinceIso;
+    };
+    struct CommentBatchResult {
+        enum class Status { Ok, Duplicate, TooFast } status = Status::Ok;
+        CommentRow saved;
+    };
+    std::vector<CommentBatchResult> addCommentsBatch(const std::vector<CommentBatchItem>& items);
+
     std::optional<CommentRow> updateComment(std::string_view id, const CommentPatch& patch);
     std::optional<CommentRow> adjustCommentLike(std::string_view id, int64_t delta);
     void deleteCommentCascade(std::string_view id);
@@ -173,6 +193,13 @@ public:
         bool increment,
         std::string_view updatedAtIso
     );
+    struct CounterOp {
+        std::string path;
+        std::string type;
+        bool increment = true;
+        std::string updatedAtIso;
+    };
+    std::vector<std::optional<int64_t>> changeCountersBatch(const std::vector<CounterOp>& ops);
 
     // --- Users ---
     std::optional<UserRow> getUserById(std::string_view id, bool excludeBanned = false);

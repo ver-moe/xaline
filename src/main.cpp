@@ -157,17 +157,31 @@ int main(int argc, char** argv) {
         }
 
         xaline::log::info(
-            "xaline listening on http://{}:{} | io={} | db={} | workers={} | readers={} | cache={}KiB | mimalloc={}",
+            "xaline listening on http://{}:{} | io={} | db={} | workers={} | readers={} | cache={}KiB | readCache={}KiB | mimalloc={}",
             cfg.host, server.boundPort(),
 #ifdef _WIN32
             "IOCP",
 #else
             "epoll",
 #endif
-            cfg.sqlitePath, cfg.workerThreads, cfg.dbReaders, cfg.sqliteCacheKb, miVer
+            cfg.sqlitePath, cfg.workerThreads, cfg.dbReaders, cfg.sqliteCacheKb,
+            cfg.readCacheMaxBytes / 1024, miVer
         );
 
+        // Periodic idle memory reclamation (releases SQLite page cache & mimalloc pages after traffic bursts)
+        std::function<void()> scheduleReclaim;
+        xaline::runtime::TimerHandle reclaimTimer;
+        scheduleReclaim = [&]() {
+            if (io.isStopping()) return;
+            reclaimTimer = io.addTimer(std::chrono::milliseconds(1000), [&]() {
+                waline.maybeReclaimIdleMemory(900);
+                scheduleReclaim();
+            });
+        };
+        scheduleReclaim();
+
         io.run();
+        reclaimTimer.cancel();
 
         xaline::log::info("Shutting down xaline gracefully...");
         server.stop();

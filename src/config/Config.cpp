@@ -1,10 +1,16 @@
 #include "config/Config.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
+
+#ifndef _WIN32
+#include <sched.h>
+#endif
 
 #include "util/Crypto.h"
 #include "util/Log.h"
@@ -13,6 +19,88 @@
 namespace xaline {
 
 namespace {
+
+#ifndef _WIN32
+std::string detectCgroupV2Path() {
+    std::ifstream ifs("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.starts_with("0::")) {
+            std::string rel = line.substr(3);
+            if (!rel.empty() && rel.front() == '/') {
+                return "/sys/fs/cgroup" + rel;
+            }
+            return "/sys/fs/cgroup/" + rel;
+        }
+    }
+    return "/sys/fs/cgroup";
+}
+
+int detectEffectiveCpus() {
+    int hw = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw < 1) hw = 1;
+
+    int best = hw;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        int aff = CPU_COUNT(&mask);
+        if (aff >= 1 && aff < best) best = aff;
+    }
+
+    // Respect Linux cgroup v2 cpu.max quota (e.g. "100000 100000" -> 1 vCPU)
+    std::string cgDir = detectCgroupV2Path();
+    std::ifstream cpuMax(cgDir + "/cpu.max");
+    if (!cpuMax.is_open()) cpuMax.open("/sys/fs/cgroup/cpu.max");
+    if (cpuMax.is_open()) {
+        std::string quotaStr;
+        int64_t period = 0;
+        if (cpuMax >> quotaStr >> period && quotaStr != "max" && period > 0) {
+            if (auto quota = util::parseInt64(quotaStr); quota && *quota > 0) {
+                int qCpus = static_cast<int>((*quota + period - 1) / period);
+                if (qCpus >= 1 && qCpus < best) best = qCpus;
+            }
+        }
+    }
+    return std::max(1, best);
+}
+
+int64_t detectEffectiveMemoryMb() {
+    int64_t bestMb = 0;
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string line;
+        while (std::getline(meminfo, line)) {
+            if (line.starts_with("MemTotal:")) {
+                std::istringstream iss(line.substr(9));
+                int64_t kb = 0;
+                if (iss >> kb && kb > 0) bestMb = kb / 1024;
+                break;
+            }
+        }
+    }
+    std::string cgDir = detectCgroupV2Path();
+    std::ifstream memMax(cgDir + "/memory.max");
+    if (!memMax.is_open()) memMax.open("/sys/fs/cgroup/memory.max");
+    if (memMax.is_open()) {
+        std::string s;
+        if (memMax >> s && s != "max") {
+            if (auto bytes = util::parseInt64(s); bytes && *bytes > 0) {
+                int64_t cgMb = std::max<int64_t>(1, *bytes / (1024 * 1024));
+                if (bestMb == 0 || cgMb < bestMb) bestMb = cgMb;
+            }
+        }
+    }
+    return bestMb;
+}
+#else
+int detectEffectiveCpus() {
+    int hw = static_cast<int>(std::thread::hardware_concurrency());
+    return hw > 0 ? hw : 1;
+}
+
+int64_t detectEffectiveMemoryMb() { return 0; }
+#endif
 
 std::unordered_map<std::string, std::string> parseDotEnvFile(const std::string& path) {
     std::unordered_map<std::string, std::string> envMap;
@@ -89,11 +177,21 @@ Config Config::loadFromEnvironment(const std::string& envFilePath) {
     cfg.host = env.getStr("HOST", env.getStr("XALINE_HOST", "0.0.0.0"));
     cfg.port = static_cast<uint16_t>(env.getInt("PORT", env.getInt("LEAN_PORT", 8360)));
 
-    unsigned hw = std::thread::hardware_concurrency();
-    int defaultWorkers = hw >= 4 ? 4 : (hw >= 2 ? 2 : 1);
+    int effectiveCpus = detectEffectiveCpus();
+    int64_t effectiveMemMb = detectEffectiveMemoryMb();
+    int defaultWorkers = effectiveCpus >= 4 ? 4 : (effectiveCpus >= 2 ? 2 : 1);
+    int defaultReaders = (effectiveCpus <= 1) ? 1 : std::min(defaultWorkers, 4);
+    int defaultCacheKb = (effectiveMemMb > 0 && effectiveMemMb <= 128)
+                             ? 1024
+                             : ((effectiveMemMb > 0 && effectiveMemMb <= 256) ? 2048 : 4096);
+    int defaultReadCacheKb = (effectiveMemMb > 0 && effectiveMemMb <= 128) ? 256 : 512;
+    int defaultMdCache = (effectiveMemMb > 0 && effectiveMemMb <= 128) ? 128 : 256;
+
     cfg.workerThreads = std::max(1, env.getInt("XALINE_THREADS", defaultWorkers));
-    cfg.dbReaders = std::max(1, env.getInt("XALINE_DB_READERS", std::min(defaultWorkers, 4)));
-    cfg.sqliteCacheKb = std::max(512, env.getInt("XALINE_SQLITE_CACHE_KB", 4096));
+    cfg.dbReaders = std::max(1, env.getInt("XALINE_DB_READERS", defaultReaders));
+    cfg.sqliteCacheKb = std::max(512, env.getInt("XALINE_SQLITE_CACHE_KB", defaultCacheKb));
+    int readCacheKb = std::max(0, env.getInt("XALINE_READ_CACHE_KB", defaultReadCacheKb));
+    cfg.readCacheMaxBytes = static_cast<std::size_t>(readCacheKb) * 1024u;
     cfg.httpIdleTimeoutSec = std::max(5, env.getInt("XALINE_IDLE_TIMEOUT", 30));
     cfg.httpReadTimeoutSec = std::max(5, env.getInt("XALINE_READ_TIMEOUT", 15));
     cfg.trustProxy = env.getBool("TRUST_PROXY", true);
@@ -186,7 +284,7 @@ Config Config::loadFromEnvironment(const std::string& envFilePath) {
     cfg.mdSup = env.getBool("MARKDOWN_SUP", true);
     cfg.mdSpoiler = env.getBool("MARKDOWN_SPOILER", true);
     cfg.mdHighlight = env.getBool("MARKDOWN_HIGHLIGHT", true);
-    cfg.mdCacheCapacity = static_cast<std::size_t>(std::max(0, env.getInt("XALINE_MD_CACHE", 256)));
+    cfg.mdCacheCapacity = static_cast<std::size_t>(std::max(0, env.getInt("XALINE_MD_CACHE", defaultMdCache)));
 
     cfg.oauthUrl = env.getStr("OAUTH_URL", "https://oauth.lithub.cc");
     while (!cfg.oauthUrl.empty() && cfg.oauthUrl.back() == '/') cfg.oauthUrl.pop_back();

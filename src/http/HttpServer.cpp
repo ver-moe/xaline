@@ -110,9 +110,12 @@ std::string resolveServerOrigin(const Request& req, bool trustProxy) {
 } // namespace
 
 coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
-    constexpr std::size_t kInitialBufSize = 4096;
+    constexpr std::size_t kInitialBufSize = 2048;
     std::vector<char> buf(kInitialBufSize);
     std::size_t dataLen = 0;
+    Request req;
+    req.headers.reserve(16);
+    req.query.pairs.reserve(8);
 
     auto sendQuickError = [&](int code, std::string_view msg) -> coro::Task<void> {
         Response r = Response::json(
@@ -166,13 +169,17 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             dataLen += rr.bytes;
         }
 
-        Request req;
         req.rawMethod.assign(methodPtr, methodLen);
         req.method = req.rawMethod;
         req.rawTarget.assign(targetPtr, targetLen);
+        req.path.clear();
+        req.queryString.clear();
+        req.query.pairs.clear();
+        req.headers.clear();
+        req.body.clear();
         req.minorVersion = minorVer;
         req.remoteIp = sock.peerIp();
-        req.headers.reserve(numHeaders);
+        if (req.headers.capacity() < numHeaders) req.headers.reserve(numHeaders);
 
         bool hasContentLength = false;
         std::size_t contentLength = 0;
@@ -327,10 +334,13 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         }
 
         // Reclaim buffer memory after large requests so idle keep-alive connections stay tiny
-        if (buf.size() > 16384 && dataLen <= kInitialBufSize) {
+        if (buf.size() > 8192 && dataLen <= kInitialBufSize) {
             std::vector<char> shrunk(kInitialBufSize);
             if (dataLen > 0) std::memcpy(shrunk.data(), buf.data(), dataLen);
             buf.swap(shrunk);
+        }
+        if (req.body.capacity() > 8192) {
+            std::string().swap(req.body);
         }
     }
 }

@@ -2,6 +2,10 @@
 
 #include <algorithm>
 
+#ifdef XALINE_USE_MIMALLOC
+#include <mimalloc.h>
+#endif
+
 #include "runtime/HttpClient.h"
 #include "util/Crypto.h"
 #include "util/Locale.h"
@@ -26,6 +30,319 @@ WalineService::WalineService(Config cfg, runtime::ThreadPool& pool, runtime::IoC
       mIo(io) {
     if (!mCfg.ip2regionDbV4.empty()) mIp2Region.loadV4(mCfg.ip2regionDbV4);
     if (!mCfg.ip2regionDbV6.empty()) mIp2Region.loadV6(mCfg.ip2regionDbV6);
+    if (mCfg.readCacheMaxBytes > 0) {
+        // Split budget: 75% comment threads, 25% article counters
+        std::size_t counterBudget = std::max<std::size_t>(16384, mCfg.readCacheMaxBytes / 4);
+        std::size_t commentBudget = (mCfg.readCacheMaxBytes > counterBudget)
+                                        ? (mCfg.readCacheMaxBytes - counterBudget)
+                                        : counterBudget;
+        mCommentCache.setMaxBytes(commentBudget);
+        mCounterCache.setMaxBytes(counterBudget);
+    }
+}
+
+bool WalineService::isFastInlineReadRoute(const http::Request& req) const noexcept {
+    // Only pure read routes run inline on the epoll loop; disk writes ALWAYS run on the background
+    // worker so slow-SSD fdatasync/WAL checkpoints never stall concurrent readers!
+    if (req.method != "GET") return false;
+    if (!mCfg.secureDomains.empty() && !mCfg.disableOAuthDiscovery) {
+        return false;
+    }
+    if (req.path == "/" || req.path.empty() || req.path == "/ui" || req.path == "/favicon.ico") {
+        return true;
+    }
+    if (req.path.starts_with("/ui/")) {
+        return mCfg.disableOAuthDiscovery;
+    }
+    std::string_view sub = req.path;
+    if (sub == "/api" || sub.starts_with("/api/")) sub.remove_prefix(4);
+    while (sub.size() > 1 && sub.back() == '/') sub.remove_suffix(1);
+    return sub == "/article" || sub == "/comment" || sub == "/comment/rss" ||
+           sub == "/pow" || sub == "/token";
+}
+
+bool WalineService::canUseAsyncCommentBatch() const noexcept {
+    return mCfg.turnstileSecret.empty() && mCfg.recaptchaV3Secret.empty() &&
+           mCfg.akismetKey.empty() && mCfg.regionLookupUrl.empty() &&
+           !mCfg.syncNotify && (mCfg.secureDomains.empty() || mCfg.disableOAuthDiscovery);
+}
+
+void WalineService::enqueueArticleOp(PendingArticleOp* op) {
+    bool needStart = false;
+    {
+        std::lock_guard lock(mArticleBatchMutex);
+        mArticleBatchQueue.push_back(op);
+        if (!mArticleBatchRunning) {
+            mArticleBatchRunning = true;
+            needStart = true;
+        }
+    }
+    if (needStart) {
+        bool posted = mPool.post([this]() { runArticleBatchLoop(); });
+        if (!posted) {
+            std::vector<PendingArticleOp*> failed;
+            {
+                std::lock_guard lock(mArticleBatchMutex);
+                failed.swap(mArticleBatchQueue);
+                mArticleBatchRunning = false;
+            }
+            auto ex = std::make_exception_ptr(std::runtime_error("ThreadPool is shutting down"));
+            for (auto* p : failed) {
+                p->ex = ex;
+                mIo.post(p->continuation);
+            }
+        }
+    }
+}
+
+void WalineService::runArticleBatchLoop() {
+    while (true) {
+        std::vector<PendingArticleOp*> batch;
+        {
+            std::lock_guard lock(mArticleBatchMutex);
+            if (mArticleBatchQueue.empty()) {
+                mArticleBatchRunning = false;
+                return;
+            }
+            batch.swap(mArticleBatchQueue);
+        }
+        std::vector<db::SqliteStore::CounterOp> ops;
+        ops.reserve(batch.size());
+        for (auto* p : batch) ops.push_back(p->op);
+        try {
+            auto results = mStore.changeCountersBatch(ops);
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                batch[i]->result = results[i];
+            }
+        } catch (...) {
+            auto ex = std::current_exception();
+            for (auto* p : batch) p->ex = ex;
+        }
+        for (auto* p : batch) {
+            mIo.post(p->continuation);
+        }
+    }
+}
+
+void WalineService::enqueueCommentOp(PendingCommentOp* op) {
+    bool needStart = false;
+    {
+        std::lock_guard lock(mCommentBatchMutex);
+        mCommentBatchQueue.push_back(op);
+        if (!mCommentBatchRunning) {
+            mCommentBatchRunning = true;
+            needStart = true;
+        }
+    }
+    if (needStart) {
+        bool posted = mPool.post([this]() { runCommentBatchLoop(); });
+        if (!posted) {
+            std::vector<PendingCommentOp*> failed;
+            {
+                std::lock_guard lock(mCommentBatchMutex);
+                failed.swap(mCommentBatchQueue);
+                mCommentBatchRunning = false;
+            }
+            auto ex = std::make_exception_ptr(std::runtime_error("ThreadPool is shutting down"));
+            for (auto* p : failed) {
+                p->ex = ex;
+                mIo.post(p->continuation);
+            }
+        }
+    }
+}
+
+void WalineService::runCommentBatchLoop() {
+    while (true) {
+        std::vector<PendingCommentOp*> batch;
+        {
+            std::lock_guard lock(mCommentBatchMutex);
+            if (mCommentBatchQueue.empty()) {
+                mCommentBatchRunning = false;
+                return;
+            }
+            batch.swap(mCommentBatchQueue);
+        }
+        std::vector<db::SqliteStore::CommentBatchItem> items;
+        items.reserve(batch.size());
+        for (auto* p : batch) items.push_back(p->item);
+        try {
+            auto results = mStore.addCommentsBatch(items);
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                batch[i]->result = std::move(results[i]);
+            }
+        } catch (...) {
+            auto ex = std::current_exception();
+            for (auto* p : batch) p->ex = ex;
+        }
+        for (auto* p : batch) {
+            mIo.post(p->continuation);
+        }
+    }
+}
+
+coro::Task<http::Response> WalineService::handleArticlePostAsync(const http::Request& req) {
+    std::string_view subPath = req.path;
+    bool deprecated = false;
+    if (subPath == "/api" || subPath.starts_with("/api/")) subPath.remove_prefix(4);
+    else deprecated = true;
+
+    if (!mCfg.secureDomains.empty()) {
+        bool hasOAuthCode = req.query.has("code");
+        auto oauthSvcs = getOAuthServices(false);
+        if (!checkReferrerSecureDomains(
+                mCfg, oauthSvcs, req.path, hasOAuthCode,
+                req.header("referer").value_or(""),
+                req.header("origin").value_or(""))) {
+            co_return failResponse(403, 403, "FORBIDDEN", "", deprecated);
+        }
+    }
+
+    RequestCtx ctx{req};
+    ctx.deprecated = deprecated;
+    if (auto l = req.query.get("lang"); l && !l->empty()) ctx.lang = std::string(*l);
+
+    json::ReadDoc bodyDoc;
+    parseBodyAsJson(req, bodyDoc);
+    yyjson_val* body = bodyDoc.root();
+
+    auto pathOpt = json::asString(yyjson_obj_get(body, "path"));
+    if (!pathOpt || pathOpt->empty()) {
+        co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"path","rule":"required"})");
+    }
+
+    std::string type = "time";
+    if (yyjson_val* tv = yyjson_obj_get(body, "type")) {
+        auto ts = json::asString(tv);
+        if (!ts || ts->empty()) co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type"})");
+        type = std::string(*ts);
+    }
+    if (!util::isValidCounterType(type)) {
+        co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type"})");
+    }
+
+    std::string action = "inc";
+    if (yyjson_val* av = yyjson_obj_get(body, "action")) {
+        auto as = json::asString(av);
+        if (!as || (*as != "inc" && *as != "desc")) {
+            co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"action"})");
+        }
+        action = std::string(*as);
+    }
+
+    struct ArticleBatchAwaiter {
+        WalineService* svc;
+        PendingArticleOp op;
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(std::coroutine_handle<> h) {
+            op.continuation = h;
+            svc->enqueueArticleOp(&op);
+        }
+        std::optional<int64_t> await_resume() {
+            if (op.ex) std::rethrow_exception(op.ex);
+            return op.result;
+        }
+    };
+
+    ArticleBatchAwaiter aw{
+        this,
+        PendingArticleOp{
+            db::SqliteStore::CounterOp{
+                std::string(*pathOpt), type, action == "inc",
+                util::formatIso8601Utc(util::nowEpochMs())
+            },
+            std::nullopt, nullptr, {}
+        }
+    };
+
+    auto updated = co_await aw;
+    if (!updated.has_value()) {
+        co_return okResponse(ctx.deprecated ? "0" : "[0]", ctx.deprecated, ctx.deprecated);
+    }
+    if (ctx.deprecated) {
+        co_return okResponse(std::to_string(*updated), true, true);
+    }
+
+    json::WriteDoc doc;
+    auto* arr = doc.arr();
+    auto* obj = doc.obj();
+    doc.addIntKey(obj, type, *updated);
+    doc.appendVal(arr, obj);
+    doc.setRoot(arr);
+    co_return okResponse(doc.dump(), false, false);
+}
+
+coro::Task<http::Response> WalineService::handleCommentPostAsync(const http::Request& req) {
+    bool deprecated = !(req.path == "/api" || req.path.starts_with("/api/"));
+    if (!mCfg.secureDomains.empty()) {
+        bool hasOAuthCode = req.query.has("code");
+        auto oauthSvcs = getOAuthServices(false);
+        if (!checkReferrerSecureDomains(
+                mCfg, oauthSvcs, req.path, hasOAuthCode,
+                req.header("referer").value_or(""),
+                req.header("origin").value_or(""))) {
+            co_return failResponse(403, 403, "FORBIDDEN", "", deprecated);
+        }
+    }
+
+    RequestCtx ctx{req};
+    ctx.deprecated = deprecated;
+    if (auto l = req.query.get("lang"); l && !l->empty()) ctx.lang = std::string(*l);
+    ctx.serverUrl = !mCfg.serverUrl.empty() ? mCfg.serverUrl : req.serverOrigin;
+    while (!ctx.serverUrl.empty() && ctx.serverUrl.back() == '/') ctx.serverUrl.pop_back();
+    resolveSession(ctx);
+
+    db::SqliteStore::CommentBatchItem batchItem;
+    std::string rawComment;
+    if (auto errResp = prepareCommentPost(ctx, batchItem, rawComment)) {
+        co_return std::move(*errResp);
+    }
+
+    struct CommentBatchAwaiter {
+        WalineService* svc;
+        PendingCommentOp op;
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(std::coroutine_handle<> h) {
+            op.continuation = h;
+            svc->enqueueCommentOp(&op);
+        }
+        db::SqliteStore::CommentBatchResult await_resume() {
+            if (op.ex) std::rethrow_exception(op.ex);
+            return std::move(op.result);
+        }
+    };
+
+    CommentBatchAwaiter aw{
+        this,
+        PendingCommentOp{std::move(batchItem), {}, nullptr, {}}
+    };
+
+    auto res = co_await aw;
+    if (res.status == db::SqliteStore::CommentBatchResult::Status::Duplicate) {
+        co_return failLocalized(ctx, "Duplicate Content");
+    }
+    if (res.status == db::SqliteStore::CommentBatchResult::Status::TooFast) {
+        co_return failLocalized(ctx, "Comment too fast!");
+    }
+    co_return finishCommentPost(ctx, res.saved, rawComment);
+}
+
+void WalineService::maybeReclaimIdleMemory(int64_t idleThresholdMs) {
+    if (mIdleReclaimed.load(std::memory_order_acquire)) return;
+    int64_t lastMs = mLastActivityMs.load(std::memory_order_relaxed);
+    if (lastMs == 0 || (util::nowEpochMs() - lastMs) < idleThresholdMs) return;
+    if (!mIdleReclaimed.exchange(true, std::memory_order_acq_rel)) {
+        // Offload SQLite release + worker-thread mimalloc purge to worker pool, and purge ioThread heap here
+        mPool.post([this]() {
+            mStore.releaseMemory();
+#ifdef XALINE_USE_MIMALLOC
+            mi_collect(true);
+#endif
+        });
+#ifdef XALINE_USE_MIMALLOC
+        mi_collect(true);
+#endif
+    }
 }
 
 int WalineService::computeLevel(const std::vector<int>& levels, int64_t count) noexcept {
@@ -290,6 +607,32 @@ void WalineService::resolveSession(RequestCtx& ctx) {
 }
 
 coro::Task<http::Response> WalineService::handleRequest(const http::Request& req) {
+    mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
+    if (mIdleReclaimed.load(std::memory_order_relaxed)) {
+        mIdleReclaimed.store(false, std::memory_order_release);
+    }
+
+    // Adaptive Group Commit for high-frequency write routes (coalesces concurrent writes into
+    // a single SQLite WAL transaction on the worker thread without blocking epoll readers)
+    if (req.method == "POST") {
+        std::string_view sub = req.path;
+        if (sub == "/api" || sub.starts_with("/api/")) sub.remove_prefix(4);
+        while (sub.size() > 1 && sub.back() == '/') sub.remove_suffix(1);
+
+        if (sub == "/article" && (mCfg.secureDomains.empty() || mCfg.disableOAuthDiscovery)) {
+            co_return co_await handleArticlePostAsync(req);
+        }
+        if (sub == "/comment" && canUseAsyncCommentBatch()) {
+            co_return co_await handleCommentPostAsync(req);
+        }
+    }
+
+    // On single-core (1 worker) hosts, run pure read routes inline on the epoll loop to eliminate
+    // redundant context switches, eventfd syscalls, and ThreadPool futex overhead.
+    if (mPool.threadCount() <= 1 && isFastInlineReadRoute(req)) {
+        co_return dispatchSync(req);
+    }
+
     co_return co_await runtime::offload(mPool, mIo, [this, &req]() {
         return dispatchSync(req);
     });
@@ -361,7 +704,27 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
 
     // /comment and /comment/:id
     if (subPath == "/comment") {
-        if (req.method == "GET") return handleCommentGet(ctx);
+        if (req.method == "GET") {
+            bool cacheable = !ctx.isLoggedIn() && mCfg.readCacheMaxBytes > 0 &&
+                             req.query.get("type").value_or("") != "list";
+            if (cacheable) {
+                std::string cacheKey;
+                cacheKey.reserve(req.rawTarget.size() + ctx.lang.size() + 4);
+                cacheKey += deprecated ? "D|" : "M|";
+                cacheKey += ctx.lang;
+                cacheKey.push_back('|');
+                cacheKey += req.rawTarget;
+
+                uint64_t gen = mStore.commentGeneration();
+                if (auto hit = mCommentCache.get(cacheKey, gen)) {
+                    return *hit;
+                }
+                http::Response resp = handleCommentGet(ctx);
+                mCommentCache.put(cacheKey, gen, mStore.commentGeneration(), resp, deprecated);
+                return resp;
+            }
+            return handleCommentGet(ctx);
+        }
         if (req.method == "POST") return handleCommentPost(ctx);
         if (req.method == "PUT") return handleCommentPut(ctx, "");
         if (req.method == "DELETE") return handleCommentDelete(ctx, "");
@@ -375,7 +738,25 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
 
     // /article
     if (subPath == "/article") {
-        if (req.method == "GET") return handleArticleGet(ctx);
+        if (req.method == "GET") {
+            if (mCfg.readCacheMaxBytes > 0) {
+                std::string cacheKey;
+                cacheKey.reserve(req.rawTarget.size() + ctx.lang.size() + 4);
+                cacheKey += deprecated ? "D|" : "M|";
+                cacheKey += ctx.lang;
+                cacheKey.push_back('|');
+                cacheKey += req.rawTarget;
+
+                uint64_t gen = mStore.counterGeneration();
+                if (auto hit = mCounterCache.get(cacheKey, gen)) {
+                    return *hit;
+                }
+                http::Response resp = handleArticleGet(ctx);
+                mCounterCache.put(cacheKey, gen, mStore.counterGeneration(), resp, deprecated);
+                return resp;
+            }
+            return handleArticleGet(ctx);
+        }
         if (req.method == "POST") return handleArticlePost(ctx);
     }
 
