@@ -198,6 +198,116 @@ void appendTextWithInlineExtensions(std::string& out, std::string_view text, con
     }
 }
 
+bool isSafeImageUrl(std::string_view url) noexcept {
+    auto trimmed = util::trimView(url);
+    if (trimmed.empty()) return false;
+    for (unsigned char c : trimmed) {
+        if (c <= 0x20 || c == 0x7F || c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\') {
+            return false;
+        }
+    }
+    if (trimmed.starts_with("//")) {
+        // Protocol-relative CDN URLs used by official @waline/emojis packs (e.g. //unpkg.com/...)
+        if (trimmed.size() < 4) return false;
+        if (!std::isalnum(static_cast<unsigned char>(trimmed[2]))) return false;
+        auto slash = trimmed.find('/', 2);
+        std::string_view authority =
+            (slash == std::string_view::npos) ? trimmed.substr(2) : trimmed.substr(2, slash - 2);
+        if (authority.empty() || authority.find('@') != std::string_view::npos) return false;
+        return true;
+    }
+    if (trimmed.front() == '/') return true;
+    auto colon = trimmed.find(':');
+    if (colon == std::string_view::npos) return false;
+    std::string_view scheme = trimmed.substr(0, colon);
+    return util::iequals(scheme, "http") || util::iequals(scheme, "https");
+}
+
+bool trySanitizeEmojiImgTag(std::string_view raw, std::string& out) {
+    auto sv = util::trimView(raw);
+    if (sv.size() < 6 || sv.front() != '<' || sv.back() != '>') return false;
+    if (sv.find('<', 1) != std::string_view::npos || sv.find('>', 1) != sv.size() - 1) return false;
+    if (!util::iequals(sv.substr(1, 3), "img")) return false;
+    if (!std::isspace(static_cast<unsigned char>(sv[4]))) return false;
+
+    std::size_t end = sv.size() - 1;
+    if (end > 4 && sv[end - 1] == '/') --end;
+
+    std::size_t pos = 5;
+    std::string srcVal;
+    std::string altVal;
+    std::string titleVal;
+    bool hasEmojiClass = false;
+
+    while (pos < end) {
+        while (pos < end && std::isspace(static_cast<unsigned char>(sv[pos]))) ++pos;
+        if (pos >= end) break;
+
+        std::size_t nameStart = pos;
+        while (pos < end && (std::isalnum(static_cast<unsigned char>(sv[pos])) || sv[pos] == '-' || sv[pos] == '_')) {
+            ++pos;
+        }
+        if (pos == nameStart) return false;
+        std::string_view attrName = sv.substr(nameStart, pos - nameStart);
+
+        while (pos < end && std::isspace(static_cast<unsigned char>(sv[pos]))) ++pos;
+        std::string_view attrVal;
+        if (pos < end && sv[pos] == '=') {
+            ++pos;
+            while (pos < end && std::isspace(static_cast<unsigned char>(sv[pos]))) ++pos;
+            if (pos >= end) return false;
+            if (sv[pos] == '"' || sv[pos] == '\'') {
+                char quote = sv[pos++];
+                std::size_t valStart = pos;
+                std::size_t closeQ = sv.find(quote, pos);
+                if (closeQ == std::string_view::npos || closeQ >= end) return false;
+                attrVal = sv.substr(valStart, closeQ - valStart);
+                pos = closeQ + 1;
+            } else {
+                std::size_t valStart = pos;
+                while (pos < end && !std::isspace(static_cast<unsigned char>(sv[pos]))) ++pos;
+                attrVal = sv.substr(valStart, pos - valStart);
+            }
+        }
+
+        // Strict allowlist: reject event handlers (onerror/onload/etc.), style, srcset, etc.
+        if (util::iequals(attrName, "src")) {
+            srcVal.assign(attrVal);
+        } else if (util::iequals(attrName, "alt")) {
+            altVal.assign(attrVal);
+        } else if (util::iequals(attrName, "title")) {
+            titleVal.assign(attrVal);
+        } else if (util::iequals(attrName, "class")) {
+            std::size_t cp = 0;
+            while (cp < attrVal.size()) {
+                while (cp < attrVal.size() && std::isspace(static_cast<unsigned char>(attrVal[cp]))) ++cp;
+                std::size_t cs = cp;
+                while (cp < attrVal.size() && !std::isspace(static_cast<unsigned char>(attrVal[cp]))) ++cp;
+                std::string_view tok = attrVal.substr(cs, cp - cs);
+                if (tok == "wl-emoji" || tok == "vemoji") hasEmojiClass = true;
+            }
+        } else if (util::iequals(attrName, "loading") || util::iequals(attrName, "referrerpolicy") ||
+                   util::iequals(attrName, "width") || util::iequals(attrName, "height")) {
+            // Benign attribute allowed on input; omitted in canonical sanitized output
+        } else {
+            return false;
+        }
+    }
+
+    if (!hasEmojiClass || !isSafeImageUrl(srcVal)) return false;
+
+    out += "<img class=\"wl-emoji\" src=\"";
+    appendHtmlEscaped(out, util::trimView(srcVal));
+    out += "\" alt=\"";
+    appendHtmlEscaped(out, altVal);
+    if (!titleVal.empty()) {
+        out += "\" title=\"";
+        appendHtmlEscaped(out, titleVal);
+    }
+    out += "\" loading=\"lazy\">";
+    return true;
+}
+
 struct RenderState {
     const MarkdownOptions& opts;
     std::string html;
@@ -367,7 +477,7 @@ struct RenderState {
             auto* d = static_cast<MD_SPAN_IMG_DETAIL*>(detail);
             std::string_view src = (d && d->src.text) ? std::string_view(d->src.text, d->src.size) : "";
             out += "<img src=\"";
-            if (MarkdownRenderer::isSafeUrl(src)) {
+            if (isSafeImageUrl(src)) {
                 appendHtmlEscaped(out, src);
             }
             out += "\" loading=\"lazy\"";
@@ -385,7 +495,7 @@ struct RenderState {
             break;
         case MD_SPAN_LATEXMATH_DISPLAY:
             ++self->mathDepth;
-            out += "<div class=\"wl-tex\">$$";
+            out += "<span class=\"wl-tex wl-tex-display\">$$";
             break;
         case MD_SPAN_WIKILINK:
             out += "<span>";
@@ -423,7 +533,7 @@ struct RenderState {
             break;
         case MD_SPAN_LATEXMATH_DISPLAY:
             if (self->mathDepth > 0) --self->mathDepth;
-            out += "$$</div>";
+            out += "$$</span>";
             break;
         case MD_SPAN_WIKILINK:
             out += "</span>";
@@ -451,8 +561,14 @@ struct RenderState {
             break;
         case MD_TEXT_CODE:
         case MD_TEXT_LATEXMATH:
+            appendHtmlEscaped(self->html, sv);
+            break;
         case MD_TEXT_HTML:
-            // Raw HTML is escaped as literal text -> 100% XSS immune
+            // Allow only strictly sanitized Waline emoji <img> tags; escape all other raw HTML
+            if (self->codeDepth == 0 && self->mathDepth == 0 &&
+                trySanitizeEmojiImgTag(sv, self->html)) {
+                break;
+            }
             appendHtmlEscaped(self->html, sv);
             break;
         case MD_TEXT_ENTITY:

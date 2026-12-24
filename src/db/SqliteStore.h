@@ -140,6 +140,8 @@ public:
     std::optional<CommentRow> getCommentById(std::string_view id);
     bool hasDuplicateComment(
         std::string_view url,
+        std::string_view userId,
+        std::string_view ip,
         std::string_view mail,
         std::string_view nick,
         std::string_view link,

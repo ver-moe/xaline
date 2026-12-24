@@ -438,7 +438,10 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
     db::CommentRow row;
     row.comment = std::string(*commentOpt);
     if (pidOpt && !pidOpt->empty() && ctx.deprecated) {
-        row.comment = "[@" + at + "](#" + *pidOpt + "): " + row.comment;
+        auto trimmedBody = util::trimView(row.comment);
+        bool startsBlock = trimmedBody.starts_with("```") || trimmedBody.starts_with("~~~") ||
+                           trimmedBody.starts_with(">") || trimmedBody.starts_with("#");
+        row.comment = "[@" + at + "](#" + *pidOpt + "):" + (startsBlock ? "\n\n" : " ") + row.comment;
     }
     row.url = std::string(*urlOpt);
     row.link = std::move(link);
@@ -460,7 +463,8 @@ http::Response WalineService::handleCommentPost(const RequestCtx& ctx) {
         if (isIpDisallowed(mCfg, ctx.req.clientIp)) {
             return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
         }
-        if (mStore.hasDuplicateComment(row.url, row.mail, row.nick, row.link, row.comment, row.anchor)) {
+        if (mStore.hasDuplicateComment(
+                row.url, row.userId, row.ip, row.mail, row.nick, row.link, row.comment, row.anchor)) {
             return failLocalized(ctx, "Duplicate Content");
         }
         if (mCfg.ipQps > 0 && !ctx.req.clientIp.empty()) {
@@ -666,7 +670,11 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
         if (yyjson_val* sv = yyjson_obj_get(body, "sticky")) {
             if (yyjson_is_bool(sv)) patch.sticky = yyjson_get_bool(sv);
             else if (yyjson_is_int(sv)) patch.sticky = (yyjson_get_sint(sv) != 0);
-            else if (yyjson_is_str(sv)) patch.sticky = !util::isFalseString({yyjson_get_str(sv), yyjson_get_len(sv)});
+            else if (yyjson_is_null(sv)) patch.sticky = false;
+            else if (yyjson_is_str(sv)) {
+                auto trimmed = util::trimView({yyjson_get_str(sv), yyjson_get_len(sv)});
+                patch.sticky = !trimmed.empty() && !util::isFalseString(trimmed);
+            }
         }
         bool pidOk = true, ridOk = true;
         if (yyjson_obj_get(body, "pid")) {
@@ -695,28 +703,38 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
     auto updated = mStore.updateComment(id, patch);
     if (!updated) return okEmptyResponse(ctx.deprecated);
 
-    // Notify parent if a waiting reply was just approved
+    // Notify parent if a waiting reply was just approved (#1313: resolve user_id for both self & parent)
     if (old.status == "waiting" && patch.status && *patch.status == "approved" && !old.pid.empty()) {
         auto parentRow = mStore.getCommentById(old.pid);
         if (parentRow) {
+            std::optional<db::UserRow> selfUser;
+            if (!updated->userId.empty()) selfUser = mStore.getUserById(updated->userId);
+            std::optional<db::UserRow> parentUser;
+            if (!parentRow->userId.empty()) parentUser = mStore.getUserById(parentRow->userId);
+
             NotifyCommentPayload selfP;
             selfP.objectId = updated->objectId;
-            selfP.nick = updated->nick;
-            selfP.mail = updated->mail;
+            selfP.nick = selfUser ? selfUser->displayName : updated->nick;
+            selfP.mail = selfUser ? selfUser->email : updated->mail;
+            selfP.link = selfUser ? selfUser->url : updated->link;
             selfP.url = updated->url;
             selfP.commentHtml = mMarkdown.render(updated->comment);
             selfP.rawComment = updated->comment;
             selfP.status = updated->status;
             selfP.userId = updated->userId;
+            selfP.userType = selfUser ? selfUser->type : "";
 
             NotifyCommentPayload parentP;
             parentP.objectId = parentRow->objectId;
-            parentP.nick = parentRow->nick;
-            parentP.mail = parentRow->mail;
+            parentP.nick = parentUser ? parentUser->displayName : parentRow->nick;
+            parentP.mail = parentUser ? parentUser->email : parentRow->mail;
+            parentP.link = parentUser ? parentUser->url : parentRow->link;
             parentP.url = parentRow->url;
             parentP.commentHtml = mMarkdown.render(parentRow->comment);
             parentP.rawComment = parentRow->comment;
+            parentP.status = parentRow->status;
             parentP.userId = parentRow->userId;
+            parentP.userType = parentUser ? parentUser->type : "";
 
             std::string langCopy = ctx.lang;
             auto task = [this, selfP = std::move(selfP), parentP = std::move(parentP), langCopy = std::move(langCopy)]() {

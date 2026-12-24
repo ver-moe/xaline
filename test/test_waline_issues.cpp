@@ -1,0 +1,1824 @@
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
+#include "config/Config.h"
+#include "http/HttpServer.h"
+#include "markdown/MarkdownRenderer.h"
+#include "runtime/HttpClient.h"
+#include "runtime/IoContext.h"
+#include "runtime/TcpSocket.h"
+#include "runtime/ThreadPool.h"
+#include "util/Crypto.h"
+#include "util/Json.h"
+#include "util/Log.h"
+#include "util/StringUtil.h"
+#include "waline/Security.h"
+#include "waline/WalineService.h"
+
+namespace {
+
+using namespace xaline;
+
+#ifdef _WIN32
+using TestSock = SOCKET;
+constexpr TestSock kBadSock = INVALID_SOCKET;
+inline void closeSock(TestSock s) { closesocket(s); }
+#else
+using TestSock = int;
+constexpr TestSock kBadSock = -1;
+inline void closeSock(TestSock s) { ::close(s); }
+#endif
+
+struct BugReproduced : public std::runtime_error {
+    explicit BugReproduced(const std::string& detail) : std::runtime_error(detail) {}
+};
+
+#define EXPECT_TRUE(cond, detail)                                                                \
+    do {                                                                                         \
+        if (!(cond)) {                                                                           \
+            throw BugReproduced(std::string(detail) + " [expr: " #cond "]");                     \
+        }                                                                                        \
+    } while (0)
+
+std::string getRespHeader(const runtime::ClientResponse& r, std::string_view name) {
+    for (const auto& [k, v] : r.headers) {
+        if (util::iequals(k, name)) return v;
+    }
+    return {};
+}
+
+std::string rawTcpExchange(uint16_t port, std::string_view wire) {
+    runtime::WinsockGuard::ensureInit();
+    TestSock s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == kBadSock) return {};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closeSock(s);
+        return {};
+    }
+#ifdef _WIN32
+    DWORD tv = 5000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    ::send(s, wire.data(), static_cast<int>(wire.size()), 0);
+#else
+    timeval tv{5, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::send(s, wire.data(), wire.size(), MSG_NOSIGNAL);
+#endif
+    std::string out;
+    char buf[4096];
+    while (true) {
+        int n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
+        if (n <= 0) break;
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    closeSock(s);
+    return out;
+}
+
+// ============================================================================
+// Lightweight local Mock SMTP Server (captures sent emails with zero network)
+// ============================================================================
+
+struct CapturedEmail {
+    std::string mailFrom;
+    std::string rcptTo;
+    std::string rawMime;
+    std::string subjectDecoded;
+    std::string bodyDecoded;
+};
+
+class MockSmtpServer {
+public:
+    MockSmtpServer() {
+        runtime::WinsockGuard::ensureInit();
+        mListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        int opt = 1;
+        setsockopt(mListen, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        ::bind(mListen, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::listen(mListen, 16);
+        socklen_t len = sizeof(addr);
+        getsockname(mListen, reinterpret_cast<sockaddr*>(&addr), &len);
+        mPort = ntohs(addr.sin_port);
+        mRunning.store(true);
+        mThread = std::thread([this] { run(); });
+    }
+
+    ~MockSmtpServer() {
+        mRunning.store(false);
+        if (mListen != kBadSock) {
+            closeSock(mListen);
+            mListen = kBadSock;
+        }
+        if (mThread.joinable()) mThread.join();
+    }
+
+    uint16_t port() const noexcept { return mPort; }
+
+    void clear() {
+        std::lock_guard lock(mMutex);
+        mEmails.clear();
+    }
+
+    std::vector<CapturedEmail> emails() {
+        std::lock_guard lock(mMutex);
+        return mEmails;
+    }
+
+private:
+    static std::string decodeMimeFields(const std::string& raw, std::string& outBody) {
+        std::string subject;
+        auto pos = raw.find("Subject: ");
+        if (pos != std::string::npos) {
+            auto eol = raw.find("\r\n", pos);
+            std::string val = raw.substr(pos + 9, eol - (pos + 9));
+            const std::string prefix = "=?UTF-8?B?";
+            const std::string suffix = "?=";
+            if (val.starts_with(prefix) && val.ends_with(suffix)) {
+                auto b64 = val.substr(prefix.size(), val.size() - prefix.size() - suffix.size());
+                if (auto dec = crypto::base64Decode(b64)) {
+                    subject.assign(reinterpret_cast<const char*>(dec->data()), dec->size());
+                }
+            } else {
+                subject = val;
+            }
+        }
+        auto sep = raw.find("\r\n\r\n");
+        if (sep != std::string::npos) {
+            std::string b64 = util::trim(raw.substr(sep + 4));
+            if (auto dec = crypto::base64Decode(b64)) {
+                outBody.assign(reinterpret_cast<const char*>(dec->data()), dec->size());
+            } else {
+                outBody = b64;
+            }
+        }
+        return subject;
+    }
+
+    void handleClient(TestSock c) {
+#ifdef _WIN32
+        DWORD tv = 2000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        timeval tv{2, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        auto sendLine = [&](std::string_view line) {
+            ::send(c, line.data(), static_cast<int>(line.size()), 0);
+        };
+        auto readLine = [&]() -> std::optional<std::string> {
+            std::string line;
+            char ch = 0;
+            while (true) {
+                int n = static_cast<int>(::recv(c, &ch, 1, 0));
+                if (n <= 0) return std::nullopt;
+                line.push_back(ch);
+                if (ch == '\n' || line.size() > 8192) return line;
+            }
+        };
+
+        sendLine("220 mock-smtp ready\r\n");
+        CapturedEmail mail;
+        int authStep = 0;
+        while (auto lineOpt = readLine()) {
+            std::string line = *lineOpt;
+            std::string upper = util::toUpper(util::trimView(line));
+            if (authStep == 1) {
+                authStep = 2;
+                sendLine("334 UGFzc3dvcmQ6\r\n");
+                continue;
+            }
+            if (authStep == 2) {
+                authStep = 0;
+                sendLine("235 Auth ok\r\n");
+                continue;
+            }
+            if (upper.starts_with("EHLO") || upper.starts_with("HELO")) {
+                sendLine("250 mock-smtp\r\n");
+            } else if (upper.starts_with("AUTH LOGIN")) {
+                authStep = 1;
+                sendLine("334 VXNlcm5hbWU6\r\n");
+            } else if (upper.starts_with("MAIL FROM:")) {
+                auto lt = line.find('<');
+                auto gt = line.find('>');
+                if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+                    mail.mailFrom = line.substr(lt + 1, gt - lt - 1);
+                }
+                sendLine("250 OK\r\n");
+            } else if (upper.starts_with("RCPT TO:")) {
+                auto lt = line.find('<');
+                auto gt = line.find('>');
+                if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+                    mail.rcptTo = line.substr(lt + 1, gt - lt - 1);
+                }
+                sendLine("250 OK\r\n");
+            } else if (upper == "DATA") {
+                sendLine("354 Start mail input\r\n");
+                std::string data;
+                while (auto dl = readLine()) {
+                    if (*dl == ".\r\n" || *dl == ".\n") break;
+                    data += *dl;
+                }
+                mail.rawMime = data;
+                mail.subjectDecoded = decodeMimeFields(data, mail.bodyDecoded);
+                {
+                    std::lock_guard lock(mMutex);
+                    mEmails.push_back(mail);
+                }
+                sendLine("250 Queued\r\n");
+            } else if (upper.starts_with("QUIT")) {
+                sendLine("221 Bye\r\n");
+                break;
+            } else {
+                sendLine("250 OK\r\n");
+            }
+        }
+        closeSock(c);
+    }
+
+    void run() {
+        while (mRunning.load()) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(mListen, &fds);
+            timeval tv{0, 100000};
+            int sel = select(static_cast<int>(mListen) + 1, &fds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+            TestSock c = ::accept(mListen, nullptr, nullptr);
+            if (c != kBadSock) handleClient(c);
+        }
+    }
+
+    TestSock mListen = kBadSock;
+    uint16_t mPort = 0;
+    std::atomic<bool> mRunning{false};
+    std::thread mThread;
+    std::mutex mMutex;
+    std::vector<CapturedEmail> mEmails;
+};
+
+// ============================================================================
+// Lightweight local Mock HTTP Server (for OAuth & Discord webhook tests)
+// ============================================================================
+
+struct CapturedHttpReq {
+    std::string method;
+    std::string target;
+    std::string contentType;
+    std::string body;
+};
+
+class MockHttpServer {
+public:
+    MockHttpServer() {
+        runtime::WinsockGuard::ensureInit();
+        mListen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        int opt = 1;
+        setsockopt(mListen, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        ::bind(mListen, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::listen(mListen, 16);
+        socklen_t len = sizeof(addr);
+        getsockname(mListen, reinterpret_cast<sockaddr*>(&addr), &len);
+        mPort = ntohs(addr.sin_port);
+        mRunning.store(true);
+        mThread = std::thread([this] { run(); });
+    }
+
+    ~MockHttpServer() {
+        mRunning.store(false);
+        if (mListen != kBadSock) {
+            closeSock(mListen);
+            mListen = kBadSock;
+        }
+        if (mThread.joinable()) mThread.join();
+    }
+
+    uint16_t port() const noexcept { return mPort; }
+    std::string baseUrl() const { return "http://127.0.0.1:" + std::to_string(mPort); }
+
+    void clear() {
+        std::lock_guard lock(mMutex);
+        mRequests.clear();
+    }
+
+    std::vector<CapturedHttpReq> requests() {
+        std::lock_guard lock(mMutex);
+        return mRequests;
+    }
+
+private:
+    void handleClient(TestSock c) {
+#ifdef _WIN32
+        DWORD tv = 2000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        timeval tv{2, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        std::string raw;
+        char buf[4096];
+        std::size_t hdrEnd = std::string::npos;
+        std::size_t contentLen = 0;
+        while (true) {
+            int n = static_cast<int>(::recv(c, buf, sizeof(buf), 0));
+            if (n <= 0) break;
+            raw.append(buf, static_cast<std::size_t>(n));
+            if (hdrEnd == std::string::npos) {
+                hdrEnd = raw.find("\r\n\r\n");
+                if (hdrEnd != std::string::npos) {
+                    std::string low = util::toLower(raw.substr(0, hdrEnd));
+                    auto cl = low.find("content-length:");
+                    if (cl != std::string::npos) {
+                        auto eol = low.find("\r\n", cl);
+                        auto num = util::parseInt64(util::trimView(low.substr(cl + 15, eol - (cl + 15))));
+                        if (num && *num > 0) contentLen = static_cast<std::size_t>(*num);
+                    }
+                }
+            }
+            if (hdrEnd != std::string::npos && raw.size() >= hdrEnd + 4 + contentLen) break;
+        }
+
+        if (hdrEnd == std::string::npos) {
+            closeSock(c);
+            return;
+        }
+
+        auto lineEnd = raw.find("\r\n");
+        std::string reqLine = raw.substr(0, lineEnd);
+        auto sp1 = reqLine.find(' ');
+        auto sp2 = reqLine.find(' ', sp1 + 1);
+        CapturedHttpReq cap;
+        if (sp1 != std::string::npos && sp2 != std::string::npos) {
+            cap.method = reqLine.substr(0, sp1);
+            cap.target = reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+        }
+        std::string hdrBlock = raw.substr(0, hdrEnd);
+        auto ctPos = util::toLower(hdrBlock).find("content-type:");
+        if (ctPos != std::string::npos) {
+            auto eol = hdrBlock.find("\r\n", ctPos);
+            cap.contentType = util::trim(hdrBlock.substr(ctPos + 13, eol - (ctPos + 13)));
+        }
+        cap.body = raw.substr(hdrEnd + 4, contentLen);
+        {
+            std::lock_guard lock(mMutex);
+            mRequests.push_back(cap);
+        }
+
+        std::string resp;
+        if (cap.target == "/" || cap.target.empty()) {
+            std::string body = R"({"services":[{"name":"github","origin":"github.com"},{"name":"qq","origin":"graph.qq.com"}]})";
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        } else if (cap.target.starts_with("/github?")) {
+            std::string body = R"({"id":"99999","name":"OAuthVictim","email":"oauth-victim@test.com","url":"https://github.com/victim","avatar":"https://avatars.githubusercontent.com/u/99999"})";
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        } else if (cap.target == "/discord") {
+            resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        } else {
+            resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+        closeSock(c);
+    }
+
+    void run() {
+        while (mRunning.load()) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(mListen, &fds);
+            timeval tv{0, 100000};
+            int sel = select(static_cast<int>(mListen) + 1, &fds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+            TestSock c = ::accept(mListen, nullptr, nullptr);
+            if (c != kBadSock) handleClient(c);
+        }
+    }
+
+    TestSock mListen = kBadSock;
+    uint16_t mPort = 0;
+    std::atomic<bool> mRunning{false};
+    std::thread mThread;
+    std::mutex mMutex;
+    std::vector<CapturedHttpReq> mRequests;
+};
+
+// ============================================================================
+// Ephemeral Xaline Test Server Fixture
+// ============================================================================
+
+struct TestServer {
+    std::string dbPath;
+    runtime::IoContext io;
+    runtime::ThreadPool pool{2};
+    std::unique_ptr<waline::WalineService> service;
+    std::unique_ptr<http::HttpServer> server;
+    std::thread ioThread;
+    uint16_t port = 0;
+    std::string base;
+
+    explicit TestServer(Config cfg) {
+        dbPath = (std::filesystem::temp_directory_path() /
+            ("xaline_issues_" + crypto::randomHex(6) + ".sqlite")).string();
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.sqlitePath = dbPath;
+        if (cfg.jwtSecret.empty()) cfg.jwtSecret = "issues-test-jwt-secret";
+        cfg.ipQps = 0; // avoid accidental rate limit between test cases unless explicitly testing ipQps
+        if (cfg.siteName.empty()) cfg.siteName = "TestSite";
+
+        service = std::make_unique<waline::WalineService>(cfg, pool, io);
+        http::ServerOptions opts;
+        opts.bindHost = "127.0.0.1";
+        opts.port = 0;
+        opts.trustProxy = cfg.trustProxy;
+        server = std::make_unique<http::HttpServer>(io, opts, [this](const http::Request& req) {
+            return service->handleRequest(req);
+        });
+        if (server->start() != 0) throw std::runtime_error("Failed to start TestServer");
+        port = server->boundPort();
+        base = "http://127.0.0.1:" + std::to_string(port);
+        ioThread = std::thread([this] { io.run(); });
+    }
+
+    ~TestServer() {
+        if (server) server->stop();
+        io.stop();
+        if (ioThread.joinable()) ioThread.join();
+        pool.waitIdle();
+        pool.shutdown();
+        server.reset();
+        service.reset();
+        std::error_code ec;
+        std::filesystem::remove(dbPath, ec);
+        std::filesystem::remove(dbPath + "-wal", ec);
+        std::filesystem::remove(dbPath + "-shm", ec);
+    }
+
+    std::string registerAndLogin(const std::string& email, const std::string& pw,
+                                 const std::string& displayName = "User",
+                                 std::string* outObjectId = nullptr) {
+        std::string regBody = "{\"email\":" + json::quoteString(email) +
+                              ",\"password\":" + json::quoteString(pw) +
+                              ",\"display_name\":" + json::quoteString(displayName) + "}";
+        auto r1 = runtime::HttpClient::postJson(base + "/api/user", regBody);
+        if (r1.status != 200) throw std::runtime_error("register failed: " + r1.body);
+        std::string loginBody = "{\"email\":" + json::quoteString(email) +
+                                ",\"password\":" + json::quoteString(pw) + "}";
+        auto r2 = runtime::HttpClient::postJson(base + "/api/token", loginBody);
+        auto doc = json::ReadDoc::parse(r2.body);
+        if (!doc) throw std::runtime_error("login parse failed: " + r2.body);
+        auto* d = yyjson_obj_get(doc.root(), "data");
+        auto tok = json::asString(yyjson_obj_get(d, "token"));
+        if (!tok) throw std::runtime_error("login failed: " + r2.body);
+        if (outObjectId) {
+            if (auto oid = json::asString(yyjson_obj_get(d, "objectId"))) *outObjectId = std::string(*oid);
+        }
+        return std::string(*tok);
+    }
+
+    runtime::ClientResponse sendJson(const std::string& method, const std::string& path,
+                                     const std::string& body,
+                                     std::vector<std::pair<std::string, std::string>> headers = {}) {
+        runtime::ClientRequest req;
+        req.method = method;
+        req.url = base + path;
+        req.headers = std::move(headers);
+        req.headers.emplace_back("Content-Type", "application/json");
+        req.body = body;
+        return runtime::HttpClient::send(req);
+    }
+};
+
+struct IssueResult {
+    std::string ref;
+    std::string state;
+    std::string title;
+    bool reproduced = false;
+    std::string detail;
+};
+
+} // namespace
+
+int main() {
+    log::setLevel(log::Level::Error);
+
+    std::vector<IssueResult> results;
+    auto runIssue = [&](std::string ref, std::string state, std::string title, std::function<void()> fn) {
+        IssueResult res{std::move(ref), std::move(state), std::move(title), false, ""};
+        try {
+            fn();
+        } catch (const BugReproduced& ex) {
+            res.reproduced = true;
+            res.detail = ex.what();
+        } catch (const std::exception& ex) {
+            res.reproduced = true;
+            res.detail = std::string("Unexpected exception: ") + ex.what();
+        }
+        if (res.reproduced) {
+            std::cout << "[REPRODUCED] " << std::setw(19) << std::left << res.ref
+                      << " [" << std::setw(6) << res.state << "] " << res.title << "\n"
+                      << "             -> " << res.detail << "\n" << std::flush;
+        } else {
+            std::cout << "[PASS      ] " << std::setw(19) << std::left << res.ref
+                      << " [" << std::setw(6) << res.state << "] " << res.title << "\n" << std::flush;
+        }
+        results.push_back(std::move(res));
+    };
+
+    // Shared default server + users for general API tests
+    Config baseCfg;
+    baseCfg.jwtSecret = "issues-test-jwt-secret";
+    baseCfg.disableOAuthDiscovery = true;
+    baseCfg.siteName = "XalineSite";
+    baseCfg.siteUrl = "https://blog.example.com";
+    baseCfg.forbiddenWords = {"badword", "spam广告"};
+    baseCfg.levels = std::vector<int>{0, 2, 5};
+    TestServer srv(baseCfg);
+
+    std::string adminId, guestAId, guestBId;
+    std::string adminTok = srv.registerAndLogin("admin@test.com", "AdminPass123", "SiteAdmin", &adminId);
+    std::string guestATok = srv.registerAndLogin("guestA@test.com", "GuestAPass123", "GuestA", &guestAId);
+    std::string guestBTok = srv.registerAndLogin("guestB@test.com", "GuestBPass123", "GuestB", &guestBId);
+
+    // ========================================================================
+    // CATEGORY 1: COMMENTS CRUD, SORTING, STICKY, THREADING, DUPLICATES, MODERATION
+    // ========================================================================
+
+    // #4044 [open] https://github.com/walinejs/waline/issues/4044
+    // [Bug]: Anonymous visitors collide on the duplicate check — the same short comment can only be posted once per page
+    runIssue("#4044", "open", "Anonymous visitors collide on duplicate check (same short comment per page)", [&] {
+        // Two completely different anonymous visitors (different IPs) post the same short comment "谢谢"
+        auto r1 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"谢谢","url":"/issue/4044","nick":"匿名","mail":""})",
+            {{"X-Forwarded-For", "198.51.100.1"}}
+        );
+        EXPECT_TRUE(r1.status == 200, "First anonymous post failed: " + r1.body);
+        auto d1 = json::ReadDoc::parse(r1.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d1.root(), "errno")) == 0, "First post errno != 0: " + r1.body);
+
+        auto r2 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"谢谢","url":"/issue/4044","nick":"匿名","mail":""})",
+            {{"X-Forwarded-For", "203.0.113.2"}}
+        );
+        auto d2 = json::ReadDoc::parse(r2.body);
+        int64_t err2 = *json::asInt(yyjson_obj_get(d2.root(), "errno"));
+        // Also test two DIFFERENT logged-in guest users posting the same short comment (without nick/mail in body)
+        auto rG1 = srv.sendJson("POST", "/api/comment", R"({"comment":"Nice!","url":"/issue/4044-auth"})",
+                                {{"Authorization", "Bearer " + guestATok}});
+        auto rG2 = srv.sendJson("POST", "/api/comment", R"({"comment":"Nice!","url":"/issue/4044-auth"})",
+                                {{"Authorization", "Bearer " + guestBTok}});
+        int64_t errG2 = *json::asInt(yyjson_obj_get(json::ReadDoc::parse(rG2.body).root(), "errno"));
+        EXPECT_TRUE(
+            err2 == 0 && errG2 == 0,
+            "Anonymous collision errno=" + std::to_string(err2) + " (" + r2.body + "); "
+            "Different logged-in users (GuestA vs GuestB) collision errno=" + std::to_string(errG2) + " (" + rG2.body + ")"
+        );
+    });
+
+    // #4091 [closed] https://github.com/walinejs/waline/issues/4091
+    // [Bug]: 1.43.9 time sorting error (unpinned sticky NULL/0/"" mixing breaks chronological order)
+    runIssue("#4091", "closed", "1.43.9 time sorting error (sticky NULL/0/empty-string breaks order)", [&] {
+        // Import comments mixing sticky=NULL, sticky=0, sticky=1, and legacy exported sticky="" / "0"
+        auto imp = [&](const std::string& rowJson) -> std::string {
+            auto r = runtime::HttpClient::postJson(
+                srv.base + "/api/db?table=Comment", rowJson,
+                {{"Authorization", "Bearer " + adminTok}}
+            );
+            EXPECT_TRUE(r.status == 200, "Import failed: " + r.body);
+            auto d = json::ReadDoc::parse(r.body);
+            return std::string(*json::asString(yyjson_obj_get(yyjson_obj_get(d.root(), "data"), "objectId")));
+        };
+        std::string idNullOld = imp(R"({"url":"/issue/4091","nick":"A","comment":"c1-null-old","status":"approved","sticky":null,"insertedAt":"2026-01-01T00:00:00.000Z"})");
+        std::string idZeroMid = imp(R"({"url":"/issue/4091","nick":"B","comment":"c2-zero-mid","status":"approved","sticky":0,"insertedAt":"2026-01-02T00:00:00.000Z"})");
+        std::string idPinned  = imp(R"({"url":"/issue/4091","nick":"C","comment":"c3-pinned","status":"approved","sticky":1,"insertedAt":"2026-01-01T12:00:00.000Z"})");
+        std::string idStrEmpty = imp(R"({"url":"/issue/4091","nick":"D","comment":"c4-empty-sticky-oldest","status":"approved","sticky":"","insertedAt":"2025-12-31T00:00:00.000Z"})");
+
+        auto r = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F4091&sortBy=insertedAt_desc");
+        EXPECT_TRUE(r.status == 200, "GET failed");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(doc.root(), "data"), "data");
+        EXPECT_TRUE(yyjson_arr_size(arr) == 4, "Expected 4 comments");
+        std::string firstId(*json::asString(yyjson_obj_get(yyjson_arr_get(arr, 0), "objectId")));
+        std::string secondId(*json::asString(yyjson_obj_get(yyjson_arr_get(arr, 1), "objectId")));
+        std::string thirdId(*json::asString(yyjson_obj_get(yyjson_arr_get(arr, 2), "objectId")));
+        std::string fourthId(*json::asString(yyjson_obj_get(yyjson_arr_get(arr, 3), "objectId")));
+        EXPECT_TRUE(
+            firstId == idPinned && secondId == idZeroMid && thirdId == idNullOld && fourthId == idStrEmpty,
+            "Expected order [pinned=" + idPinned + ", zeroMid=" + idZeroMid + ", nullOld=" + idNullOld + ", emptySticky=" + idStrEmpty +
+            "], got [" + firstId + ", " + secondId + ", " + thirdId + ", " + fourthId +
+            "] (SQLite TEXT sticky='' sorts ABOVE INTEGER sticky=1 in COALESCE(sticky,0) DESC!)"
+        );
+    });
+
+    // #3976 [closed] https://github.com/walinejs/waline/issues/3976
+    // [Bug]: Liking a comment returns 500 "Input data should be a String" (1.43.x, PostgreSQL)
+    runIssue("#3976", "closed", "Liking a comment returns 500 or loses comment text", [&] {
+        auto rPost = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"**Keep my text**","url":"/issue/3976","nick":"Anon","mail":"a@b.com"})"
+        );
+        auto dp = json::ReadDoc::parse(rPost.body);
+        std::string cid(*json::asString(yyjson_obj_get(yyjson_obj_get(dp.root(), "data"), "objectId")));
+
+        auto rLike = srv.sendJson("PUT", "/api/comment/" + cid, R"({"like":true})");
+        EXPECT_TRUE(rLike.status == 200, "Expected 200, got " + std::to_string(rLike.status) + " body=" + rLike.body);
+        auto dl = json::ReadDoc::parse(rLike.body);
+        yyjson_val* d = yyjson_obj_get(dl.root(), "data");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d, "like")) == 1, "Expected like=1");
+        std::string html(*json::asString(yyjson_obj_get(d, "comment")));
+        EXPECT_TRUE(html.find("<strong>Keep my text</strong>") != std::string::npos, "Comment text lost: " + html);
+    });
+
+    // #3969 [closed] https://github.com/walinejs/waline/issues/3969
+    // [Bug]: Batch comment counts break for comma-separated URLs since @waline/vercel 1.43.0
+    runIssue("#3969", "closed", "Batch comment counts break for comma-separated URLs", [&] {
+        runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"one","url":"/issue/3969-a","nick":"U","mail":"u@x.com"})"
+        );
+        runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"two","url":"/issue/3969-a","nick":"U2","mail":"u2@x.com"})"
+        );
+        auto r = runtime::HttpClient::get(srv.base + "/api/comment?type=count&url=%2Fissue%2F3969-a,%2Fissue%2F3969-b,%2Fissue%2F3969-a");
+        EXPECT_TRUE(r.status == 200, "GET failed");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(doc.root(), "data");
+        EXPECT_TRUE(yyjson_is_arr(arr) && yyjson_arr_size(arr) == 3, "Expected array of 3 counts, got: " + r.body);
+        EXPECT_TRUE(*json::asInt(yyjson_arr_get(arr, 0)) == 2 &&
+                    *json::asInt(yyjson_arr_get(arr, 1)) == 0 &&
+                    *json::asInt(yyjson_arr_get(arr, 2)) == 2,
+                    "Expected [2,0,2], got: " + r.body);
+    });
+
+    // #3921 [closed] https://github.com/walinejs/waline/issues/3921
+    // [Bug]: "Hottest" comment sorting has no effect when the storage is PostgreSQL (NULL like values)
+    runIssue("#3921", "closed", "\"Hottest\" (like_desc) comment sorting with NULL/0 likes", [&] {
+        // Import one comment with NULL like (newer) and one with like=5 (older)
+        auto imp = [&](const std::string& rowJson) -> std::string {
+            auto r = runtime::HttpClient::postJson(
+                srv.base + "/api/db?table=Comment", rowJson,
+                {{"Authorization", "Bearer " + adminTok}}
+            );
+            auto d = json::ReadDoc::parse(r.body);
+            return std::string(*json::asString(yyjson_obj_get(yyjson_obj_get(d.root(), "data"), "objectId")));
+        };
+        std::string hotId = imp(R"({"url":"/issue/3921","nick":"Hot","comment":"hot","status":"approved","like":5,"insertedAt":"2026-01-01T00:00:00.000Z"})");
+        std::string nullId = imp(R"({"url":"/issue/3921","nick":"Cold","comment":"cold","status":"approved","like":null,"insertedAt":"2026-01-02T00:00:00.000Z"})");
+
+        auto r = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F3921&sortBy=like_desc");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(doc.root(), "data"), "data");
+        EXPECT_TRUE(yyjson_arr_size(arr) == 2, "Expected 2 items");
+        std::string firstId(*json::asString(yyjson_obj_get(yyjson_arr_get(arr, 0), "objectId")));
+        EXPECT_TRUE(firstId == hotId, "Expected hot comment " + hotId + " first, got " + firstId + " (nullId=" + nullId + ")");
+    });
+
+    // #2619 [closed] https://github.com/walinejs/waline/issues/2619
+    // [Bug]: Cannot like other comment when logged in
+    runIssue("#2619", "closed", "Cannot like another user's comment when logged in", [&] {
+        auto rA = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Guest A post","url":"/issue/2619"})",
+            {{"Authorization", "Bearer " + guestATok}}
+        );
+        std::string cid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rA.body).root(), "data"), "objectId")));
+
+        // Guest B (logged in, NOT owner, NOT admin) likes Guest A's comment
+        auto rLike = srv.sendJson("PUT", "/api/comment/" + cid, R"({"like":true})",
+                                  {{"Authorization", "Bearer " + guestBTok}});
+        EXPECT_TRUE(rLike.status == 200, "Logged-in Guest B got " + std::to_string(rLike.status) + " liking Guest A's comment: " + rLike.body);
+
+        // Guest B trying to edit Guest A's comment text must still be forbidden (403)
+        auto rEdit = srv.sendJson("PUT", "/api/comment/" + cid, R"({"comment":"hijacked","like":true})",
+                                  {{"Authorization", "Bearer " + guestBTok}});
+        EXPECT_TRUE(rEdit.status == 403, "Expected 403 when non-owner edits text, got " + std::to_string(rEdit.status));
+    });
+
+    // #2518 [closed] https://github.com/walinejs/waline/issues/2518
+    // [Bug]: Cannot read properties of undefined (reading 'nick') when reply pid is missing/orphaned
+    runIssue("#2518", "closed", "Cannot read properties of undefined (reading 'nick') on orphaned reply pid", [&] {
+        auto rRoot = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Root 2518","url":"/issue/2518","nick":"Root","mail":"r@x.com"})"
+        );
+        std::string rid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rRoot.body).root(), "data"), "objectId")));
+
+        // Reply pointing to valid rid but non-existent pid="999999"
+        runtime::HttpClient::postJson(
+            srv.base + "/api/db?table=Comment",
+            "{\"url\":\"/issue/2518\",\"nick\":\"Child\",\"comment\":\"orphan reply\",\"status\":\"approved\",\"rid\":\"" + rid + "\",\"pid\":\"999999\"}",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F2518");
+        EXPECT_TRUE(rList.status == 200, "Expected 200 without crash, got " + std::to_string(rList.status) + " body=" + rList.body);
+        auto doc = json::ReadDoc::parse(rList.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(doc.root(), "errno")) == 0, "Expected errno=0");
+    });
+
+    // #2502 [closed] https://github.com/walinejs/waline/issues/2502
+    // [Bug]: Commenting without email causes TypeError (mail undefined)
+    runIssue("#2502", "closed", "Posting comment and reply without email field causes error", [&] {
+        auto r1 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"No mail root","url":"/issue/2502","nick":"NoMail1"})"
+        );
+        EXPECT_TRUE(r1.status == 200, "Root post without mail failed: " + r1.body);
+        auto d1 = json::ReadDoc::parse(r1.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d1.root(), "errno")) == 0, "Root errno != 0: " + r1.body);
+        std::string pid(*json::asString(yyjson_obj_get(yyjson_obj_get(d1.root(), "data"), "objectId")));
+
+        auto r2 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            "{\"comment\":\"No mail reply\",\"url\":\"/issue/2502\",\"nick\":\"NoMail2\",\"pid\":\"" + pid + "\",\"rid\":\"" + pid + "\"}"
+        );
+        EXPECT_TRUE(r2.status == 200, "Reply without mail failed: " + r2.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(r2.body).root(), "errno")) == 0, "Reply errno != 0");
+    });
+
+    // #1959 [closed] https://github.com/walinejs/waline/issues/1959
+    // [Bug]: Reply comment missing @mention (deprecated) / reply_user (modern)
+    runIssue("#1959", "closed", "Replying to a comment missing @mention / reply_user", [&] {
+        auto r1 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Hello","url":"/issue/1959","nick":"Alice","mail":"a@x.com"})"
+        );
+        std::string rid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
+
+        // Modern reply -> reply_user populated
+        auto rMod = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            "{\"comment\":\"Hi Alice\",\"url\":\"/issue/1959\",\"nick\":\"Bob\",\"pid\":\"" + rid + "\",\"rid\":\"" + rid + "\"}"
+        );
+        EXPECT_TRUE(rMod.status == 200, "Modern reply failed");
+
+        // Deprecated /comment reply -> prepends [@Alice](#rid):
+        auto rDep = runtime::HttpClient::postJson(
+            srv.base + "/comment",
+            "{\"comment\":\"Old client reply\",\"url\":\"/issue/1959\",\"nick\":\"Carl\",\"at\":\"Alice\",\"pid\":\"" + rid + "\",\"rid\":\"" + rid + "\"}"
+        );
+        EXPECT_TRUE(rDep.status == 200, "Deprecated reply failed");
+        auto depHtml = std::string(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rDep.body).root(), "data"), "comment")));
+        EXPECT_TRUE(depHtml.find("@Alice") != std::string::npos && depHtml.find("#" + rid) != std::string::npos,
+                    "Deprecated reply missing [@Alice](#" + rid + "): " + depHtml);
+
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1959");
+        yyjson_val* root0 = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        yyjson_val* child0 = yyjson_arr_get_first(yyjson_obj_get(root0, "children"));
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(child0, "reply_user"), "nick")) == "Alice",
+                    "Modern reply missing reply_user.nick=Alice");
+    });
+
+    // #1898 [closed] https://github.com/walinejs/waline/issues/1898
+    // [Bug]: Pinning failed (pinned comment doesn't appear at top)
+    runIssue("#1898", "closed", "Pinning (sticky) comment fails to place it at the top", [&] {
+        auto r1 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Old comment to pin","url":"/issue/1898","nick":"Old"})"
+        );
+        std::string oldId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Newer unpinned comment","url":"/issue/1898","nick":"New"})"
+        );
+        auto rPin = srv.sendJson("PUT", "/api/comment/" + oldId, R"({"sticky":1})",
+                                 {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(rPin.status == 200, "Pin PUT failed");
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1898&sortBy=insertedAt_desc");
+        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(first, "objectId")) == oldId, "Pinned comment is not first");
+        EXPECT_TRUE(yyjson_is_bool(yyjson_obj_get(first, "sticky")) && yyjson_get_bool(yyjson_obj_get(first, "sticky")),
+                    "sticky field is not boolean true");
+    });
+
+    // #1493 [closed] https://github.com/walinejs/waline/issues/1493
+    // [Bug]: Cannot unpin sticky comment (boolean/int/null/empty-string sticky handling)
+    runIssue("#1493", "closed", "Cannot unpin sticky comment (sticky=0/false/null/empty-string)", [&] {
+        auto r1 = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Sticky toggle","url":"/issue/1493","nick":"Admin"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        std::string cid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
+
+        // Pin with sticky: 1
+        auto rPin = srv.sendJson("PUT", "/api/comment/" + cid, R"({"sticky":1})", {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rPin.body).root(), "data"), "sticky")), "Pin failed");
+
+        // Unpin with sticky: 0 (admin UI payload)
+        auto rUn0 = srv.sendJson("PUT", "/api/comment/" + cid, R"({"sticky":0})", {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(!yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rUn0.body).root(), "data"), "sticky")),
+                    "Unpin with sticky=0 failed");
+
+        // Re-pin and test unpinning with sticky: false
+        srv.sendJson("PUT", "/api/comment/" + cid, R"({"sticky":true})", {{"Authorization", "Bearer " + adminTok}});
+        auto rUnFalse = srv.sendJson("PUT", "/api/comment/" + cid, R"({"sticky":false})", {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(!yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rUnFalse.body).root(), "data"), "sticky")),
+                    "Unpin with sticky=false failed");
+
+        // Re-pin and test unpinning with sticky: null or sticky: "" (falsy form/JSON payloads)
+        srv.sendJson("PUT", "/api/comment/" + cid, R"({"sticky":true})", {{"Authorization", "Bearer " + adminTok}});
+        auto rUnEmpty = srv.sendJson("PUT", "/api/comment/" + cid, R"({"sticky":""})", {{"Authorization", "Bearer " + adminTok}});
+        bool stickyAfterEmpty = yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rUnEmpty.body).root(), "data"), "sticky"));
+        EXPECT_TRUE(!stickyAfterEmpty, "Expected sticky=\"\" to unpin (false), but comment remained sticky=true!");
+    });
+
+    // #1579 [closed] https://github.com/walinejs/waline/issues/1579
+    // [Bug]: Anyone can post using admin email without moderation (COMMENT_AUDIT bypass)
+    runIssue("#1579", "closed", "Anonymous visitor spoofing admin email bypasses COMMENT_AUDIT", [&] {
+        Config auditCfg;
+        auditCfg.disableOAuthDiscovery = true;
+        auditCfg.audit = true;
+        auditCfg.authorEmail = "blogger@site.com";
+        TestServer auditSrv(auditCfg);
+        auditSrv.registerAndLogin("blogger@site.com", "Secret123", "Blogger");
+
+        // Unauthenticated attacker submits admin's / AUTHOR_EMAIL
+        auto r = runtime::HttpClient::postJson(
+            auditSrv.base + "/api/comment",
+            R"({"comment":"Spoofed admin comment","url":"/issue/1579","nick":"Blogger","mail":"blogger@site.com"})"
+        );
+        EXPECT_TRUE(r.status == 200, "POST failed");
+        std::string status(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data"), "status")));
+        EXPECT_TRUE(status == "waiting", "Expected status='waiting' for unauthenticated admin-email spoof, got: " + status);
+    });
+
+    // #1425 [closed] https://github.com/walinejs/waline/issues/1425
+    // [Bug]: Comment default sorting broken (insertedAt_desc returning ASC)
+    runIssue("#1425", "closed", "Default comment sorting (insertedAt_desc) vs insertedAt_asc", [&] {
+        auto r1 = runtime::HttpClient::postJson(srv.base + "/api/comment", R"({"comment":"First","url":"/issue/1425","nick":"U1"})");
+        std::string id1(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        auto r2 = runtime::HttpClient::postJson(srv.base + "/api/comment", R"({"comment":"Second","url":"/issue/1425","nick":"U2"})");
+        std::string id2(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r2.body).root(), "data"), "objectId")));
+
+        auto rDesc = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1425");
+        yyjson_val* arrD = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rDesc.body).root(), "data"), "data");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_arr_get(arrD, 0), "objectId")) == id2, "Default sort not newest-first");
+
+        auto rAsc = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1425&sortBy=insertedAt_asc");
+        yyjson_val* arrA = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rAsc.body).root(), "data"), "data");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_arr_get(arrA, 0), "objectId")) == id1, "insertedAt_asc not oldest-first");
+    });
+
+    // #1097 [closed] https://github.com/walinejs/waline/issues/1097
+    // Deleting parent comment leaves child comments orphaned and skews total count
+    runIssue("#1097", "closed", "Deleting parent comment leaves child comments orphaned in count", [&] {
+        auto r1 = runtime::HttpClient::postJson(srv.base + "/api/comment", R"({"comment":"Parent","url":"/issue/1097","nick":"P"})");
+        std::string rootId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
+        runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            "{\"comment\":\"Child\",\"url\":\"/issue/1097\",\"nick\":\"C\",\"pid\":\"" + rootId + "\",\"rid\":\"" + rootId + "\"}"
+        );
+        auto rDel = srv.sendJson("DELETE", "/api/comment/" + rootId, "", {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(rDel.status == 200, "DELETE failed");
+
+        auto rCnt = runtime::HttpClient::get(srv.base + "/api/comment?type=count&url=%2Fissue%2F1097");
+        int64_t cnt = *json::asInt(yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rCnt.body).root(), "data")));
+        EXPECT_TRUE(cnt == 0, "Expected count=0 after deleting parent, got " + std::to_string(cnt));
+    });
+
+    // #587 [closed] https://github.com/walinejs/waline/issues/587
+    // [BUG] RecentComments (?type=recent) leaks user IP address (and mail/raw ua)
+    runIssue("#587", "closed", "RecentComments (type=recent) leaks user IP, mail, or raw UA", [&] {
+        runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Privacy check","url":"/issue/587","nick":"Priv","mail":"secret@priv.com"})",
+            {{"X-Forwarded-For", "203.0.113.77"}, {"User-Agent", "Mozilla/5.0 CustomSecretUA/1.0"}}
+        );
+        auto r = runtime::HttpClient::get(srv.base + "/api/comment?type=recent&count=5");
+        EXPECT_TRUE(r.status == 200, "GET recent failed");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(doc.root(), "data");
+        EXPECT_TRUE(yyjson_arr_size(arr) >= 1, "Expected recent comments");
+        yyjson_val* item = yyjson_arr_get_first(arr);
+        EXPECT_TRUE(yyjson_obj_get(item, "ip") == nullptr, "Leaked 'ip' field in public type=recent!");
+        EXPECT_TRUE(yyjson_obj_get(item, "mail") == nullptr, "Leaked 'mail' field in public type=recent!");
+        EXPECT_TRUE(yyjson_obj_get(item, "ua") == nullptr, "Leaked raw 'ua' field in public type=recent!");
+    });
+
+    // #433 [closed] https://github.com/walinejs/waline/issues/433
+    // [BUG] Recent comments count parameter ignored
+    runIssue("#433", "closed", "Recent comments ?type=recent&count=N ignores count limit", [&] {
+        for (int i = 0; i < 4; ++i) {
+            runtime::HttpClient::postJson(
+                srv.base + "/api/comment",
+                "{\"comment\":\"Recent " + std::to_string(i) + "\",\"url\":\"/issue/433\",\"nick\":\"R" + std::to_string(i) + "\"}"
+            );
+        }
+        auto r = runtime::HttpClient::get(srv.base + "/api/comment?type=recent&count=2");
+        yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        EXPECT_TRUE(yyjson_arr_size(arr) == 2, "Expected strictly 2 recent comments, got " + std::to_string(yyjson_arr_size(arr)));
+    });
+
+    // #165 [closed] https://github.com/walinejs/waline/issues/165
+    // [BUG] Comment timestamp overwritten by approval time when admin approves waiting comment
+    runIssue("#165", "closed", "Approving a waiting comment overwrites its original insertedAt time", [&] {
+        auto rImp = runtime::HttpClient::postJson(
+            srv.base + "/api/db?table=Comment",
+            R"({"url":"/issue/165","nick":"Waiter","comment":"wait me","status":"waiting","insertedAt":"2021-03-09T10:00:00.000Z"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        std::string cid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rImp.body).root(), "data"), "objectId")));
+
+        auto rApp = srv.sendJson("PUT", "/api/comment/" + cid, R"({"status":"approved"})",
+                                 {{"Authorization", "Bearer " + adminTok}});
+        int64_t ts = *json::asInt(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rApp.body).root(), "data"), "time"));
+        int64_t expectedTs = util::parseTimestampMs("2021-03-09T10:00:00.000Z");
+        EXPECT_TRUE(ts == expectedTs, "Expected original time=" + std::to_string(expectedTs) + ", got " + std::to_string(ts));
+    });
+
+    // #163 [closed] https://github.com/walinejs/waline/issues/163
+    // Reply comments sorted newest-first instead of oldest-first
+    runIssue("#163", "closed", "Replies under a root comment must be sorted oldest-first (ASC)", [&] {
+        auto rRoot = runtime::HttpClient::postJson(srv.base + "/api/comment", R"({"comment":"Thread","url":"/issue/163","nick":"R"})");
+        std::string rid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rRoot.body).root(), "data"), "objectId")));
+        auto c1 = runtime::HttpClient::postJson(srv.base + "/api/comment", "{\"comment\":\"Reply 1\",\"url\":\"/issue/163\",\"nick\":\"A\",\"pid\":\"" + rid + "\",\"rid\":\"" + rid + "\"}");
+        std::string id1(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(c1.body).root(), "data"), "objectId")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        auto c2 = runtime::HttpClient::postJson(srv.base + "/api/comment", "{\"comment\":\"Reply 2\",\"url\":\"/issue/163\",\"nick\":\"B\",\"pid\":\"" + rid + "\",\"rid\":\"" + rid + "\"}");
+        std::string id2(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(c2.body).root(), "data"), "objectId")));
+
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F163&sortBy=insertedAt_desc");
+        yyjson_val* kids = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data")), "children");
+        EXPECT_TRUE(yyjson_arr_size(kids) == 2, "Expected 2 replies");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_arr_get(kids, 0), "objectId")) == id1 &&
+                    *json::asString(yyjson_obj_get(yyjson_arr_get(kids, 1), "objectId")) == id2,
+                    "Replies were not ordered oldest-first!");
+    });
+
+    // #67 [closed] https://github.com/walinejs/waline/issues/67
+    // Legacy Valine comments with empty status field must still be visible
+    runIssue("#67", "closed", "Legacy comments with empty status field compatibility", [&] {
+        runtime::HttpClient::postJson(
+            srv.base + "/api/db?table=Comment",
+            R"({"url":"/issue/67","nick":"ValineOld","comment":"legacy","status":""})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        auto r = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F67");
+        yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d, "count")) == 1, "Legacy empty-status comment was hidden!");
+    });
+
+    // #2163 [closed] https://github.com/walinejs/waline/issues/2163
+    // [Bug]: Editing another user's comment as admin must not overwrite commenter's nick/avatar/link
+    runIssue("#2163", "closed", "Admin editing another user's comment must preserve original author metadata", [&] {
+        auto rPost = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Typo text","url":"/issue/2163","nick":"OriginalUser","mail":"orig@user.com","link":"https://orig.dev"})"
+        );
+        std::string cid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rPost.body).root(), "data"), "objectId")));
+
+        auto rEdit = srv.sendJson("PUT", "/api/comment/" + cid, R"({"comment":"Fixed text"})",
+                                  {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(rEdit.status == 200, "Admin edit failed");
+        yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(rEdit.body).root(), "data");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(d, "nick")) == "OriginalUser", "nick overwritten!");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(d, "link")) == "https://orig.dev", "link overwritten!");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(d, "mail")) == "orig@user.com", "mail overwritten!");
+    });
+
+    // ========================================================================
+    // CATEGORY 2: MARKDOWN RENDERING, EMOJI, MATH & XSS
+    // ========================================================================
+
+    // #4189 [closed] https://github.com/walinejs/waline/issues/4189
+    // [Bug]: Waline emoji renders as escaped text on Cloudflare Workers
+    runIssue("#4189", "closed", "Waline client emoji <img class=\"wl-emoji\"> renders as escaped text", [&] {
+        // @waline/client v1/v2/v3 submits custom/official emoji packs as <img class="wl-emoji" src="//..." alt="...">
+        std::string payload = R"({"comment":"Nice <img class=\"wl-emoji\" src=\"//unpkg.com/@waline/emojis@1.1.0/weibo/weibo_laugh.png\" alt=\"weibo_laugh\"> <script>alert(1)</script>","url":"/issue/4189","nick":"EmojiUser"})";
+        auto r = runtime::HttpClient::postJson(srv.base + "/api/comment", payload);
+        EXPECT_TRUE(r.status == 200, "POST failed: " + r.body);
+        std::string html(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data"), "comment")));
+        EXPECT_TRUE(html.find("<script>") == std::string::npos, "XSS script tag leaked!");
+        EXPECT_TRUE(
+            html.find("<img") != std::string::npos && html.find("wl-emoji") != std::string::npos &&
+            html.find("&lt;img") == std::string::npos,
+            "Expected Waline emoji to render as sanitized <img> tag (as in @waline/vercel), "
+            "but got escaped HTML: " + html
+        );
+    });
+
+    // #249 [closed] https://github.com/walinejs/waline/issues/249
+    // Display math block $$...$$ followed by text produces malformed HTML (<p><div>...</div>...</p>)
+    runIssue("#249", "closed", "Display math block $$...$$ followed by text emits invalid <p><div> nesting", [&] {
+        MarkdownRenderer md;
+        std::string html = md.render("$$1024 \\times 1024 \\div 64 = 16,384$$\nbbbbb");
+        // In HTML5, <div> inside <p> auto-closes <p>, leaving an unmatched trailing </p> (exact bug in #249)
+        bool hasDivInsideP = (html.find("<p><div") != std::string::npos);
+        EXPECT_TRUE(
+            !hasDivInsideP,
+            "Display math rendered <div class=\"wl-tex\"> directly inside <p> (invalid HTML5 causing orphan </p>): " + html
+        );
+    });
+
+    // #1649 [closed] https://github.com/walinejs/waline/issues/1649
+    // [Bug]: Replying starting with fenced code block ``` breaks Markdown code block
+    runIssue("#1649", "closed", "Replying starting with ``` fenced code block breaks Markdown parsing", [&] {
+        auto rRoot = runtime::HttpClient::postJson(srv.base + "/api/comment", R"({"comment":"Ask","url":"/issue/1649","nick":"Alice"})");
+        std::string rid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rRoot.body).root(), "data"), "objectId")));
+
+        // Modern /api/comment should render proper <pre><code class="language-js">
+        auto rMod = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            "{\"comment\":\"```js\\nconsole.log(1)\\n```\",\"url\":\"/issue/1649\",\"nick\":\"Bob\",\"pid\":\"" + rid + "\",\"rid\":\"" + rid + "\"}"
+        );
+        std::string html(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rMod.body).root(), "data"), "comment")));
+        EXPECT_TRUE(html.find("<pre><code class=\"language-js\">") != std::string::npos,
+                    "Modern reply code block failed: " + html);
+
+        // Deprecated /comment with `at` prepends `[@Alice](#id): ` before ``` without newline -> breaks fenced block!
+        auto rDep = runtime::HttpClient::postJson(
+            srv.base + "/comment",
+            "{\"comment\":\"```js\\nconsole.log(2)\\n```\",\"url\":\"/issue/1649\",\"nick\":\"Carl\",\"at\":\"Alice\",\"pid\":\"" + rid + "\",\"rid\":\"" + rid + "\"}"
+        );
+        std::string depHtml(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rDep.body).root(), "data"), "comment")));
+        // Note: modern /api/comment fixed #1649 by using reply_user instead of prepending [@at](#pid):
+        // Verify deprecated /comment still parses safely (and check whether fenced code block is intact)
+        EXPECT_TRUE(depHtml.find("<pre><code class=\"language-js\">") != std::string::npos,
+                    "Deprecated /comment reply with at+pid broke fenced code block (rendered inline <code> instead of <pre><code class=\"language-js\">): " + depHtml);
+    });
+
+    // #3645 [closed] https://github.com/walinejs/waline/issues/3645
+    // [Bug]: \frac in comments stored as control char 0x0C and breaks loading
+    runIssue("#3645", "closed", "Backslashes like \\frac, \\theta, \\nabla preserved verbatim without control-char corruption", [&] {
+        auto rPost = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"test $\\frac{1}{2} + \\theta + \\nabla$","url":"/issue/3645","nick":"Math","mail":"m@x.com"})"
+        );
+        EXPECT_TRUE(rPost.status == 200, "POST failed");
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F3645",
+                                              {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(rList.status == 200, "GET failed");
+        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        std::string orig(*json::asString(yyjson_obj_get(first, "orig")));
+        EXPECT_TRUE(orig.find("\\frac{1}{2}") != std::string::npos && orig.find('\x0C') == std::string::npos,
+                    "\\frac was corrupted: " + orig);
+    });
+
+    // ========================================================================
+    // CATEGORY 3: ARTICLE COUNTERS & REACTIONS
+    // ========================================================================
+
+    // #3247 [closed] https://github.com/walinejs/waline/issues/3247
+    // [Bug]: Misbehavior when visiting a page for the first time (POST /api/article returns [1] instead of [{"time":1}])
+    runIssue("#3247", "closed", "POST /api/article on first visit returns [{\"time\":1}] (not [1])", [&] {
+        auto r = runtime::HttpClient::postJson(
+            srv.base + "/api/article",
+            R"({"path":"/issue/3247-brand-new","type":"time","action":"inc"})"
+        );
+        EXPECT_TRUE(r.status == 200, "POST failed");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(doc.root(), "data");
+        EXPECT_TRUE(yyjson_is_arr(arr) && yyjson_arr_size(arr) == 1, "Expected array of 1: " + r.body);
+        yyjson_val* first = yyjson_arr_get_first(arr);
+        EXPECT_TRUE(yyjson_is_obj(first) && *json::asInt(yyjson_obj_get(first, "time")) == 1,
+                    "Expected [{\"time\":1}], got: " + r.body);
+    });
+
+    // #2547 [closed] https://github.com/walinejs/waline/issues/2547
+    // [Bug]: GET /api/article?path=p1,p2,p1,p3,p2 collapses duplicate paths instead of returning 5 entries
+    runIssue("#2547", "closed", "GET /api/article preserves duplicate paths and exact input order", [&] {
+        runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/2547/p1","type":"time","action":"inc"})");
+        runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/2547/p2","type":"time","action":"inc"})");
+        runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/2547/p2","type":"time","action":"inc"})");
+
+        auto r = runtime::HttpClient::get(
+            srv.base + "/api/article?path=%2F2547%2Fp1,%2F2547%2Fp2,%2F2547%2Fp1,%2F2547%2Fp3,%2F2547%2Fp2&type=time"
+        );
+        yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        EXPECT_TRUE(yyjson_arr_size(arr) == 5, "Expected 5 entries, got " + std::to_string(yyjson_arr_size(arr)));
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 0), "time")) == 1 &&
+                    *json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 1), "time")) == 2 &&
+                    *json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 2), "time")) == 1 &&
+                    *json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 3), "time")) == 0 &&
+                    *json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 4), "time")) == 2,
+                    "Unexpected values: " + r.body);
+    });
+
+    // #2466 [closed] https://github.com/walinejs/waline/issues/2466
+    // [Bug]: ArticleReaction.vue Cannot read properties of undefined (reading 'reaction0') on unvisited pages
+    runIssue("#2466", "closed", "GET /api/article for multiple unvisited pages returns full zeroed reaction objects", [&] {
+        auto r = runtime::HttpClient::get(
+            srv.base + "/api/article?path=%2F2466%2Fa,%2F2466%2Fb&type=reaction0,reaction1"
+        );
+        yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        EXPECT_TRUE(yyjson_is_arr(arr) && yyjson_arr_size(arr) == 2, "Expected array of 2 objects: " + r.body);
+        for (std::size_t i = 0; i < 2; ++i) {
+            yyjson_val* obj = yyjson_arr_get(arr, i);
+            EXPECT_TRUE(yyjson_is_obj(obj) &&
+                        *json::asInt(yyjson_obj_get(obj, "reaction0")) == 0 &&
+                        *json::asInt(yyjson_obj_get(obj, "reaction1")) == 0,
+                        "Missing reaction0/reaction1 in item " + std::to_string(i) + ": " + r.body);
+        }
+    });
+
+    // #1915 [closed] https://github.com/walinejs/waline/issues/1915
+    // [Bug]: Deprecated /article API wrapped in {errno, errmsg, data} instead of raw scalar
+    runIssue("#1915", "closed", "Deprecated /article API returns raw scalar (unwrapped) with Deprecation header", [&] {
+        auto rPost = runtime::HttpClient::postJson(srv.base + "/article", R"({"path":"/issue/1915","type":"time","action":"inc"})");
+        EXPECT_TRUE(rPost.status == 200 && rPost.body == "1", "Expected raw '1', got: " + rPost.body);
+        EXPECT_TRUE(getRespHeader(rPost, "Deprecation") == "true", "Missing Deprecation header");
+
+        auto rGet = runtime::HttpClient::get(srv.base + "/article?path=%2Fissue%2F1915&type=time");
+        EXPECT_TRUE(rGet.status == 200 && rGet.body == "1", "Expected raw '1', got: " + rGet.body);
+    });
+
+    // #1680 [closed] https://github.com/walinejs/waline/issues/1680
+    // Reaction decrement must floor at 0 and never go negative
+    runIssue("#1680", "closed", "Article reaction desc floors at 0 and never underflows negative", [&] {
+        // desc on non-existent path -> [0]
+        auto rNone = runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/issue/1680-none","type":"reaction0","action":"desc"})");
+        EXPECT_TRUE(rNone.body.find("[0]") != std::string::npos, "Expected [0] for missing desc, got: " + rNone.body);
+
+        // inc once -> 1, desc twice -> 0, 0 (never -1)
+        runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/issue/1680","type":"reaction0","action":"inc"})");
+        auto rD1 = runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/issue/1680","type":"reaction0","action":"desc"})");
+        auto rD2 = runtime::HttpClient::postJson(srv.base + "/api/article", R"({"path":"/issue/1680","type":"reaction0","action":"desc"})");
+        int64_t v1 = *json::asInt(yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rD1.body).root(), "data")), "reaction0"));
+        int64_t v2 = *json::asInt(yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rD2.body).root(), "data")), "reaction0"));
+        EXPECT_TRUE(v1 == 0 && v2 == 0, "Reaction underflowed: v1=" + std::to_string(v1) + ", v2=" + std::to_string(v2));
+    });
+
+    // ========================================================================
+    // CATEGORY 4: AUTH, USERS, OAUTH & PUBLISHED SECURITY ADVISORIES
+    // ========================================================================
+
+    // #474 [closed] https://github.com/walinejs/waline/issues/474 (+ PR #3999 banned protection)
+    // [BUG] Re-registering existing email overwrote admin password/type (or banned account)
+    runIssue("#474", "closed", "Re-registering existing admin or banned email must fail with USER_EXIST", [&] {
+        // Attempt to re-register admin@test.com
+        auto rDupAdmin = runtime::HttpClient::postJson(
+            srv.base + "/api/user",
+            R"({"email":"admin@test.com","password":"HackedPassword","display_name":"Hacker"})"
+        );
+        auto d1 = json::ReadDoc::parse(rDupAdmin.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d1.root(), "errno")) != 0, "Re-registering admin succeeded!");
+
+        // Verify original admin password still works and role is still administrator
+        auto rLogin = runtime::HttpClient::postJson(
+            srv.base + "/api/token",
+            R"({"email":"admin@test.com","password":"AdminPass123"})"
+        );
+        auto dLogin = json::ReadDoc::parse(rLogin.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(dLogin.root(), "errno")) == 0 &&
+                    *json::asString(yyjson_obj_get(yyjson_obj_get(dLogin.root(), "data"), "type")) == "administrator",
+                    "Admin account was corrupted!");
+
+        // Also ban a user and ensure re-registration cannot overwrite banned account (#3999)
+        std::string bannedId;
+        srv.registerAndLogin("banme@test.com", "Pass123", "BanMe", &bannedId);
+        srv.sendJson("DELETE", "/api/user/" + bannedId, "", {{"Authorization", "Bearer " + adminTok}});
+        auto rReRegBan = runtime::HttpClient::postJson(
+            srv.base + "/api/user",
+            R"({"email":"banme@test.com","password":"NewPass123"})"
+        );
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rReRegBan.body).root(), "errno")) != 0,
+                    "Re-registration overwrote a banned account!");
+    });
+
+    // #443 [closed] https://github.com/walinejs/waline/issues/443
+    // [BUG] Unverified users can still log in and post comments
+    runIssue("#443", "closed", "Unverified (verify:...) user must not be able to log in", [&] {
+        std::string pwHash = crypto::hashPassword("UnverifiedPass");
+        std::string futureMs = std::to_string(util::nowEpochMs() + 3600000LL);
+        runtime::HttpClient::postJson(
+            srv.base + "/api/db?table=Users",
+            "{\"email\":\"unverified@test.com\",\"display_name\":\"Unver\",\"password\":" + json::quoteString(pwHash) +
+            ",\"type\":\"verify:abcdef123456:" + futureMs + "\"}",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        auto rLogin = runtime::HttpClient::postJson(
+            srv.base + "/api/token",
+            R"({"email":"unverified@test.com","password":"UnverifiedPass"})"
+        );
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rLogin.body).root(), "errno")) != 0,
+                    "Unverified user was allowed to log in: " + rLogin.body);
+    });
+
+    // #1961 [closed] https://github.com/walinejs/waline/issues/1961 & #586 https://github.com/walinejs/waline/issues/586
+    // [Bug]: Email format validation rejects '+' (my+blog@gmail.com) and '-' (a-b@sub-domain.com)
+    runIssue("#1961/#586", "closed", "Email validation accepts '+' subaddressing and '-' hyphens", [&] {
+        auto r1 = runtime::HttpClient::postJson(
+            srv.base + "/api/user",
+            R"({"email":"my+blog@gmail.com","password":"Pass123","display_name":"PlusUser"})"
+        );
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "errno")) == 0,
+                    "Rejected my+blog@gmail.com: " + r1.body);
+        auto r2 = runtime::HttpClient::postJson(
+            srv.base + "/api/user",
+            R"({"email":"first-last@sub-domain.example.com","password":"Pass123","display_name":"DashUser"})"
+        );
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(r2.body).root(), "errno")) == 0,
+                    "Rejected hyphenated email: " + r2.body);
+    });
+
+    // #1637 [closed] https://github.com/walinejs/waline/issues/1637 (+ #113)
+    // [Bug]: Liking/commenting with malformed JWT header fails with 500 jwt malformed
+    runIssue("#1637", "closed", "Malformed Authorization Bearer JWT must not cause 500 on like/comment", [&] {
+        auto rPost = runtime::HttpClient::postJson(
+            srv.base + "/api/comment",
+            R"({"comment":"Bad JWT post","url":"/issue/1637","nick":"Anon"})",
+            {{"Authorization", "Bearer not.a.valid.jwt"}}
+        );
+        EXPECT_TRUE(rPost.status == 200, "POST with malformed JWT returned " + std::to_string(rPost.status) + ": " + rPost.body);
+        std::string cid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rPost.body).root(), "data"), "objectId")));
+
+        auto rLike = srv.sendJson("PUT", "/api/comment/" + cid, R"({"like":true})",
+                                  {{"Authorization", "Bearer malformed-garbage-token"}});
+        EXPECT_TRUE(rLike.status == 200, "PUT like with malformed JWT returned " + std::to_string(rLike.status) + ": " + rLike.body);
+    });
+
+    // #3814 [closed] https://github.com/walinejs/waline/issues/3814 & #185 https://github.com/walinejs/waline/issues/185
+    // [Bug]: Admin user list avatar generation + case-insensitive lowercase email Gravatar/Libravatar hash
+    runIssue("#3814/#185", "closed", "Admin GET /api/user generates valid lowercased-MD5 avatars", [&] {
+        srv.registerAndLogin("UpperCase@Example.COM", "Pass123", "UpperUser");
+        auto r = runtime::HttpClient::get(srv.base + "/api/user?page=1&pageSize=50",
+                                          {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(r.status == 200, "Admin GET /api/user failed: " + r.body);
+        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data"), "data");
+        std::string expectedHash = crypto::md5Hex("uppercase@example.com");
+        bool found = false;
+        std::size_t idx = 0, max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(arr, idx, max, item) {
+            if (*json::asString(yyjson_obj_get(item, "email")) == "UpperCase@Example.COM") {
+                std::string av(*json::asString(yyjson_obj_get(item, "avatar")));
+                EXPECT_TRUE(av.find(expectedHash) != std::string::npos,
+                            "Expected lowercase MD5 " + expectedHash + " in avatar, got: " + av);
+                found = true;
+            }
+        }
+        EXPECT_TRUE(found, "UpperCase@Example.COM not found in admin user list");
+    });
+
+    // #3426 [closed] https://github.com/walinejs/waline/issues/3426
+    // [Bug]: Updating own profile via PUT /api/user fails with invalid integer syntax "user"
+    runIssue("#3426", "closed", "PUT /api/user updates own profile without misparsing path segment as id", [&] {
+        auto r = srv.sendJson("PUT", "/api/user", R"({"display_name":"GuestAUpdated"})",
+                              {{"Authorization", "Bearer " + guestATok}});
+        EXPECT_TRUE(r.status == 200, "PUT /api/user returned " + std::to_string(r.status) + ": " + r.body);
+        auto d = json::ReadDoc::parse(r.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d.root(), "errno")) == 0 &&
+                    *json::asString(yyjson_obj_get(yyjson_obj_get(d.root(), "data"), "display_name")) == "GuestAUpdated",
+                    "Profile update failed: " + r.body);
+    });
+
+    // #3382 [closed] https://github.com/walinejs/waline/issues/3382
+    // JWT subject must be user objectId (not email) so session resolution works cleanly
+    runIssue("#3382", "closed", "JWT subject is user objectId (not email) and resolves session cleanly", [&] {
+        auto sub = crypto::jwtVerifyHs256(guestATok, baseCfg.jwtSecret);
+        EXPECT_TRUE(sub.has_value() && *sub == guestAId && sub->find('@') == std::string::npos,
+                    "JWT subject was not objectId: " + sub.value_or("<none>"));
+        auto r = runtime::HttpClient::get(srv.base + "/api/token", {{"Authorization", "Bearer " + guestATok}});
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data"), "objectId")) == guestAId,
+                    "GET /api/token failed to resolve objectId");
+    });
+
+    // GHSA-7xx5-2v3h-q3rv [closed] https://github.com/walinejs/waline/security/advisories/GHSA-7xx5-2v3h-q3rv (PR #3996)
+    // Self-registration mass assignment allows hijacking a future user's OAuth login
+    runIssue("GHSA-7xx5-2v3h-q3rv", "closed", "Registration/profile mass assignment of OAuth IDs & type blocked", [&] {
+        MockHttpServer mockOAuth;
+        Config oauthCfg;
+        oauthCfg.oauthUrl = mockOAuth.baseUrl();
+        oauthCfg.serverUrl = "https://waline.example.com";
+        TestServer oauthSrv(oauthCfg);
+        oauthSrv.registerAndLogin("owner@test.com", "Owner123", "Owner");
+
+        // Attacker tries to plant victim's public GitHub ID ("99999") and escalate type on POST /api/user
+        auto rReg = runtime::HttpClient::postJson(
+            oauthSrv.base + "/api/user",
+            R"({"email":"attacker@evil.com","password":"Attacker123","display_name":"Attacker","github":"99999","type":"administrator"})"
+        );
+        EXPECT_TRUE(rReg.status == 200, "Attacker reg failed");
+        auto rLogin = runtime::HttpClient::postJson(
+            oauthSrv.base + "/api/token",
+            R"({"email":"attacker@evil.com","password":"Attacker123"})"
+        );
+        yyjson_val* attData = yyjson_obj_get(json::ReadDoc::parse(rLogin.body).root(), "data");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(attData, "type")) == "guest", "Attacker escalated to admin!");
+        EXPECT_TRUE(yyjson_obj_get(attData, "github") == nullptr, "Attacker planted github OAuth ID via POST /api/user!");
+
+        // Attacker also tries to plant github="99999" via PUT /api/user
+        std::string attTok(*json::asString(yyjson_obj_get(attData, "token")));
+        oauthSrv.sendJson("PUT", "/api/user", R"({"github":"99999","display_name":"Attacker2"})",
+                          {{"Authorization", "Bearer " + attTok}});
+        auto rCheck = runtime::HttpClient::get(oauthSrv.base + "/api/token", {{"Authorization", "Bearer " + attTok}});
+        EXPECT_TRUE(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rCheck.body).root(), "data"), "github") == nullptr,
+                    "Attacker planted github OAuth ID via PUT /api/user!");
+
+        // Victim logs in via OAuth callback -> must NOT receive attacker's session!
+        auto rCb = runtime::HttpClient::get(oauthSrv.base + "/api/oauth?type=github&code=validcode&redirect=%2Fui%2Fprofile");
+        EXPECT_TRUE(rCb.status == 302, "OAuth callback failed: " + std::to_string(rCb.status) + " " + rCb.body);
+        std::string loc = getRespHeader(rCb, "Location");
+        auto tokPos = loc.find("token=");
+        EXPECT_TRUE(tokPos != std::string::npos, "No token in redirect: " + loc);
+        std::string victimTok = util::urlDecode(loc.substr(tokPos + 6), false);
+        auto rVictim = runtime::HttpClient::get(oauthSrv.base + "/api/token", {{"Authorization", "Bearer " + victimTok}});
+        std::string victimEmail(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rVictim.body).root(), "data"), "email")));
+        EXPECT_TRUE(victimEmail == "oauth-victim@test.com", "Victim hijacked into account: " + victimEmail);
+    });
+
+    // GHSA-6g53-h3wf-jm7j [closed] https://github.com/walinejs/waline/security/advisories/GHSA-6g53-h3wf-jm7j (PR #4001)
+    // Unauthenticated OAuth open redirect leaks auth JWT to attacker-controlled URL
+    runIssue("GHSA-6g53-h3wf-jm7j", "closed", "OAuth open redirect to attacker origin blocked (400)", [&] {
+        MockHttpServer mockOAuth;
+        Config oauthCfg;
+        oauthCfg.oauthUrl = mockOAuth.baseUrl();
+        oauthCfg.serverUrl = "https://waline.example.com";
+        oauthCfg.secureDomains = {"blog.example.com"};
+        TestServer oauthSrv(oauthCfg);
+
+        auto r1 = runtime::HttpClient::get(oauthSrv.base + "/api/oauth?type=github&code=x&redirect=https%3A%2F%2Fevil.com%2Fsteal");
+        EXPECT_TRUE(r1.status == 400, "External attacker redirect not blocked: status=" + std::to_string(r1.status));
+
+        auto r2 = runtime::HttpClient::get(oauthSrv.base + "/api/oauth?type=github&code=x&redirect=%2F%2Fevil.com%2Fsteal");
+        EXPECT_TRUE(r2.status == 400, "Protocol-relative //evil.com redirect not blocked: status=" + std::to_string(r2.status));
+
+        auto r3 = runtime::HttpClient::get(oauthSrv.base + "/api/oauth?type=github&code=x&redirect=https%3A%2F%2Fuser%3Apass%40blog.example.com%2Fx");
+        EXPECT_TRUE(r3.status == 400, "Userinfo redirect not blocked: status=" + std::to_string(r3.status));
+    });
+
+    // GHSA-jf75-q64q-g65r [closed] https://github.com/walinejs/waline/security/advisories/GHSA-jf75-q64q-g65r (CVE-2026-55369)
+    // Non-string email object ({"$ne":null}) in POST /api/token login bypass
+    runIssue("GHSA-jf75-q64q-g65r", "closed", "CVE-2026-55369 non-string email object in POST /api/token rejected", [&] {
+        auto r = runtime::HttpClient::postJson(
+            srv.base + "/api/token",
+            R"({"email":{"$ne":null},"password":"AdminPass123"})"
+        );
+        auto doc = json::ReadDoc::parse(r.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(doc.root(), "errno")) != 0,
+                    "Non-string email login succeeded! " + r.body);
+    });
+
+    // ========================================================================
+    // CATEGORY 5: SECURE_DOMAINS, PROXY HEADERS, REDOS & NOTIFICATIONS
+    // ========================================================================
+
+    // #3425 [closed] https://github.com/walinejs/waline/issues/3425
+    // [Bug]: RSS endpoint unnecessarily enforces SECURE_DOMAINS referrer check
+    runIssue("#3425", "closed", "GET /api/comment/rss works without Referer when SECURE_DOMAINS is set", [&] {
+        Config secCfg;
+        secCfg.disableOAuthDiscovery = true;
+        secCfg.secureDomains = {"blog.example.com"};
+        TestServer secSrv(secCfg);
+
+        // Normal API call without Referer/Origin must be blocked (403)
+        auto rBlocked = runtime::HttpClient::get(secSrv.base + "/api/comment?path=%2F");
+        EXPECT_TRUE(rBlocked.status == 403, "Expected 403 without Referer/Origin, got " + std::to_string(rBlocked.status));
+
+        // RSS feed without Referer/Origin must succeed (200 XML)
+        auto rRss = runtime::HttpClient::get(secSrv.base + "/api/comment/rss");
+        EXPECT_TRUE(rRss.status == 200 && rRss.body.find("<rss version=\"2.0\">") != std::string::npos,
+                    "RSS blocked by SECURE_DOMAINS: status=" + std::to_string(rRss.status));
+    });
+
+    // #3504 [closed] https://github.com/walinejs/waline/issues/3504 (PR #3822)
+    // [Bug]: OAuth callback returns 403 when SECURE_DOMAINS is configured
+    runIssue("#3504", "closed", "OAuth callback (?code=...) whitelisted from SECURE_DOMAINS 403", [&] {
+        MockHttpServer mockOAuth;
+        Config secCfg;
+        secCfg.oauthUrl = mockOAuth.baseUrl();
+        secCfg.secureDomains = {"blog.example.com"};
+        TestServer secSrv(secCfg);
+
+        auto rCb = runtime::HttpClient::get(
+            secSrv.base + "/api/oauth?type=github&code=cb123&redirect=%2Fui%2Fprofile",
+            {{"Referer", "https://external-idp.example.org/authorize"}}
+        );
+        EXPECT_TRUE(rCb.status == 302, "OAuth callback blocked by SECURE_DOMAINS: status=" + std::to_string(rCb.status) + " " + rCb.body);
+    });
+
+    // #3232 [closed] https://github.com/walinejs/waline/issues/3232
+    // [Bug]: Binding QQ OAuth omits empty redirect param cleanly instead of malformed URL
+    runIssue("#3232", "closed", "OAuth initiation without redirect builds clean callback URL", [&] {
+        MockHttpServer mockOAuth;
+        Config oauthCfg;
+        oauthCfg.oauthUrl = mockOAuth.baseUrl();
+        oauthCfg.serverUrl = "https://waline.example.com";
+        TestServer oauthSrv(oauthCfg);
+
+        auto r = runtime::HttpClient::get(oauthSrv.base + "/api/oauth?type=qq");
+        EXPECT_TRUE(r.status == 302, "Expected 302 redirect to OAuth service, got " + std::to_string(r.status));
+        std::string loc = getRespHeader(r, "Location");
+        EXPECT_TRUE(loc.find("/qq?redirect=") != std::string::npos && loc.find("redirect=&") == std::string::npos &&
+                    loc.find("undefined") == std::string::npos,
+                    "Malformed OAuth redirect URL: " + loc);
+    });
+
+    // #2603 [closed] https://github.com/walinejs/waline/issues/2603 & #2378 https://github.com/walinejs/waline/issues/2378
+    // [Bug]: Non-80/443 port or reverse-proxy domain lost in window.serverURL (falls back to 127.0.0.1 or drops port)
+    runIssue("#2603/#2378", "closed", "GET /ui/ preserves reverse-proxy domain and non-80/443 port in window.serverURL", [&] {
+        std::string wire =
+            "GET /ui/ HTTP/1.1\r\n"
+            "Host: waline.example.com:9010\r\n"
+            "X-Forwarded-Proto: https\r\n"
+            "Connection: close\r\n\r\n";
+        std::string resp = rawTcpExchange(srv.port, wire);
+        EXPECT_TRUE(resp.find("window.serverURL = \"https://waline.example.com:9010/api/\";") != std::string::npos,
+                    "Expected https://waline.example.com:9010/api/ in /ui/, got: " + resp.substr(0, 600));
+    });
+
+    // #2205 [closed] https://github.com/walinejs/waline/issues/2205
+    // [Bug]: HTTP/3 X-Forwarded-Proto: quic produces invalid URL scheme "quic://"
+    runIssue("#2205", "closed", "X-Forwarded-Proto: quic must not produce invalid quic:// serverURL", [&] {
+        std::string wire =
+            "GET /ui/ HTTP/1.1\r\n"
+            "Host: comment.example.com\r\n"
+            "X-Forwarded-Proto: quic\r\n"
+            "Connection: close\r\n\r\n";
+        std::string resp = rawTcpExchange(srv.port, wire);
+        EXPECT_TRUE(resp.find("quic://") == std::string::npos,
+                    "Produced invalid quic:// scheme in window.serverURL!");
+    });
+
+    // #188 [closed] https://github.com/walinejs/waline/issues/188
+    // [BUG High Severity] ReDoS vulnerability (^([a-z0-9]+,?)*$ on '0'*3456 + 'A')
+    runIssue("#188", "closed", "ReDoS payload ('0'*3456 + 'A') in /api/comment/:id does not hang server", [&] {
+        std::string evilId(3456, '0');
+        evilId.push_back('A');
+        auto t0 = std::chrono::steady_clock::now();
+        auto r = srv.sendJson("PUT", "/api/comment/" + evilId, R"({"like":true})");
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(r.status == 200 && ms < 500,
+                    "ReDoS payload slow or failed: status=" + std::to_string(r.status) + " elapsed=" + std::to_string(ms) + "ms");
+    });
+
+    // Notification tests using local MockSmtpServer & MockHttpServer (syncNotify = true)
+    MockSmtpServer smtp;
+    MockHttpServer webhookMock;
+
+    // #3887 [closed] https://github.com/walinejs/waline/issues/3887 (+ #3815 spam skip)
+    // [Bug]: Blogger posting a comment still receives email notification (and spam skip check)
+    runIssue("#3887", "closed", "Blogger (admin) posting comment does not trigger self-email; spam skips notify", [&] {
+        smtp.clear();
+        Config nCfg;
+        nCfg.disableOAuthDiscovery = true;
+        nCfg.syncNotify = true;
+        nCfg.siteName = "Andy's Blog";
+        nCfg.siteUrl = "https://blog.example.com/";
+        nCfg.authorEmail = "admin@blog.com";
+        nCfg.smtpHost = "127.0.0.1";
+        nCfg.smtpPort = smtp.port();
+        nCfg.smtpSecure = false;
+        nCfg.senderEmail = "noreply@blog.com";
+        nCfg.forbiddenWords = {"spamword"};
+        TestServer nSrv(nCfg);
+        std::string aTok = nSrv.registerAndLogin("admin@blog.com", "Admin123", "Blogger");
+
+        // 1. Admin posts comment -> MUST NOT notify admin
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"Admin own post","url":"/p1"})",
+                      {{"Authorization", "Bearer " + aTok}});
+        EXPECT_TRUE(smtp.emails().empty(), "Admin received email notification for own comment!");
+
+        // 2. Visitor posts spam -> MUST NOT notify admin (#3815)
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"Buy spamword now","url":"/p1","nick":"Bot","mail":"bot@x.com"})");
+        EXPECT_TRUE(smtp.emails().empty(), "Admin received email notification for spam comment!");
+
+        // 3. Normal visitor posts comment -> MUST notify admin once
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"Great article!","url":"/p1","nick":"Reader","mail":"reader@x.com"})");
+        EXPECT_TRUE(smtp.emails().size() == 1 && smtp.emails()[0].rcptTo == "admin@blog.com",
+                    "Expected 1 email to admin@blog.com, got " + std::to_string(smtp.emails().size()));
+    });
+
+    // #786 [closed] https://github.com/walinejs/waline/issues/786 & #1115 https://github.com/walinejs/waline/issues/1115
+    // [Bug]: SITE_NAME apostrophe (Andy's Blog) escaped as &#39; in email subjects
+    runIssue("#786/#1115", "closed", "SITE_NAME apostrophe not HTML-escaped as &#39; in notification/register email subjects", [&] {
+        smtp.clear();
+        Config nCfg;
+        nCfg.disableOAuthDiscovery = true;
+        nCfg.syncNotify = true;
+        nCfg.siteName = "Andy's Blog";
+        nCfg.siteUrl = "https://blog.example.com";
+        nCfg.authorEmail = "andy@blog.com";
+        nCfg.smtpHost = "127.0.0.1";
+        nCfg.smtpPort = smtp.port();
+        nCfg.smtpSecure = false;
+        nCfg.senderEmail = "noreply@blog.com";
+        TestServer nSrv(nCfg);
+        nSrv.registerAndLogin("andy@blog.com", "Admin123", "Andy");
+
+        // Trigger registration confirmation email (second user with SMTP configured!)
+        smtp.clear();
+        nSrv.sendJson("POST", "/api/user", R"({"email":"newuser@test.com","password":"Pass123","display_name":"New"})");
+        auto mails = smtp.emails();
+        EXPECT_TRUE(mails.size() == 1, "Expected 1 registration verification email, got " + std::to_string(mails.size()));
+        EXPECT_TRUE(mails[0].subjectDecoded.find("Andy's Blog") != std::string::npos &&
+                    mails[0].subjectDecoded.find("&#39;") == std::string::npos,
+                    "Registration subject escaped apostrophe: " + mails[0].subjectDecoded);
+
+        // Trigger comment notification email
+        smtp.clear();
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"Hi Andy","url":"/p786","nick":"Fan","mail":"fan@x.com"})");
+        mails = smtp.emails();
+        EXPECT_TRUE(mails.size() == 1, "Expected 1 comment email");
+        EXPECT_TRUE(mails[0].subjectDecoded.find("Andy's Blog") != std::string::npos &&
+                    mails[0].subjectDecoded.find("&#39;") == std::string::npos,
+                    "Comment notification subject escaped apostrophe: " + mails[0].subjectDecoded);
+    });
+
+    // #1034 [closed] https://github.com/walinejs/waline/issues/1034
+    // [Bug]: Custom MAIL_TEMPLATE with {{self.comment | safe}} renders HTML while {{self.comment}} escapes
+    runIssue("#1034", "closed", "Custom MAIL_TEMPLATE_ADMIN respects {{self.comment | safe}} vs {{self.comment}}", [&] {
+        smtp.clear();
+        Config nCfg;
+        nCfg.disableOAuthDiscovery = true;
+        nCfg.syncNotify = true;
+        nCfg.siteName = "Blog";
+        nCfg.siteUrl = "https://blog.example.com";
+        nCfg.authorEmail = "admin@blog.com";
+        nCfg.smtpHost = "127.0.0.1";
+        nCfg.smtpPort = smtp.port();
+        nCfg.smtpSecure = false;
+        nCfg.senderEmail = "noreply@blog.com";
+        nCfg.mailTemplateAdmin = "<div>{{self.comment | safe}}</div>";
+        TestServer nSrv(nCfg);
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"**bold** text","url":"/p1034","nick":"U","mail":"u@x.com"})");
+        auto mails = smtp.emails();
+        EXPECT_TRUE(mails.size() == 1, "Expected 1 email");
+        EXPECT_TRUE(mails[0].bodyDecoded.find("<strong>bold</strong>") != std::string::npos,
+                    "Custom template with | safe did not render HTML: " + mails[0].bodyDecoded);
+    });
+
+    // #2788 [closed] https://github.com/walinejs/waline/issues/2788
+    // [Bug]: Trailing slash in SITE_URL produces double slash (domain//post) in notification link
+    runIssue("#2788", "closed", "SITE_URL with trailing slash does not produce double slash in postUrl", [&] {
+        smtp.clear();
+        Config nCfg;
+        nCfg.disableOAuthDiscovery = true;
+        nCfg.syncNotify = true;
+        nCfg.siteName = "Blog";
+        nCfg.siteUrl = "https://example.com/";
+        nCfg.authorEmail = "admin@example.com";
+        nCfg.smtpHost = "127.0.0.1";
+        nCfg.smtpPort = smtp.port();
+        nCfg.smtpSecure = false;
+        nCfg.senderEmail = "noreply@example.com";
+        TestServer nSrv(nCfg);
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"Test slash","url":"/post/1","nick":"U","mail":"u@x.com"})");
+        auto mails = smtp.emails();
+        EXPECT_TRUE(mails.size() == 1, "Expected 1 email");
+        EXPECT_TRUE(mails[0].bodyDecoded.find("https://example.com/post/1#") != std::string::npos &&
+                    mails[0].bodyDecoded.find("https://example.com//post/1") == std::string::npos,
+                    "Double slash in email postUrl: " + mails[0].bodyDecoded);
+    });
+
+    // #2144 [closed] https://github.com/walinejs/waline/issues/2144
+    // [Bug]: Email notification hyperlink missing '/' separator when comment url lacks leading '/' (e.g. "about/")
+    runIssue("#2144", "closed", "Email postUrl joins SITE_URL and relative url ('about/') with '/' separator", [&] {
+        smtp.clear();
+        Config nCfg;
+        nCfg.disableOAuthDiscovery = true;
+        nCfg.syncNotify = true;
+        nCfg.siteName = "SkyBlog";
+        nCfg.siteUrl = "https://skyreeves.com";
+        nCfg.authorEmail = "admin@skyreeves.com";
+        nCfg.smtpHost = "127.0.0.1";
+        nCfg.smtpPort = smtp.port();
+        nCfg.smtpSecure = false;
+        nCfg.senderEmail = "noreply@skyreeves.com";
+        TestServer nSrv(nCfg);
+        nSrv.sendJson("POST", "/api/comment", R"({"comment":"Hello about","url":"about/","nick":"U","mail":"u@x.com"})");
+        auto mails = smtp.emails();
+        EXPECT_TRUE(mails.size() == 1, "Expected 1 email");
+        EXPECT_TRUE(
+            mails[0].bodyDecoded.find("https://skyreeves.com/about/#") != std::string::npos,
+            "Expected https://skyreeves.com/about/#<id> in email body (matching RSS buildItemLink), "
+            "but got broken URL without slash: " + mails[0].bodyDecoded
+        );
+    });
+
+    // #1313 [closed] https://github.com/walinejs/waline/issues/1313
+    // [Bug]: No email notification sent to parent commenter when admin approves a waiting reply
+    runIssue("#1313", "closed", "Approving a waiting reply sends reply notification email to registered parent user", [&] {
+        smtp.clear();
+        Config nCfg;
+        nCfg.disableOAuthDiscovery = true;
+        nCfg.syncNotify = true;
+        nCfg.audit = true;
+        nCfg.siteName = "AuditBlog";
+        nCfg.siteUrl = "https://audit.example.com";
+        nCfg.authorEmail = "admin@audit.com";
+        nCfg.smtpHost = "127.0.0.1";
+        nCfg.smtpPort = smtp.port();
+        nCfg.smtpSecure = false;
+        nCfg.senderEmail = "noreply@audit.com";
+        TestServer nSrv(nCfg);
+        std::string aTok = nSrv.registerAndLogin("admin@audit.com", "Admin123", "Admin");
+
+        // Create verified registered User A (without triggering verification email)
+        std::string pwHash = crypto::hashPassword("UserA123");
+        nSrv.sendJson("POST", "/api/db?table=Users",
+                      "{\"email\":\"usera@test.com\",\"display_name\":\"UserA\",\"password\":" + json::quoteString(pwHash) + ",\"type\":\"guest\"}",
+                      {{"Authorization", "Bearer " + aTok}});
+        auto rLoginA = nSrv.sendJson("POST", "/api/token", R"({"email":"usera@test.com","password":"UserA123"})");
+        std::string tokA(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rLoginA.body).root(), "data"), "token")));
+
+        // User A (logged in) posts parent comment (no mail in POST body — standard @waline/client behavior!)
+        auto rParent = nSrv.sendJson("POST", "/api/comment", R"({"comment":"Parent question","url":"/p1313"})",
+                                     {{"Authorization", "Bearer " + tokA}});
+        std::string parentId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rParent.body).root(), "data"), "objectId")));
+        // Admin approves User A's comment
+        nSrv.sendJson("PUT", "/api/comment/" + parentId, R"({"status":"approved"})", {{"Authorization", "Bearer " + aTok}});
+
+        // User B replies -> stored as waiting (audit=true), User A must NOT be emailed yet
+        smtp.clear();
+        auto rReply = nSrv.sendJson(
+            "POST", "/api/comment",
+            "{\"comment\":\"Here is the answer\",\"url\":\"/p1313\",\"nick\":\"UserB\",\"mail\":\"userb@test.com\",\"pid\":\"" +
+            parentId + "\",\"rid\":\"" + parentId + "\"}"
+        );
+        std::string replyId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rReply.body).root(), "data"), "objectId")));
+        // Only admin notification should have been sent on initial waiting post
+        for (const auto& m : smtp.emails()) {
+            EXPECT_TRUE(m.rcptTo != "usera@test.com", "Parent emailed before reply was approved!");
+        }
+
+        // Now admin approves User B's waiting reply -> User A MUST receive the reply email!
+        smtp.clear();
+        auto rApp = nSrv.sendJson("PUT", "/api/comment/" + replyId, R"({"status":"approved"})",
+                                  {{"Authorization", "Bearer " + aTok}});
+        EXPECT_TRUE(rApp.status == 200, "Approval failed");
+        auto mails = smtp.emails();
+        bool sentToUserA = false;
+        for (const auto& m : mails) {
+            if (m.rcptTo == "usera@test.com") sentToUserA = true;
+        }
+        EXPECT_TRUE(
+            sentToUserA,
+            "Expected reply notification email to registered parent user 'usera@test.com' upon approval, "
+            "but captured " + std::to_string(mails.size()) + " emails (CommentHandlers::handleCommentPut forgot to resolve parent user_id!)"
+        );
+    });
+
+    // #3770 [closed] https://github.com/walinejs/waline/issues/3770
+    // [Bug]: Discord webhook notification must be sent as application/json (not multipart/form-data)
+    runIssue("#3770", "closed", "Discord webhook notification sent as application/json payload", [&] {
+        webhookMock.clear();
+        Config dCfg;
+        dCfg.disableOAuthDiscovery = true;
+        dCfg.syncNotify = true;
+        dCfg.siteName = "DiscordSite";
+        dCfg.siteUrl = "https://blog.example.com";
+        dCfg.discordWebhook = webhookMock.baseUrl() + "/discord";
+        TestServer dSrv(dCfg);
+        dSrv.sendJson("POST", "/api/comment", R"({"comment":"Hello Discord","url":"/p3770","nick":"DUser","mail":"d@x.com"})");
+        auto reqs = webhookMock.requests();
+        EXPECT_TRUE(reqs.size() == 1, "Expected 1 Discord webhook POST, got " + std::to_string(reqs.size()));
+        EXPECT_TRUE(util::toLower(reqs[0].contentType).find("application/json") != std::string::npos,
+                    "Expected application/json Content-Type, got: " + reqs[0].contentType);
+        auto doc = json::ReadDoc::parse(reqs[0].body);
+        EXPECT_TRUE(doc && json::asString(yyjson_obj_get(doc.root(), "content")).has_value(),
+                    "Invalid Discord JSON payload: " + reqs[0].body);
+    });
+
+    // #3023 [closed] https://github.com/walinejs/waline/issues/3023
+    // [Bug]: Discord notification template {{self.rawComment}} / {{self.comment}} variable support
+    runIssue("#3023", "closed", "Discord custom template supports {{self.rawComment}} without HTML tags", [&] {
+        webhookMock.clear();
+        Config dCfg;
+        dCfg.disableOAuthDiscovery = true;
+        dCfg.syncNotify = true;
+        dCfg.siteName = "DiscordSite";
+        dCfg.siteUrl = "https://blog.example.com";
+        dCfg.discordWebhook = webhookMock.baseUrl() + "/discord";
+        // Official resolution in #3023: use {{self.rawComment}} to output raw Markdown without <p> tags
+        dCfg.discordTemplate = "{{self.nick}}: {{self.rawComment}}";
+        TestServer dSrv(dCfg);
+        dSrv.sendJson("POST", "/api/comment", R"({"comment":"hello discord world","url":"/p3023","nick":"Bob","mail":"b@x.com"})");
+        auto reqs = webhookMock.requests();
+        EXPECT_TRUE(reqs.size() == 1, "Expected 1 Discord POST");
+        auto doc = json::ReadDoc::parse(reqs[0].body);
+        std::string content(*json::asString(yyjson_obj_get(doc.root(), "content")));
+        EXPECT_TRUE(
+            content.find("hello discord world") != std::string::npos,
+            "Expected {{self.rawComment}} to render 'hello discord world', got content: " + content
+        );
+    });
+
+    // ========================================================================
+    // CATEGORY 6: SQLITE & /api/db EXPORT / IMPORT / COMPATIBILITY
+    // ========================================================================
+
+    // #3006 [closed] https://github.com/walinejs/waline/issues/3006
+    // [Bug]: Importing exported JSON into SQLite fails with 500: SQLITE_CONSTRAINT: NOT NULL constraint failed: wl_Comment.status
+    runIssue("#3006", "closed", "DB import into SQLite with status=null fails with 500 NOT NULL constraint", [&] {
+        // Omitted status works; now test explicit "status": null from LeanCloud/legacy exports
+        auto rOmit = srv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/issue/3006-a","nick":"Old1","comment":"no status key"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rOmit.status == 200, "Import with omitted status failed: " + rOmit.body);
+
+        auto rNull = srv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/issue/3006-b","nick":"Old2","comment":"null status key","status":null})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(
+            rNull.status == 200 && *json::asInt(yyjson_obj_get(json::ReadDoc::parse(rNull.body).root(), "errno")) == 0,
+            "Expected HTTP 200 defaulting status=null to 'approved', got status=" + std::to_string(rNull.status) + " body=" + rNull.body
+        );
+    });
+
+    // #3439 [closed] https://github.com/walinejs/waline/issues/3439
+    // [Bug]: DB import fails when exported JSON has boolean "like": true (turned into NaN)
+    runIssue("#3439", "closed", "DB import coerces boolean \"like\": true cleanly to integer 1", [&] {
+        auto r = srv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/issue/3439","nick":"Migrated","comment":"bool like","status":"approved","like":true})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(r.status == 200, "Import with like:true failed: " + r.body);
+        yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(d, "like")) == 1, "Expected like=1, got: " + r.body);
+    });
+
+    // #1958 [closed] https://github.com/walinejs/waline/issues/1958
+    // [Bug]: Importing comments resets insertedAt to current import time
+    runIssue("#1958", "closed", "DB import preserves original insertedAt timestamp (not overwritten with now)", [&] {
+        auto r = srv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/issue/1958","nick":"Hist","comment":"from 2020","status":"approved","insertedAt":"2020-05-01T12:34:56.000Z"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(r.status == 200, "Import failed: " + r.body);
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1958");
+        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        int64_t gotMs = *json::asInt(yyjson_obj_get(first, "time"));
+        int64_t wantMs = util::parseTimestampMs("2020-05-01T12:34:56.000Z");
+        EXPECT_TRUE(gotMs == wantMs, "Expected time=" + std::to_string(wantMs) + ", got " + std::to_string(gotMs));
+    });
+
+    // #449 [closed] https://github.com/walinejs/waline/issues/449
+    // [BUG] Admin posting comment on SQLite fails with NOT NULL constraint failed: wl_Comment.status
+    runIssue("#449", "closed", "Logged-in admin posting comment on SQLite sets status='approved'", [&] {
+        auto r = srv.sendJson("POST", "/api/comment", R"({"comment":"Admin comment","url":"/issue/449"})",
+                              {{"Authorization", "Bearer " + adminTok}});
+        EXPECT_TRUE(r.status == 200, "Admin post failed: " + r.body);
+        std::string st(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data"), "status")));
+        EXPECT_TRUE(st == "approved", "Expected status='approved', got: " + st);
+    });
+
+    // ========================================================================
+    // Final Summary
+    // ========================================================================
+    int passed = 0, reproduced = 0;
+    for (const auto& r : results) {
+        if (r.reproduced) ++reproduced;
+        else ++passed;
+    }
+
+    std::cout << "\n============================================================\n";
+    std::cout << "Waline Real-Issue Reproduction Summary: "
+              << results.size() << " tested | "
+              << passed << " PASS (immune) | "
+              << reproduced << " REPRODUCED\n";
+    std::cout << "============================================================\n";
+
+    return reproduced == 0 ? 0 : 1;
+}

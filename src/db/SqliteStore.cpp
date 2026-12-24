@@ -517,10 +517,14 @@ CommentPageResult SqliteStore::listRootComments(
     if (res.rootCount == 0) return res;
 
     // 3) Ordered root comments
+    // Normalize sticky as boolean integer so legacy TEXT '' does not sort above INTEGER 1 in SQLite
+    const std::string stickyOrder =
+        "CASE WHEN LOWER(COALESCE(CAST(\"sticky\" AS TEXT), '')) IN ('1', 'true') "
+        "OR CAST(COALESCE(\"sticky\", 0) AS INTEGER) != 0 THEN 1 ELSE 0 END DESC";
     std::string orderBy;
     switch (sort) {
     case CommentSort::InsertedAtAsc:
-        orderBy = "COALESCE(\"sticky\", 0) DESC, \"insertedAt\" ASC NULLS LAST, \"id\" ASC";
+        orderBy = stickyOrder + ", \"insertedAt\" ASC NULLS LAST, \"id\" ASC";
         break;
     case CommentSort::PopularityDesc: {
         std::string popExpr =
@@ -529,12 +533,12 @@ CommentPageResult SqliteStore::listRootComments(
             "WHERE CAST(r.\"rid\" AS TEXT) = CAST(" + t + ".\"id\" AS TEXT) "
             "AND r.\"url\" = " + t + ".\"url\" "
             "AND COALESCE(r.\"status\", '') NOT IN ('waiting', 'spam')))";
-        orderBy = "COALESCE(\"sticky\", 0) DESC, " + popExpr + " DESC, \"id\" DESC";
+        orderBy = stickyOrder + ", " + popExpr + " DESC, \"id\" DESC";
         break;
     }
     case CommentSort::InsertedAtDesc:
     default:
-        orderBy = "COALESCE(\"sticky\", 0) DESC, \"insertedAt\" DESC NULLS LAST, \"id\" DESC";
+        orderBy = stickyOrder + ", \"insertedAt\" DESC NULLS LAST, \"id\" DESC";
         break;
     }
 
@@ -929,6 +933,8 @@ std::optional<CommentRow> SqliteStore::getCommentById(std::string_view id) {
 
 bool SqliteStore::hasDuplicateComment(
     std::string_view url,
+    std::string_view userId,
+    std::string_view ip,
     std::string_view mail,
     std::string_view nick,
     std::string_view link,
@@ -937,17 +943,43 @@ bool SqliteStore::hasDuplicateComment(
 ) {
     ReadLease lease(this);
     StmtGuard sg;
-    sg.stmt = prepareOrThrow(
-        lease.conn->db,
-        "SELECT COALESCE(\"anchor\", '') FROM " + tableName("Comment") +
-        " WHERE \"url\" = ? AND COALESCE(\"mail\", '') = ? AND COALESCE(\"nick\", '') = ? "
-        "AND COALESCE(\"link\", '') = ? AND \"comment\" = ?"
-    );
-    bindText(sg.stmt, 1, url);
-    bindText(sg.stmt, 2, mail);
-    bindText(sg.stmt, 3, nick);
-    bindText(sg.stmt, 4, link);
-    bindText(sg.stmt, 5, comment);
+    if (!userId.empty()) {
+        sg.stmt = prepareOrThrow(
+            lease.conn->db,
+            "SELECT COALESCE(\"anchor\", '') FROM " + tableName("Comment") +
+            " WHERE \"url\" = ? AND CAST(\"user_id\" AS TEXT) = ? AND \"comment\" = ?"
+        );
+        bindText(sg.stmt, 1, url);
+        bindText(sg.stmt, 2, userId);
+        bindText(sg.stmt, 3, comment);
+    } else if (!mail.empty()) {
+        sg.stmt = prepareOrThrow(
+            lease.conn->db,
+            "SELECT COALESCE(\"anchor\", '') FROM " + tableName("Comment") +
+            " WHERE \"url\" = ? AND COALESCE(CAST(\"user_id\" AS TEXT), '') = '' "
+            "AND COALESCE(\"mail\", '') = ? AND COALESCE(\"nick\", '') = ? "
+            "AND COALESCE(\"link\", '') = ? AND \"comment\" = ?"
+        );
+        bindText(sg.stmt, 1, url);
+        bindText(sg.stmt, 2, mail);
+        bindText(sg.stmt, 3, nick);
+        bindText(sg.stmt, 4, link);
+        bindText(sg.stmt, 5, comment);
+    } else {
+        // Anonymous visitor with no mail: scope by client IP so unrelated visitors do not collide (#4044)
+        sg.stmt = prepareOrThrow(
+            lease.conn->db,
+            "SELECT COALESCE(\"anchor\", '') FROM " + tableName("Comment") +
+            " WHERE \"url\" = ? AND COALESCE(CAST(\"user_id\" AS TEXT), '') = '' "
+            "AND COALESCE(\"mail\", '') = '' AND COALESCE(\"ip\", '') = ? "
+            "AND COALESCE(\"nick\", '') = ? AND COALESCE(\"link\", '') = ? AND \"comment\" = ?"
+        );
+        bindText(sg.stmt, 1, url);
+        bindText(sg.stmt, 2, ip);
+        bindText(sg.stmt, 3, nick);
+        bindText(sg.stmt, 4, link);
+        bindText(sg.stmt, 5, comment);
+    }
     while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
         if (colText(sg.stmt, 0) == anchor) return true;
     }
@@ -1645,6 +1677,15 @@ std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val
             validCols.insert(std::string(k));
         }
         if (!validCols.contains(std::string(k))) continue;
+        // Skip JSON null on NOT NULL columns so schema/import defaults apply cleanly (#3006)
+        if (yyjson_is_null(val)) {
+            if (k == "createdAt" || k == "updatedAt") continue;
+            if (logicalTable == "Comment" && k == "status") continue;
+            if (logicalTable == "Users" &&
+                (k == "display_name" || k == "email" || k == "password" || k == "type")) {
+                continue;
+            }
+        }
         if (k == "createdAt") hasCreated = true;
         if (k == "updatedAt") hasUpdated = true;
         if (k == "status") hasStatus = true;

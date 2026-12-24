@@ -404,16 +404,23 @@ void NotifyService::notifyNewComment(
     std::string_view lang
 ) const {
     std::string postUrl;
-    if (!mCfg.siteUrl.empty()) {
+    if (self.url.starts_with("http://") || self.url.starts_with("https://")) {
+        postUrl = self.url + "#" + self.objectId;
+    } else if (!mCfg.siteUrl.empty()) {
         std::string base = mCfg.siteUrl;
         while (!base.empty() && base.back() == '/') base.pop_back();
-        postUrl = base + self.url + "#" + self.objectId;
+        if (!self.url.empty() && self.url.front() != '/') {
+            postUrl = base + "/" + self.url + "#" + self.objectId;
+        } else {
+            postUrl = base + self.url + "#" + self.objectId;
+        }
     }
 
     std::unordered_map<std::string, std::string> vars = {
         {"self.nick", self.nick.empty() ? "Anonymous" : self.nick},
         {"self.mail", self.mail},
         {"self.comment", self.commentHtml},
+        {"self.rawComment", self.rawComment},
         {"self.url", self.url},
         {"self.status", self.status},
         {"site.name", mCfg.siteName},
@@ -424,6 +431,7 @@ void NotifyService::notifyNewComment(
         vars["parent.nick"] = parent->nick;
         vars["parent.mail"] = parent->mail;
         vars["parent.comment"] = parent->commentHtml;
+        vars["parent.rawComment"] = parent->rawComment;
     }
 
     std::string plainText = "[" + mCfg.siteName + "] Comment from " + vars["self.nick"] +

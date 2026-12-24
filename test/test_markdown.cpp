@@ -54,6 +54,20 @@ int main() {
         CHECK(img.find("loading=\"lazy\"") != std::string::npos);
         CHECK(img.find("alt=\"cat\"") != std::string::npos);
 
+        // Waline emoji <img> allowlist + strict XSS rejection on tampered emoji tags (#4189)
+        std::string emojiOk = md.render(
+            "Hi <img class=\"wl-emoji\" src=\"//unpkg.com/@waline/emojis@1.1.0/weibo/weibo_laugh.png\" alt=\"laugh\">"
+        );
+        CHECK(emojiOk.find("<img class=\"wl-emoji\" src=\"//unpkg.com/@waline/emojis@1.1.0/weibo/weibo_laugh.png\"") != std::string::npos);
+        std::string emojiXss1 = md.render(
+            "<img class=\"wl-emoji\" src=\"//unpkg.com/a.png\" onerror=\"alert(1)\">"
+        );
+        CHECK(emojiXss1.find("<img") == std::string::npos && emojiXss1.find("&lt;img") != std::string::npos);
+        std::string emojiXss2 = md.render(
+            "<img class=\"wl-emoji\" src=\"javascript:alert(1)\" alt=\"x\">"
+        );
+        CHECK(emojiXss2.find("<img") == std::string::npos && emojiXss2.find("&lt;img") != std::string::npos);
+
         // LRU cache hit produces identical output
         CHECK(md.render("**bold** ~~strike~~ H~2~O x^2^ !!secret!! :rocket:") == h1);
     }
