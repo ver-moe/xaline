@@ -1,6 +1,7 @@
 #include "waline/WalineService.h"
 
 #include <algorithm>
+#include <cstring>
 
 #ifdef XALINE_USE_MIMALLOC
 #include <mimalloc.h>
@@ -28,6 +29,7 @@ WalineService::WalineService(Config cfg, runtime::ThreadPool& pool, runtime::IoC
       mNotify(mCfg),
       mPool(pool),
       mIo(io) {
+    mSecurityRules.compile(mCfg);
     if (!mCfg.ip2regionDbV4.empty()) mIp2Region.loadV4(mCfg.ip2regionDbV4);
     if (!mCfg.ip2regionDbV6.empty()) mIp2Region.loadV6(mCfg.ip2regionDbV6);
     if (mCfg.readCacheMaxBytes > 0) {
@@ -193,9 +195,14 @@ coro::Task<http::Response> WalineService::handleArticlePostAsync(const http::Req
         if (!checkReferrerSecureDomains(
                 mCfg, oauthSvcs, req.path, hasOAuthCode,
                 req.header("referer").value_or(""),
-                req.header("origin").value_or(""))) {
+                req.header("origin").value_or(""),
+                &mSecurityRules)) {
             co_return failResponse(403, 403, "FORBIDDEN", "", deprecated);
         }
+    }
+
+    if (isIpDisallowed(mCfg, req.clientIp)) {
+        co_return failResponse(403, 403, "FORBIDDEN", "", deprecated);
     }
 
     RequestCtx ctx{req};
@@ -207,7 +214,7 @@ coro::Task<http::Response> WalineService::handleArticlePostAsync(const http::Req
     yyjson_val* body = bodyDoc.root();
 
     auto pathOpt = json::asString(yyjson_obj_get(body, "path"));
-    if (!pathOpt || pathOpt->empty()) {
+    if (!pathOpt || pathOpt->empty() || pathOpt->size() > 2048) {
         co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"path","rule":"required"})");
     }
 
@@ -217,7 +224,7 @@ coro::Task<http::Response> WalineService::handleArticlePostAsync(const http::Req
         if (!ts || ts->empty()) co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type"})");
         type = std::string(*ts);
     }
-    if (!util::isValidCounterType(type)) {
+    if (!util::isValidPublicCounterType(type) && !mStore.hasCounterColumn(type)) {
         co_return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type"})");
     }
 
@@ -280,7 +287,8 @@ coro::Task<http::Response> WalineService::handleCommentPostAsync(const http::Req
         if (!checkReferrerSecureDomains(
                 mCfg, oauthSvcs, req.path, hasOAuthCode,
                 req.header("referer").value_or(""),
-                req.header("origin").value_or(""))) {
+                req.header("origin").value_or(""),
+                &mSecurityRules)) {
             co_return failResponse(403, 403, "FORBIDDEN", "", deprecated);
         }
     }
@@ -290,7 +298,10 @@ coro::Task<http::Response> WalineService::handleCommentPostAsync(const http::Req
     if (auto l = req.query.get("lang"); l && !l->empty()) ctx.lang = std::string(*l);
     ctx.serverUrl = !mCfg.serverUrl.empty() ? mCfg.serverUrl : req.serverOrigin;
     while (!ctx.serverUrl.empty() && ctx.serverUrl.back() == '/') ctx.serverUrl.pop_back();
-    resolveSession(ctx);
+    resolveSession(ctx, false);
+    if (ctx.isResetToken()) {
+        co_return failResponse(403, 403, "FORBIDDEN", "", deprecated);
+    }
 
     db::SqliteStore::CommentBatchItem batchItem;
     std::string rawComment;
@@ -491,7 +502,8 @@ yyjson_mut_val* WalineService::formatCommentJson(
 
     std::string_view nick = author ? std::string_view(author->displayName) : std::string_view(row.nick);
     std::string_view mail = author ? std::string_view(author->email) : std::string_view(row.mail);
-    std::string_view link = author ? std::string_view(author->url) : std::string_view(row.link);
+    std::string_view rawLink = author ? std::string_view(author->url) : std::string_view(row.link);
+    std::string_view link = util::isSafeExternalUrl(rawLink) ? rawLink : std::string_view{};
     std::string_view explicitAvatar = author ? std::string_view(author->avatar) : std::string_view{};
 
     doc.addStr(obj, "objectId", row.objectId);
@@ -509,7 +521,14 @@ yyjson_mut_val* WalineService::formatCommentJson(
     }
 
     if (author) {
-        doc.addStr(obj, "type", author->type);
+        // Never leak raw verify:<secret_token>:<expiry> or banned moderation state publicly!
+        std::string_view publicType;
+        if (admin) {
+            publicType = author->type.starts_with("verify:") ? std::string_view("verify") : std::string_view(author->type);
+        } else {
+            publicType = (author->type == "administrator") ? std::string_view("administrator") : std::string_view("guest");
+        }
+        doc.addStr(obj, "type", publicType);
         if (!author->label.empty()) doc.addStr(obj, "label", author->label);
     }
 
@@ -530,14 +549,15 @@ yyjson_mut_val* WalineService::formatCommentJson(
     }
 
     if (admin || !mCfg.disableUserAgent) {
-        auto ua = util::parseUserAgent(row.ua);
-        doc.addStr(obj, "browser", ua.formatBrowser());
-        doc.addStr(obj, "os", ua.formatOs());
+        auto ua = util::parseUserAgentCached(row.ua);
+        doc.addStr(obj, "browser", ua.browser);
+        doc.addStr(obj, "os", ua.os);
     }
 
     doc.addStr(obj, "avatar", resolveAvatar(mCfg, explicitAvatar, mail, nick));
 
-    if (ctx.isLoggedIn()) {
+    // Only expose raw Markdown `orig` to administrators or the comment's own author
+    if (admin || (ctx.isLoggedIn() && !row.userId.empty() && row.userId == ctx.user->objectId)) {
         doc.addStr(obj, "orig", row.comment);
     }
 
@@ -546,9 +566,14 @@ yyjson_mut_val* WalineService::formatCommentJson(
         if (!addr.empty()) doc.addStr(obj, "addr", addr);
     }
 
-    std::string rendered = mMarkdown.render(row.comment);
-    doc.addStr(obj, "comment", rendered);
-    if (outRenderedHtml) *outRenderedHtml = std::move(rendered);
+    if (outRenderedHtml) {
+        *outRenderedHtml = mMarkdown.render(row.comment);
+        doc.addStr(obj, "comment", *outRenderedHtml);
+    } else {
+        mMarkdown.withRendered(row.comment, [&](std::string_view rendered) {
+            doc.addStr(obj, "comment", rendered);
+        });
+    }
 
     int64_t tsMs = util::parseTimestampMs(row.insertedAt);
     doc.addInt(obj, "time", tsMs);
@@ -565,16 +590,20 @@ yyjson_mut_val* WalineService::formatUserJson(
     bool includeToken,
     std::string_view token,
     bool passwordAsNull,
-    bool includeStorage
+    bool includeStorage,
+    bool isSelf
 ) const {
     yyjson_mut_val* obj = doc.obj();
     doc.addStr(obj, "objectId", u.objectId);
     doc.addStr(obj, "email", u.email);
     doc.addStr(obj, "display_name", u.displayName);
-    doc.addStr(obj, "url", u.url);
-    doc.addStr(obj, "type", u.type);
+    doc.addStr(obj, "url", util::isSafeExternalUrl(u.url) ? std::string_view(u.url) : std::string_view{});
+    // Never expose raw verify:<secret_token>:<expiry> verification token in API responses
+    std::string_view safeType = u.type.starts_with("verify:") ? std::string_view("verify") : std::string_view(u.type);
+    doc.addStr(obj, "type", safeType);
     if (!u.label.empty()) doc.addStr(obj, "label", u.label);
-    if (!u.twoFa.empty()) doc.addStr(obj, "2fa", u.twoFa);
+    // Never leak raw TOTP 2FA secret in user/token JSON; only emit boolean flag for the user themselves
+    if (isSelf && !u.twoFa.empty()) doc.addBool(obj, "2fa", true);
     doc.addStr(obj, "avatar", resolveAvatar(mCfg, u.avatar, u.email, u.displayName));
     for (const auto& [prov, val] : u.oauthIds) {
         if (!val.empty()) doc.addStrKey(obj, prov, val);
@@ -585,31 +614,127 @@ yyjson_mut_val* WalineService::formatUserJson(
     return obj;
 }
 
-void WalineService::resolveSession(RequestCtx& ctx) {
+std::string WalineService::issueSessionToken(const db::UserRow& u) const {
+    std::string pv = crypto::computePasswordVersion(u.password, mCfg.jwtSecret);
+    return crypto::jwtSignClaimsHs256(u.objectId, mCfg.jwtSecret, mCfg.jwtTtlSec, "", pv);
+}
+
+std::string WalineService::issuePasswordResetToken(const db::UserRow& u) const {
+    std::string pv = crypto::computePasswordVersion(u.password, mCfg.jwtSecret);
+    return crypto::jwtSignClaimsHs256(u.objectId, mCfg.jwtSecret, 3600, "reset", pv);
+}
+
+void WalineService::resolveSession(RequestCtx& ctx, bool allowStateParam) {
     std::string token;
-    if (auto stateTok = ctx.req.query.get("state"); stateTok && !stateTok->empty()) {
-        token = std::string(*stateTok);
-    } else if (auto auth = ctx.req.header("authorization")) {
-        if (auth->starts_with("Bearer ") || auth->starts_with("bearer ")) {
-            token = std::string(auth->substr(7));
+    if (allowStateParam) {
+        if (auto stateTok = ctx.req.query.get("state"); stateTok && !stateTok->empty()) {
+            token = std::string(*stateTok);
+        }
+    }
+    if (token.empty()) {
+        if (auto auth = ctx.req.header("authorization")) {
+            if (auth->starts_with("Bearer ") || auth->starts_with("bearer ")) {
+                token = std::string(auth->substr(7));
+            }
         }
     }
     if (token.empty()) return;
 
-    auto subject = crypto::jwtVerifyHs256(token, mCfg.jwtSecret);
-    if (!subject || subject->empty()) return;
+    auto claims = crypto::jwtVerifyDetailedHs256(token, mCfg.jwtSecret);
+    if (!claims || claims->subject.empty()) return;
 
-    auto user = mStore.getUserById(*subject, true);
+    auto user = mStore.getUserById(claims->subject, true);
     if (!user) return;
+
+    // If token carries a password-version fingerprint, revoke immediately if password changed!
+    if (!claims->passwordVersion.empty()) {
+        std::string currentPv = crypto::computePasswordVersion(user->password, mCfg.jwtSecret);
+        if (!crypto::timingSafeEqual(claims->passwordVersion, currentPv)) {
+            return;
+        }
+    }
 
     ctx.user = std::move(user);
     ctx.token = std::move(token);
+    ctx.tokenPurpose = std::move(claims->purpose);
+}
+
+std::optional<http::Response> WalineService::tryFastPublicCacheHit(const http::Request& req) const {
+    if (req.method != "GET" || mCfg.readCacheMaxBytes == 0) return std::nullopt;
+    // Skip fast path if SECURE_DOMAINS requires OAuth discovery or request carries auth
+    if (!mCfg.secureDomains.empty()) {
+        if (!mCfg.disableOAuthDiscovery) return std::nullopt;
+        if (!checkReferrerSecureDomains(
+                mCfg, {}, req.path, false,
+                req.header("referer").value_or(""),
+                req.header("origin").value_or(""),
+                &mSecurityRules)) {
+            return std::nullopt;
+        }
+    }
+
+    std::string_view sub = req.path;
+    bool deprecated = false;
+    if (sub == "/api" || sub.starts_with("/api/")) sub.remove_prefix(4);
+    else deprecated = true;
+    while (sub.size() > 1 && sub.back() == '/') sub.remove_suffix(1);
+
+    bool isArticle = (sub == "/article");
+    bool isComment = (sub == "/comment");
+    if (!isArticle && !isComment) return std::nullopt;
+
+    if (isComment) {
+        if (req.header("authorization").has_value()) return std::nullopt;
+        if (req.query.get("type").value_or("") == "list") return std::nullopt;
+    }
+
+    std::string_view lang = req.query.get("lang").value_or("en-us");
+    if (lang.empty()) lang = "en-us";
+
+    // Build cache key on stack buffer when <= 512 bytes (zero heap allocation!)
+    char stackBuf[512];
+    std::string heapBuf;
+    std::string_view keyView;
+    std::size_t keyLen = 2 + lang.size() + 1 + req.rawTarget.size();
+    if (keyLen <= sizeof(stackBuf)) {
+        char* p = stackBuf;
+        *p++ = deprecated ? 'D' : 'M';
+        *p++ = '|';
+        std::memcpy(p, lang.data(), lang.size());
+        p += lang.size();
+        *p++ = '|';
+        std::memcpy(p, req.rawTarget.data(), req.rawTarget.size());
+        keyView = std::string_view(stackBuf, keyLen);
+    } else {
+        heapBuf.reserve(keyLen);
+        heapBuf += deprecated ? "D|" : "M|";
+        heapBuf += lang;
+        heapBuf.push_back('|');
+        heapBuf += req.rawTarget;
+        keyView = heapBuf;
+    }
+
+    auto hit = isArticle
+        ? mCounterCache.get(keyView, mStore.counterGeneration())
+        : mCommentCache.get(keyView, mStore.commentGeneration());
+    if (hit) {
+        mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
+        if (mIdleReclaimed.load(std::memory_order_relaxed)) {
+            mIdleReclaimed.store(false, std::memory_order_release);
+        }
+    }
+    return hit;
 }
 
 coro::Task<http::Response> WalineService::handleRequest(const http::Request& req) {
     mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
     if (mIdleReclaimed.load(std::memory_order_relaxed)) {
         mIdleReclaimed.store(false, std::memory_order_release);
+    }
+
+    // Zero-copy I/O-thread cache hit fast path (avoids ThreadPool + IOCP/eventfd bounce on BOTH 1-core & multi-core!)
+    if (auto hit = tryFastPublicCacheHit(req)) {
+        co_return std::move(*hit);
     }
 
     // Adaptive Group Commit for high-frequency write routes (coalesces concurrent writes into
@@ -649,7 +774,9 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
         }
         if (req.path.starts_with("/ui/")) {
             auto svcs = getOAuthServices(false);
-            return http::Response::html(renderDashboardHtml(mCfg, svcs, req.serverOrigin));
+            http::Response resp = http::Response::html(renderDashboardHtml(mCfg, svcs, req.serverOrigin));
+            resp.setHeader("X-Frame-Options", "SAMEORIGIN");
+            return resp;
         }
         if (req.path == "/favicon.ico") {
             return http::Response::noContent();
@@ -676,12 +803,13 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
         if (!checkReferrerSecureDomains(
                 mCfg, oauthSvcs, req.path, hasOAuthCode,
                 req.header("referer").value_or(""),
-                req.header("origin").value_or(""))) {
+                req.header("origin").value_or(""),
+                &mSecurityRules)) {
             return failResponse(403, 403, "FORBIDDEN", "", deprecated);
         }
     }
 
-    // 4. Build RequestCtx and resolve JWT session
+    // 4. Build RequestCtx and resolve JWT session (?state= auth allowed ONLY on /oauth)
     RequestCtx ctx{req};
     ctx.deprecated = deprecated;
     if (auto l = req.query.get("lang"); l && !l->empty()) {
@@ -689,7 +817,23 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
     }
     ctx.serverUrl = !mCfg.serverUrl.empty() ? mCfg.serverUrl : req.serverOrigin;
     while (!ctx.serverUrl.empty() && ctx.serverUrl.back() == '/') ctx.serverUrl.pop_back();
-    resolveSession(ctx);
+    resolveSession(ctx, subPath == "/oauth");
+
+    // Password-reset tokens may ONLY inspect session, update own profile/password, or manage 2FA
+    if (ctx.isResetToken()) {
+        bool allowedForReset =
+            (subPath == "/token" && req.method == "GET") ||
+            (subPath == "/token/2fa" && (req.method == "GET" || req.method == "POST")) ||
+            (subPath == "/user" && req.method == "PUT" && !req.query.has("id"));
+        if (!allowedForReset) {
+            return failResponse(403, 403, "FORBIDDEN", "", deprecated);
+        }
+    }
+
+    auto noStore = [](http::Response r) {
+        r.setHeader("Cache-Control", "no-store");
+        return r;
+    };
 
     // 5. Route dispatch
     // /api/pow (modern only, also allow /pow if called)
@@ -762,52 +906,56 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
 
     // /user/password
     if (subPath == "/user/password" && req.method == "PUT") {
-        return handleUserPasswordPut(ctx);
+        return noStore(handleUserPasswordPut(ctx));
     }
 
     // /user and /user/:id
     if (subPath == "/user") {
-        if (req.method == "GET") return handleUserGet(ctx);
-        if (req.method == "POST") return handleUserPost(ctx);
-        if (req.method == "PUT") return handleUserPut(ctx, "");
-        if (req.method == "DELETE") return handleUserDelete(ctx, "");
+        if (req.method == "GET") {
+            auto r = handleUserGet(ctx);
+            if (ctx.isAdmin() || req.query.has("email")) r.setHeader("Cache-Control", "no-store");
+            return r;
+        }
+        if (req.method == "POST") return noStore(handleUserPost(ctx));
+        if (req.method == "PUT") return noStore(handleUserPut(ctx, ""));
+        if (req.method == "DELETE") return noStore(handleUserDelete(ctx, ""));
     } else if (subPath.starts_with("/user/")) {
         std::string_view id = subPath.substr(6);
         if (id.find('/') == std::string_view::npos) {
-            if (req.method == "PUT") return handleUserPut(ctx, id);
-            if (req.method == "DELETE") return handleUserDelete(ctx, id);
+            if (req.method == "PUT") return noStore(handleUserPut(ctx, id));
+            if (req.method == "DELETE") return noStore(handleUserDelete(ctx, id));
         }
     }
 
     // /token/2fa
     if (subPath == "/token/2fa") {
-        if (req.method == "GET") return handleToken2faGet(ctx);
-        if (req.method == "POST") return handleToken2faPost(ctx);
+        if (req.method == "GET") return noStore(handleToken2faGet(ctx));
+        if (req.method == "POST") return noStore(handleToken2faPost(ctx));
     }
 
     // /token
     if (subPath == "/token") {
-        if (req.method == "GET") return handleTokenGet(ctx);
-        if (req.method == "POST") return handleTokenPost(ctx);
-        if (req.method == "DELETE") return handleTokenDelete(ctx);
+        if (req.method == "GET") return noStore(handleTokenGet(ctx));
+        if (req.method == "POST") return noStore(handleTokenPost(ctx));
+        if (req.method == "DELETE") return noStore(handleTokenDelete(ctx));
     }
 
     // /verification
     if (subPath == "/verification" && req.method == "GET") {
-        return handleVerificationGet(ctx);
+        return noStore(handleVerificationGet(ctx));
     }
 
     // /oauth
     if (subPath == "/oauth" && req.method == "GET") {
-        return handleOAuthGet(ctx);
+        return noStore(handleOAuthGet(ctx));
     }
 
     // /db
     if (subPath == "/db") {
-        if (req.method == "GET") return handleDbGet(ctx);
-        if (req.method == "POST") return handleDbPost(ctx);
-        if (req.method == "PUT") return handleDbPut(ctx);
-        if (req.method == "DELETE") return handleDbDelete(ctx);
+        if (req.method == "GET") return noStore(handleDbGet(ctx));
+        if (req.method == "POST") return noStore(handleDbPost(ctx));
+        if (req.method == "PUT") return noStore(handleDbPut(ctx));
+        if (req.method == "DELETE") return noStore(handleDbDelete(ctx));
     }
 
     return failResponse(404, 404, "Not Found", "", false);

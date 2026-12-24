@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 #include "util/Json.h"
 
@@ -25,7 +27,8 @@ class PowService {
     static constexpr std::size_t kCapacity = 10000;
 
     std::mutex mMutex;
-    std::unordered_map<std::string, int64_t> mUsedSalts; // salt -> expiry epoch sec
+    std::unordered_set<std::string> mUsedSalts;
+    std::deque<std::pair<int64_t, std::string>> mExpiryQueue; // (expiresSec, salt) in insertion order
 
 public:
     PowService(std::string secret, int maxVal = 256, int ttlSec = 120);

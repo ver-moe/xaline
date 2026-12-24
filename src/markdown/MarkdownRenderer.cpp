@@ -31,14 +31,21 @@ const std::unordered_map<std::string_view, std::string_view>& getEmojiMap() {
 }
 
 void appendHtmlEscaped(std::string& out, std::string_view s) {
-    for (char c : s) {
-        switch (c) {
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (static_cast<unsigned char>(s[i]) == 0xEE && i + 2 < s.size() &&
+            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(s[i + 2]) == 0x82) {
+            out.push_back('~');
+            i += 2;
+            continue;
+        }
+        switch (s[i]) {
         case '&': out += "&amp;"; break;
         case '<': out += "&lt;"; break;
         case '>': out += "&gt;"; break;
         case '"': out += "&quot;"; break;
         case '\'': out += "&#39;"; break;
-        default: out.push_back(c); break;
+        default: out.push_back(s[i]); break;
         }
     }
 }
@@ -48,10 +55,12 @@ void appendAttrSafe(std::string& out, const MD_ATTRIBUTE& attr) {
     appendHtmlEscaped(out, std::string_view(attr.text, attr.size));
 }
 
-constexpr std::string_view kSubOpen = "\xEE\x80\x80";  // U+E000
-constexpr std::string_view kSubClose = "\xEE\x80\x81"; // U+E001
+constexpr std::string_view kSubOpen = "\xEE\x80\x80";      // U+E000
+constexpr std::string_view kSubClose = "\xEE\x80\x81";     // U+E001
+constexpr std::string_view kLiteralTilde = "\xEE\x80\x82"; // U+E002
 
-// Preserve single ~sub~ before md4c parses ~ as GFM strikethrough, while leaving ~~del~~ & code untouched.
+// Preserve single ~sub~ before md4c parses ~ as GFM strikethrough, while leaving ~~del~~,
+// fenced code blocks (``` / ~~~), inline code, and URLs (http(s)://.../~a/~b) untouched.
 std::string protectSubscriptTokens(std::string_view md) {
     if (md.find('~') == std::string_view::npos) return {};
     std::string out;
@@ -59,8 +68,39 @@ std::string protectSubscriptTokens(std::string_view md) {
     const std::size_t n = md.size();
     bool inInlineCode = false;
     std::size_t codeTickLen = 0;
+    bool inTildeFence = false;
+    std::size_t tildeFenceLen = 0;
+    bool atLineStart = true;
 
     for (std::size_t i = 0; i < n; ) {
+        if (atLineStart && !inInlineCode) {
+            std::size_t sp = i;
+            while (sp < n && sp - i < 3 && md[sp] == ' ') ++sp;
+            if (sp + 2 < n && md[sp] == '~' && md[sp + 1] == '~' && md[sp + 2] == '~') {
+                std::size_t j = sp;
+                while (j < n && md[j] == '~') ++j;
+                std::size_t len = j - sp;
+                if (!inTildeFence) {
+                    inTildeFence = true;
+                    tildeFenceLen = len;
+                } else if (len >= tildeFenceLen) {
+                    inTildeFence = false;
+                    tildeFenceLen = 0;
+                }
+                std::size_t eol = md.find('\n', j);
+                std::size_t endLine = (eol == std::string_view::npos) ? n : (eol + 1);
+                out.append(md.substr(i, endLine - i));
+                i = endLine;
+                atLineStart = true;
+                continue;
+            }
+        }
+        if (inTildeFence) {
+            char c = md[i++];
+            out.push_back(c);
+            atLineStart = (c == '\n');
+            continue;
+        }
         if (md[i] == '`') {
             std::size_t j = i;
             while (j < n && md[j] == '`') ++j;
@@ -74,16 +114,33 @@ std::string protectSubscriptTokens(std::string_view md) {
             }
             out.append(md.substr(i, len));
             i = j;
+            atLineStart = false;
+            continue;
+        }
+        if (!inInlineCode && (md.substr(i).starts_with("http://") || md.substr(i).starts_with("https://"))) {
+            // Protect '~' inside URLs so neither md4c strikethrough nor subscript mangles ~user/~page
+            std::size_t j = i;
+            while (j < n && !std::isspace(static_cast<unsigned char>(md[j])) &&
+                   md[j] != ')' && md[j] != '>' && md[j] != '"' && md[j] != '\'') {
+                if (md[j] == '~') out.append(kLiteralTilde);
+                else out.push_back(md[j]);
+                ++j;
+            }
+            i = j;
+            atLineStart = false;
             continue;
         }
         if (!inInlineCode && md[i] == '~') {
             if (i + 1 < n && md[i + 1] == '~') {
                 // Leave ~~ or ~~~ (strikethrough / fenced code) untouched
                 while (i < n && md[i] == '~') out.push_back(md[i++]);
+                atLineStart = false;
                 continue;
             }
+            // Do not match ~ preceded by '/' (relative URLs like /~user/~page)
+            bool precededBySlash = (i > 0 && md[i - 1] == '/');
             // Single '~': check if closed by another single '~' with no space/newline
-            if (i + 2 < n && !std::isspace(static_cast<unsigned char>(md[i + 1]))) {
+            if (!precededBySlash && i + 2 < n && !std::isspace(static_cast<unsigned char>(md[i + 1]))) {
                 std::size_t end = i + 1;
                 while (end < n && md[end] != '~' && !std::isspace(static_cast<unsigned char>(md[end]))) {
                     ++end;
@@ -93,11 +150,14 @@ std::string protectSubscriptTokens(std::string_view md) {
                     out.append(md.substr(i + 1, end - (i + 1)));
                     out.append(kSubClose);
                     i = end + 1;
+                    atLineStart = false;
                     continue;
                 }
             }
         }
-        out.push_back(md[i++]);
+        char c = md[i++];
+        out.push_back(c);
+        atLineStart = (c == '\n');
     }
     return out;
 }
@@ -146,8 +206,21 @@ void appendTextWithInlineExtensions(std::string& out, std::string_view text, con
             }
         }
 
+        // Skip URLs verbatim so ~user/~page is not turned into <sub>
+        if (text.substr(i).starts_with("http://") || text.substr(i).starts_with("https://")) {
+            std::size_t j = i;
+            while (j < n && !std::isspace(static_cast<unsigned char>(text[j])) &&
+                   text[j] != ')' && text[j] != '>' && text[j] != '"' && text[j] != '\'') {
+                ++j;
+            }
+            appendHtmlEscaped(out, text.substr(i, j - i));
+            i = j;
+            continue;
+        }
+
         // ~sub~ (single tilde; ~~del~~ is already parsed by md4c as MD_SPAN_DEL)
-        if (opts.enableSub && text[i] == '~' && (i + 1 < n && text[i + 1] != '~') &&
+        if (opts.enableSub && text[i] == '~' && (i == 0 || text[i - 1] != '/') &&
+            (i + 1 < n && text[i + 1] != '~') &&
             !std::isspace(static_cast<unsigned char>(text[i + 1]))) {
             auto end = text.find('~', i + 1);
             if (end != std::string_view::npos && end > i + 1) {
@@ -183,6 +256,13 @@ void appendTextWithInlineExtensions(std::string& out, std::string_view text, con
                     continue;
                 }
             }
+        }
+
+        // Restore protected literal '~' from URLs
+        if (text.substr(i).starts_with(kLiteralTilde)) {
+            out.push_back('~');
+            i += kLiteralTilde.size();
+            continue;
         }
 
         // Normal char (HTML escaped)
@@ -455,15 +535,16 @@ struct RenderState {
             bool safe = MarkdownRenderer::isSafeUrl(href);
             self->safeLinkStack.push_back(safe);
             if (safe) {
+                auto trimmedHref = util::trimView(href);
                 out += "<a href=\"";
-                appendHtmlEscaped(out, href);
+                appendHtmlEscaped(out, trimmedHref);
                 out += "\"";
                 if (d && d->title.text && d->title.size > 0) {
                     out += " title=\"";
                     appendAttrSafe(out, d->title);
                     out += "\"";
                 }
-                if (!href.starts_with('#')) {
+                if (!trimmedHref.starts_with('#')) {
                     out += " target=\"_blank\" rel=\"ugc nofollow noreferrer noopener\"";
                 }
                 out += ">";
@@ -649,28 +730,26 @@ std::string MarkdownRenderer::render(std::string_view markdown) const {
         return renderUncached(markdown);
     }
 
-    std::string key(markdown);
     {
-        std::lock_guard lock(mCacheMutex);
-        if (auto it = mLruMap.find(key); it != mLruMap.end()) {
-            mLruList.splice(mLruList.begin(), mLruList, it->second);
-            return it->second->second;
+        std::shared_lock lock(mCacheMutex);
+        if (auto it = mCacheMap.find(markdown); it != mCacheMap.end()) {
+            return it->second;
         }
     }
 
     std::string rendered = renderUncached(markdown);
     {
-        std::lock_guard lock(mCacheMutex);
-        if (auto it = mLruMap.find(key); it != mLruMap.end()) {
-            mLruList.splice(mLruList.begin(), mLruList, it->second);
-            return it->second->second;
+        std::unique_lock lock(mCacheMutex);
+        if (auto it = mCacheMap.find(markdown); it != mCacheMap.end()) {
+            return it->second;
         }
-        mLruList.emplace_front(key, rendered);
-        mLruMap[key] = mLruList.begin();
-        while (mLruList.size() > mOpts.cacheCapacity) {
-            mLruMap.erase(mLruList.back().first);
-            mLruList.pop_back();
+        while (mCacheMap.size() >= mOpts.cacheCapacity && !mEvictQueue.empty()) {
+            mCacheMap.erase(mEvictQueue.front());
+            mEvictQueue.pop_front();
         }
+        std::string key(markdown);
+        mEvictQueue.push_back(key);
+        mCacheMap.emplace(std::move(key), rendered);
     }
     return rendered;
 }

@@ -6,6 +6,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <wincrypt.h>
 #else
 #include <netdb.h>
 #include <sys/socket.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 #endif
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include "runtime/HttpClient.h"
 #include "runtime/TcpSocket.h"
@@ -96,7 +98,7 @@ bool NotifyService::sendViaResend(std::string_view to, std::string_view subject,
 }
 
 bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, std::string_view htmlBody) const {
-    if (mCfg.smtpHost.empty()) return false;
+    if (mCfg.smtpHost.empty() || !util::isValidEmail(util::trimView(to))) return false;
     runtime::WinsockGuard::ensureInit();
 
 #ifdef _WIN32
@@ -144,7 +146,25 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
     }
 
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (ctx) SSL_CTX_set_default_verify_paths(ctx);
+    if (ctx) {
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        SSL_CTX_set_default_verify_paths(ctx);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+#ifdef _WIN32
+        if (HCERTSTORE hStore = CertOpenSystemStoreA(0, "ROOT")) {
+            X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+            PCCERT_CONTEXT pContext = nullptr;
+            while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != nullptr) {
+                const unsigned char* certBytes = pContext->pbCertEncoded;
+                if (X509* x509 = d2i_X509(nullptr, &certBytes, static_cast<long>(pContext->cbCertEncoded))) {
+                    X509_STORE_add_cert(store, x509);
+                    X509_free(x509);
+                }
+            }
+            CertCloseStore(hStore, 0);
+        }
+#endif
+    }
     SSL* ssl = nullptr;
     auto cleanup = [&]() {
         if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
@@ -158,6 +178,7 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
         if (!ssl) return false;
         SSL_set_fd(ssl, static_cast<int>(sock));
         SSL_set_tlsext_host_name(ssl, mCfg.smtpHost.c_str());
+        SSL_set1_host(ssl, mCfg.smtpHost.c_str());
         return SSL_connect(ssl) == 1;
     };
 

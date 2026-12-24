@@ -2164,6 +2164,584 @@ int main() {
     });
 
     // ========================================================================
+    // CATEGORY 7: ACCOUNT, COMMENT, PRIVACY & HTTP SECURITY + STRESS SUITE
+    // ========================================================================
+
+    runIssue("SEC-ACCT-01", "fixed", "Banned/unverified JWT, OAuth, password-reset & ?state= non-OAuth auth blocked", [&] {
+        smtp.clear();
+        MockHttpServer mockOAuth;
+        Config sCfg;
+        sCfg.oauthUrl = mockOAuth.baseUrl();
+        sCfg.serverUrl = "https://waline.example.com";
+        sCfg.smtpHost = "127.0.0.1";
+        sCfg.smtpPort = smtp.port();
+        sCfg.smtpSecure = false;
+        sCfg.senderEmail = "noreply@site.com";
+        sCfg.syncNotify = true;
+        TestServer sSrv(sCfg);
+
+        std::string admId;
+        std::string admTok = sSrv.registerAndLogin("adm@sec.com", "AdminPass123", "Adm", &admId);
+
+        // 1. ?state=<jwt> MUST NOT authenticate non-OAuth routes!
+        auto rStateDb = runtime::HttpClient::get(sSrv.base + "/api/db?state=" + util::urlEncode(admTok));
+        EXPECT_TRUE(rStateDb.status == 401, "GET /api/db accepted ?state= token! status=" + std::to_string(rStateDb.status));
+        auto rStateTok = runtime::HttpClient::get(sSrv.base + "/api/token?state=" + util::urlEncode(admTok));
+        EXPECT_TRUE(rStateTok.body.find("\"objectId\"") == std::string::npos,
+                    "GET /api/token accepted ?state= token: " + rStateTok.body);
+
+        // 2. Unverified account JWT & password reset rejected
+        std::string pwHash = crypto::hashPassword("VerifyPass123");
+        std::string futureMs = std::to_string(util::nowEpochMs() + 3600000LL);
+        auto rUnv = sSrv.sendJson(
+            "POST", "/api/db?table=Users",
+            "{\"email\":\"unv@sec.com\",\"display_name\":\"Unv\",\"password\":" + json::quoteString(pwHash) +
+            ",\"type\":\"verify:secretcode123456:" + futureMs + "\"}",
+            {{"Authorization", "Bearer " + admTok}}
+        );
+        std::string unvId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rUnv.body).root(), "data"), "objectId")));
+        std::string unvTok = crypto::jwtSignHs256(unvId, sCfg.jwtSecret);
+        auto rUnvSession = runtime::HttpClient::get(sSrv.base + "/api/token", {{"Authorization", "Bearer " + unvTok}});
+        EXPECT_TRUE(rUnvSession.body.find("\"objectId\"") == std::string::npos,
+                    "Unverified user JWT was accepted by resolveSession: " + rUnvSession.body);
+        auto rUnvReset = sSrv.sendJson("PUT", "/api/user/password", R"({"email":"unv@sec.com"})");
+        EXPECT_TRUE(rUnvReset.status == 403 && smtp.emails().empty(),
+                    "Password reset allowed for unverified user: " + std::to_string(rUnvReset.status));
+
+        // 3. OAuth user -> ban -> OAuth login & JWT & password reset all blocked!
+        auto rOAuth = runtime::HttpClient::get(sSrv.base + "/api/oauth?type=github&code=ok&redirect=%2Fui%2Fprofile");
+        EXPECT_TRUE(rOAuth.status == 302, "Initial OAuth login failed");
+        std::string loc = getRespHeader(rOAuth, "Location");
+        std::string oaTok = util::urlDecode(loc.substr(loc.find("token=") + 6), false);
+        auto rOaMe = runtime::HttpClient::get(sSrv.base + "/api/token", {{"Authorization", "Bearer " + oaTok}});
+        std::string oaId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rOaMe.body).root(), "data"), "objectId")));
+
+        // Admin bans the OAuth user
+        auto rBan = sSrv.sendJson("DELETE", "/api/user/" + oaId, "", {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(rBan.status == 200, "Ban failed");
+
+        // Banned user's OAuth callback MUST return 403!
+        auto rOAuthBan = runtime::HttpClient::get(sSrv.base + "/api/oauth?type=github&code=ok&redirect=%2Fui%2Fprofile");
+        EXPECT_TRUE(rOAuthBan.status == 403, "Banned user logged in via OAuth! status=" + std::to_string(rOAuthBan.status));
+
+        // Banned user's existing JWT is rejected
+        auto rBanSess = runtime::HttpClient::get(sSrv.base + "/api/token", {{"Authorization", "Bearer " + oaTok}});
+        EXPECT_TRUE(rBanSess.body.find("\"objectId\"") == std::string::npos, "Banned user JWT still worked!");
+
+        // Banned user password reset is rejected
+        auto rBanReset = sSrv.sendJson("PUT", "/api/user/password", R"({"email":"oauth-victim@test.com"})");
+        EXPECT_TRUE(rBanReset.status == 403 && smtp.emails().empty(), "Banned user got password reset email!");
+    });
+
+    runIssue("SEC-ACCT-02", "fixed", "Password change revokes old JWTs & password-reset token is scoped + single-use", [&] {
+        smtp.clear();
+        Config sCfg;
+        sCfg.disableOAuthDiscovery = true;
+        sCfg.serverUrl = "https://waline.example.com";
+        sCfg.smtpHost = "127.0.0.1";
+        sCfg.smtpPort = smtp.port();
+        sCfg.smtpSecure = false;
+        sCfg.senderEmail = "noreply@site.com";
+        sCfg.syncNotify = true;
+        TestServer sSrv(sCfg);
+
+        std::string admId;
+        std::string tok1 = sSrv.registerAndLogin("owner@pwrev.com", "OldPass123", "Owner", &admId);
+
+        // Change password -> tok1 MUST be immediately revoked!
+        auto rChg = sSrv.sendJson("PUT", "/api/user", R"({"password":"NewPass456"})",
+                                  {{"Authorization", "Bearer " + tok1}});
+        EXPECT_TRUE(rChg.status == 200, "Password change failed: " + rChg.body);
+        auto rOldSess = runtime::HttpClient::get(sSrv.base + "/api/token", {{"Authorization", "Bearer " + tok1}});
+        EXPECT_TRUE(rOldSess.body.find("\"objectId\"") == std::string::npos,
+                    "Old JWT survived password change! " + rOldSess.body);
+        auto rOldDb = runtime::HttpClient::get(sSrv.base + "/api/db", {{"Authorization", "Bearer " + tok1}});
+        EXPECT_TRUE(rOldDb.status == 401, "Old JWT still accessed /api/db after password change!");
+
+        // Trigger password reset -> capture reset token from email
+        smtp.clear();
+        auto rReset = sSrv.sendJson("PUT", "/api/user/password", R"({"email":"owner@pwrev.com"})");
+        EXPECT_TRUE(rReset.status == 200 && smtp.emails().size() == 1, "Reset email not sent: " + rReset.body);
+        std::string mailBody = smtp.emails()[0].bodyDecoded;
+        auto pos = mailBody.find("token=");
+        EXPECT_TRUE(pos != std::string::npos, "Reset email missing token: " + mailBody);
+        auto end = mailBody.find_first_of("\"< \r\n", pos + 6);
+        std::string resetTok = util::urlDecode(mailBody.substr(pos + 6, end - (pos + 6)), false);
+
+        // Reset token MUST NOT access /api/db or post comments!
+        auto rResDb = runtime::HttpClient::get(sSrv.base + "/api/db", {{"Authorization", "Bearer " + resetTok}});
+        EXPECT_TRUE(rResDb.status == 403, "Reset token allowed /api/db! status=" + std::to_string(rResDb.status));
+        auto rResPost = sSrv.sendJson("POST", "/api/comment", R"({"url":"/x","comment":"nope"})",
+                                      {{"Authorization", "Bearer " + resetTok}});
+        EXPECT_TRUE(rResPost.status == 403, "Reset token allowed POST /api/comment!");
+
+        // Reset token CAN inspect /api/token and update own password
+        auto rResMe = runtime::HttpClient::get(sSrv.base + "/api/token", {{"Authorization", "Bearer " + resetTok}});
+        EXPECT_TRUE(rResMe.body.find("\"owner@pwrev.com\"") != std::string::npos, "Reset token failed GET /api/token");
+        auto rResChg = sSrv.sendJson("PUT", "/api/user", R"({"password":"FinalPass789"})",
+                                     {{"Authorization", "Bearer " + resetTok}});
+        EXPECT_TRUE(rResChg.status == 200, "Reset token failed password update: " + rResChg.body);
+
+        // Single-use: reset token MUST be immediately dead after password change!
+        auto rResReuse = sSrv.sendJson("PUT", "/api/user", R"({"password":"Hijack999"})",
+                                       {{"Authorization", "Bearer " + resetTok}});
+        EXPECT_TRUE(rResReuse.status == 401, "Password reset token was reusable! status=" + std::to_string(rResReuse.status));
+    });
+
+    runIssue("SEC-ACCT-03", "fixed", "Auth brute-force rate limiting (429) & single-use TOTP login replay defense", [&] {
+        Config sCfg;
+        sCfg.disableOAuthDiscovery = true;
+        sCfg.authRateLimit = true;
+        TestServer sSrv(sCfg);
+
+        std::string admTok = sSrv.registerAndLogin("rl-admin@sec.com", "GoodPass123", "Adm");
+        std::string uTok = sSrv.registerAndLogin("rl-user@sec.com", "GoodPass123", "User");
+
+        // 1. Weak/invalid 2FA secret rejected on POST /api/token/2fa
+        auto rBadSec = sSrv.sendJson("POST", "/api/token/2fa", R"({"secret":"SHORT","code":"123456"})",
+                                     {{"Authorization", "Bearer " + uTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rBadSec.body).root(), "errno")) != 0,
+                    "Weak 2FA secret accepted!");
+
+        // Enable valid 2FA
+        auto r2faGet = runtime::HttpClient::get(sSrv.base + "/api/token/2fa", {{"Authorization", "Bearer " + uTok}});
+        std::string secret(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r2faGet.body).root(), "data"), "secret")));
+        std::string code = crypto::computeTotp(secret, util::nowEpochSec() / 30);
+        auto r2faEn = sSrv.sendJson("POST", "/api/token/2fa",
+                                    "{\"secret\":\"" + secret + "\",\"code\":\"" + code + "\"}",
+                                    {{"Authorization", "Bearer " + uTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(r2faEn.body).root(), "errno")) == 0, "Enable 2FA failed");
+
+        // First login with TOTP succeeds
+        auto rLog1 = sSrv.sendJson("POST", "/api/token",
+                                   "{\"email\":\"rl-user@sec.com\",\"password\":\"GoodPass123\",\"code\":\"" + code + "\"}");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rLog1.body).root(), "errno")) == 0,
+                    "First 2FA login failed: " + rLog1.body);
+
+        // Immediate replay of exact same TOTP code MUST FAIL!
+        auto rLogReplay = sSrv.sendJson("POST", "/api/token",
+                                        "{\"email\":\"rl-user@sec.com\",\"password\":\"GoodPass123\",\"code\":\"" + code + "\"}");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rLogReplay.body).root(), "errno")) != 0,
+                    "Replayed TOTP code was accepted! " + rLogReplay.body);
+
+        // 2. Brute-force login rate limit -> 10 failures then 429!
+        for (int i = 0; i < 10; ++i) {
+            auto rFail = sSrv.sendJson("POST", "/api/token",
+                                       R"({"email":"rl-admin@sec.com","password":"WrongPassword"})",
+                                       {{"X-Forwarded-For", "198.51.100.200"}});
+            EXPECT_TRUE(rFail.status == 200, "Unexpected status before threshold: " + std::to_string(rFail.status));
+        }
+        auto r429 = sSrv.sendJson("POST", "/api/token",
+                                  R"({"email":"rl-admin@sec.com","password":"GoodPass123"})",
+                                  {{"X-Forwarded-For", "198.51.100.200"}});
+        EXPECT_TRUE(r429.status == 429, "Expected 429 after 10 login failures, got " + std::to_string(r429.status));
+    });
+
+    runIssue("SEC-ACCT-04", "fixed", "PUT /api/user blocks guest label/2fa/url/avatar abuse, self-demotion & email-swap hijack", [&] {
+        Config sCfg;
+        sCfg.disableOAuthDiscovery = true;
+        TestServer sSrv(sCfg);
+
+        std::string admId, gId;
+        std::string admTok = sSrv.registerAndLogin("a4@sec.com", "Admin123", "Adm", &admId);
+        std::string gTok = sSrv.registerAndLogin("g4@sec.com", "Guest123", "Guest", &gId);
+
+        // 1. Guest cannot forge exclusive `label` or `type`
+        auto rLabel = sSrv.sendJson("PUT", "/api/user",
+                                    R"({"display_name":"GuestOk","label":"OfficialAdmin","type":"administrator"})",
+                                    {{"Authorization", "Bearer " + gTok}});
+        EXPECT_TRUE(rLabel.status == 200, "Guest profile update failed: " + rLabel.body);
+        yyjson_val* gd = yyjson_obj_get(json::ReadDoc::parse(rLabel.body).root(), "data");
+        EXPECT_TRUE(yyjson_obj_get(gd, "label") == nullptr && *json::asString(yyjson_obj_get(gd, "type")) == "guest",
+                    "Guest forged label or type: " + rLabel.body);
+
+        // 2. Guest cannot overwrite 2FA with unverified secret via PUT /api/user
+        auto r2faPut = sSrv.sendJson("PUT", "/api/user",
+                                     R"({"2fa":"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"})",
+                                     {{"Authorization", "Bearer " + gTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(r2faPut.body).root(), "errno")) != 0,
+                    "Unverified 2FA accepted via PUT /api/user!");
+
+        // 3. Unsafe javascript: URL / avatar rejected
+        auto rBadUrl = sSrv.sendJson("PUT", "/api/user", R"json({"url":"javascript:alert(1)"})json",
+                                     {{"Authorization", "Bearer " + gTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rBadUrl.body).root(), "errno")) != 0,
+                    "javascript: url accepted!");
+        auto rBadAv = sSrv.sendJson("PUT", "/api/user", R"json({"avatar":"javascript:alert(1)"})json",
+                                    {{"Authorization", "Bearer " + gTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rBadAv.body).root(), "errno")) != 0,
+                    "javascript: avatar accepted!");
+
+        // 4. Admin cannot self-demote or set arbitrary invalid type
+        auto rSelfDemote = sSrv.sendJson("PUT", "/api/user/" + admId, R"({"type":"guest"})",
+                                         {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(rSelfDemote.status == 403, "Admin self-demotion allowed! status=" + std::to_string(rSelfDemote.status));
+        auto rBadType = sSrv.sendJson("PUT", "/api/user/" + gId, R"({"type":"verify:fake:999"})",
+                                      {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rBadType.body).root(), "errno")) != 0,
+                    "Invalid user type accepted!");
+
+        // 5. Two-step anonymous comment hijack by guest via email swap MUST FAIL!
+        auto rVic = sSrv.sendJson("POST", "/api/comment",
+                                  R"({"url":"/hijack","nick":"RealVictim","mail":"victim-anon@blog.com","comment":"My honest comment"})");
+        std::string vicCid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rVic.body).root(), "data"), "objectId")));
+        // Attacker swaps email to victim-anon@blog.com, then swaps away to evil2@sec.com
+        sSrv.sendJson("PUT", "/api/user", R"({"email":"victim-anon@blog.com"})", {{"Authorization", "Bearer " + gTok}});
+        sSrv.sendJson("PUT", "/api/user", R"({"email":"evil2@sec.com","display_name":"Hijacker"})", {{"Authorization", "Bearer " + gTok}});
+        // Verify victim's comment is 100% untouched!
+        auto rCheck = runtime::HttpClient::get(sSrv.base + "/api/comment?type=list&owner=all",
+                                               {{"Authorization", "Bearer " + admTok}});
+        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rCheck.body).root(), "data"), "data");
+        yyjson_val* row0 = yyjson_arr_get_first(arr);
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(row0, "objectId")) == vicCid &&
+                    *json::asString(yyjson_obj_get(row0, "mail")) == "victim-anon@blog.com" &&
+                    *json::asString(yyjson_obj_get(row0, "nick")) == "RealVictim",
+                    "Guest hijacked anonymous victim's comment via email swap! " + rCheck.body);
+    });
+
+    runIssue("SEC-ACCT-05", "fixed", "Anonymous spoofing registered/admin email forced to waiting & OAuth mail spoof blocked", [&] {
+        Config sCfg;
+        sCfg.disableOAuthDiscovery = true;
+        sCfg.audit = false; // Even with audit OFF!
+        sCfg.authorEmail = "author-only@blog.com";
+        TestServer sSrv(sCfg);
+
+        std::string admId;
+        std::string admTok = sSrv.registerAndLogin("real-admin@blog.com", "Admin123", "RealAdmin", &admId);
+        sSrv.registerAndLogin("real-guest@blog.com", "Guest123", "RealGuest");
+
+        // Spoofing admin email anonymously -> forced to waiting, NOT in admin's owner=mine!
+        auto rSpAdm = sSrv.sendJson("POST", "/api/comment",
+                                    R"({"url":"/imp","nick":"RealAdmin","mail":"REAL-ADMIN@blog.com","comment":"Fake admin announcement"})");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rSpAdm.body).root(), "data"), "status")) == "waiting",
+                    "Spoofed admin comment published as approved! " + rSpAdm.body);
+        auto rMine = runtime::HttpClient::get(sSrv.base + "/api/comment?type=list&owner=mine",
+                                              {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(yyjson_arr_size(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rMine.body).root(), "data"), "data")) == 0,
+                    "Spoofed waiting comment polluted admin owner=mine!");
+
+        // Spoofing registered guest email anonymously -> forced to waiting!
+        auto rSpGuest = sSrv.sendJson("POST", "/api/comment",
+                                      R"({"url":"/imp","nick":"RealGuest","mail":"real-guest@blog.com","comment":"Fake guest"})");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rSpGuest.body).root(), "data"), "status")) == "waiting",
+                    "Spoofed guest comment published as approved!");
+
+        // Spoofing AUTHOR_EMAIL anonymously -> forced to waiting!
+        auto rSpAuth = sSrv.sendJson("POST", "/api/comment",
+                                     R"({"url":"/imp","nick":"Author","mail":"author-only@blog.com","comment":"Fake author"})");
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rSpAuth.body).root(), "data"), "status")) == "waiting",
+                    "Spoofed AUTHOR_EMAIL comment published as approved!");
+
+        // OAuth-only user with empty email cannot inject forged mail in POST /api/comment
+        std::string oaTok = sSrv.registerAndLogin("oa-tmp@blog.com", "Pass123", "OAuthOnly");
+        auto rMe = runtime::HttpClient::get(sSrv.base + "/api/token", {{"Authorization", "Bearer " + oaTok}});
+        std::string oaId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rMe.body).root(), "data"), "objectId")));
+        sSrv.sendJson("PUT", "/api/db?table=Users&objectId=" + oaId, R"({"email":""})", {{"Authorization", "Bearer " + admTok}});
+        auto rOaPost = sSrv.sendJson("POST", "/api/comment",
+                                     R"({"url":"/imp","mail":"real-admin@blog.com","nick":"SpoofNick","comment":"OAuth comment"})",
+                                     {{"Authorization", "Bearer " + oaTok}});
+        std::string oaCid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rOaPost.body).root(), "data"), "objectId")));
+        auto rDb = runtime::HttpClient::get(sSrv.base + "/api/db", {{"Authorization", "Bearer " + admTok}});
+        yyjson_val* cmts = yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rDb.body).root(), "data"), "data"), "Comment");
+        std::size_t idx = 0, max = 0; yyjson_val* it = nullptr;
+        bool checkedOa = false;
+        yyjson_arr_foreach(cmts, idx, max, it) {
+            if (*json::asString(yyjson_obj_get(it, "objectId")) == oaCid) {
+                yyjson_val* mv = yyjson_obj_get(it, "mail");
+                EXPECT_TRUE(yyjson_is_null(mv) || *json::asString(mv) == "",
+                            "OAuth user with empty email injected forged mail into DB!");
+                EXPECT_TRUE(*json::asString(yyjson_obj_get(it, "nick")) == "OAuthOnly",
+                            "OAuth user forged nick into DB!");
+                checkedOa = true;
+            }
+        }
+        EXPECT_TRUE(checkedOa, "OAuth comment not found in DB");
+    });
+
+    runIssue("SEC-CMT-01", "fixed", "Comment anti-tampering: like forgery, edit audit/spam bypass, cross-page pid, DELETE /0 & column DoS", [&] {
+        Config sCfg;
+        sCfg.disableOAuthDiscovery = true;
+        sCfg.forbiddenWords = {"badword"};
+        sCfg.disallowIpList = {"198.51.100.99"};
+        TestServer sSrv(sCfg);
+
+        std::string admTok = sSrv.registerAndLogin("a@cmt.com", "Admin123", "Adm");
+        std::string gATok = sSrv.registerAndLogin("ga@cmt.com", "GuestA123", "GA");
+        std::string gBTok = sSrv.registerAndLogin("gb@cmt.com", "GuestB123", "GB");
+
+        auto rA = sSrv.sendJson("POST", "/api/comment", R"({"url":"/cmt","comment":"Clean text"})",
+                                {{"Authorization", "Bearer " + gATok}});
+        std::string cidA(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rA.body).root(), "data"), "objectId")));
+
+        // 1. Guest A cannot forge numeric like count
+        auto rForgeLike = sSrv.sendJson("PUT", "/api/comment/" + cidA, R"({"like":99999})",
+                                        {{"Authorization", "Bearer " + gATok}});
+        EXPECT_TRUE(rForgeLike.status == 403, "Guest forged numeric like count! status=" + std::to_string(rForgeLike.status));
+        auto rForgeCombo = sSrv.sendJson("PUT", "/api/comment/" + cidA, R"({"comment":"Edited","like":99999})",
+                                         {{"Authorization", "Bearer " + gATok}});
+        EXPECT_TRUE(rForgeCombo.status == 403, "Guest forged numeric like with edit!");
+
+        // 2. Guest B cannot edit or delete Guest A's comment
+        auto rEditB = sSrv.sendJson("PUT", "/api/comment/" + cidA, R"({"comment":"Hacked"})",
+                                    {{"Authorization", "Bearer " + gBTok}});
+        EXPECT_TRUE(rEditB.status == 403, "Guest B edited Guest A comment!");
+        auto rDelB = sSrv.sendJson("DELETE", "/api/comment/" + cidA, "", {{"Authorization", "Bearer " + gBTok}});
+        EXPECT_TRUE(rDelB.status == 403, "Guest B deleted Guest A comment!");
+
+        // 3. Guest A editing own comment to contain forbidden word -> flipped to spam; cannot edit spam back!
+        auto rSpamEdit = sSrv.sendJson("PUT", "/api/comment/" + cidA, R"({"comment":"Now has badword inside"})",
+                                       {{"Authorization", "Bearer " + gATok}});
+        EXPECT_TRUE(rSpamEdit.status == 200 &&
+                    *json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rSpamEdit.body).root(), "data"), "status")) == "spam",
+                    "Forbidden word edit bypassed spam check: " + rSpamEdit.body);
+        auto rUnspam = sSrv.sendJson("PUT", "/api/comment/" + cidA, R"({"comment":"Back to clean"})",
+                                     {{"Authorization", "Bearer " + gATok}});
+        EXPECT_TRUE(rUnspam.status == 403, "Guest edited spam-flagged comment!");
+
+        // 4. Cross-page pid/rid injection & unsafe javascript: link rejected
+        auto rOtherPage = sSrv.sendJson("POST", "/api/comment", R"({"url":"/page-other","nick":"X","comment":"Other"})");
+        std::string otherCid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rOtherPage.body).root(), "data"), "objectId")));
+        auto rCrossReply = sSrv.sendJson("POST", "/api/comment",
+                                         "{\"url\":\"/cmt\",\"nick\":\"Y\",\"comment\":\"Cross\",\"pid\":\"" + otherCid + "\",\"rid\":\"" + otherCid + "\"}");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rCrossReply.body).root(), "errno")) != 0,
+                    "Cross-page pid/rid reply was accepted!");
+        auto rJsLink = sSrv.sendJson("POST", "/api/comment",
+                                     R"json({"url":"/cmt","nick":"Y","link":"javascript:alert(1)","comment":"XSS link"})json");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rJsLink.body).root(), "errno")) != 0,
+                    "javascript: comment link was accepted!");
+
+        // 5. DELETE /api/comment/0 rejected and does NOT wipe rows with pid='0'/rid='0'
+        sSrv.sendJson("POST", "/api/db?table=Comment",
+                      R"({"url":"/keep0","nick":"K","comment":"Keep me","pid":"0","rid":"0","status":"approved"})",
+                      {{"Authorization", "Bearer " + admTok}});
+        auto rDel0 = sSrv.sendJson("DELETE", "/api/comment/0", "", {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rDel0.body).root(), "errno")) != 0,
+                    "DELETE /api/comment/0 was not rejected!");
+        auto rKeep = runtime::HttpClient::get(sSrv.base + "/api/comment?path=%2Fkeep0");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rKeep.body).root(), "data"), "count")) == 1,
+                    "DELETE /api/comment/0 wiped root comment with pid='0'!");
+
+        // 6. Arbitrary Counter column creation DoS rejected on POST /api/article
+        auto rEvilCol = sSrv.sendJson("POST", "/api/article", R"({"path":"/a","type":"evil_col_dos","action":"inc"})");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rEvilCol.body).root(), "errno")) != 0,
+                    "Arbitrary dynamic Counter column accepted on public POST /api/article!");
+
+        // 7. Disallowed IP blocked on like and article counter too
+        auto rBanLike = sSrv.sendJson("PUT", "/api/comment/" + otherCid, R"({"like":true})",
+                                      {{"X-Forwarded-For", "198.51.100.99"}});
+        EXPECT_TRUE(rBanLike.status == 403, "Disallowed IP allowed to like comment!");
+        auto rBanArt = sSrv.sendJson("POST", "/api/article", R"({"path":"/a","type":"time","action":"inc"})",
+                                     {{"X-Forwarded-For", "198.51.100.99"}});
+        EXPECT_TRUE(rBanArt.status == 403, "Disallowed IP allowed to increment article counter!");
+
+        // 8. Audit re-moderation on guest edit when audit=true
+        Config auditCfg;
+        auditCfg.disableOAuthDiscovery = true;
+        auditCfg.audit = true;
+        TestServer aSrv(auditCfg);
+        std::string aaTok = aSrv.registerAndLogin("aa@cmt.com", "Admin123", "AA");
+        std::string agTok = aSrv.registerAndLogin("ag@cmt.com", "Guest123", "AG");
+        auto rAg = aSrv.sendJson("POST", "/api/comment", R"({"url":"/aud","comment":"Innocent"})",
+                                 {{"Authorization", "Bearer " + agTok}});
+        std::string agCid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rAg.body).root(), "data"), "objectId")));
+        aSrv.sendJson("PUT", "/api/comment/" + agCid, R"({"status":"approved"})", {{"Authorization", "Bearer " + aaTok}});
+        auto rAgEdit = aSrv.sendJson("PUT", "/api/comment/" + agCid, R"({"comment":"Changed after approval"})",
+                                     {{"Authorization", "Bearer " + agTok}});
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rAgEdit.body).root(), "data"), "status")) == "waiting",
+                    "Edited comment did not return to waiting under COMMENT_AUDIT=true!");
+    });
+
+    runIssue("SEC-PRIV-01", "fixed", "Privacy: zero QQ-mail/IP/UA/orig/2FA-secret/verify-token leaks & leaderboard spam guard", [&] {
+        Config pCfg;
+        pCfg.disableOAuthDiscovery = true;
+        pCfg.disableUserAgent = true;
+        pCfg.forbiddenWords = {"evilspam"};
+        TestServer pSrv(pCfg);
+
+        std::string admTok = pSrv.registerAndLogin("adm@priv.com", "Admin123", "Admin");
+        std::string uATok = pSrv.registerAndLogin("ua@priv.com", "UserA123", "UserA");
+        std::string uBTok = pSrv.registerAndLogin("ub@priv.com", "UserB123", "UserB");
+
+        // Enable 2FA on UserA and verify 2FA secret NEVER leaks in /api/token or /api/user
+        auto r2g = runtime::HttpClient::get(pSrv.base + "/api/token/2fa", {{"Authorization", "Bearer " + uATok}});
+        std::string sec2fa(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r2g.body).root(), "data"), "secret")));
+        std::string totp = crypto::computeTotp(sec2fa, util::nowEpochSec() / 30);
+        pSrv.sendJson("POST", "/api/token/2fa", "{\"secret\":\"" + sec2fa + "\",\"code\":\"" + totp + "\"}",
+                      {{"Authorization", "Bearer " + uATok}});
+
+        auto rTokMe = runtime::HttpClient::get(pSrv.base + "/api/token", {{"Authorization", "Bearer " + uATok}});
+        EXPECT_TRUE(rTokMe.body.find(sec2fa) == std::string::npos, "GET /api/token leaked raw 2FA secret!");
+        EXPECT_TRUE(yyjson_is_bool(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rTokMe.body).root(), "data"), "2fa")),
+                    "GET /api/token should expose boolean 2fa flag for self");
+        EXPECT_TRUE(getRespHeader(rTokMe, "Cache-Control").find("no-store") != std::string::npos,
+                    "GET /api/token missing Cache-Control: no-store");
+
+        auto rAdmUsers = runtime::HttpClient::get(pSrv.base + "/api/user", {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(rAdmUsers.body.find(sec2fa) == std::string::npos, "Admin GET /api/user leaked raw 2FA secret!");
+        EXPECT_TRUE(rAdmUsers.body.find("$2b$") == std::string::npos, "Admin GET /api/user leaked password hash!");
+
+        // Anonymous QQ-email commenter: plaintext QQ number MUST NOT leak in avatar/recent/leaderboard/RSS!
+        auto rQq = pSrv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/priv","nick":"XiaoMing","mail":"987654321@qq.com","comment":"Secret markdown **body**"})",
+            {{"X-Forwarded-For", "198.51.100.88"}, {"User-Agent", "SuperUniqueUA/9.9"}}
+        );
+        EXPECT_TRUE(rQq.status == 200, "QQ post failed");
+        EXPECT_TRUE(rQq.body.find("987654321") == std::string::npos, "POST response leaked QQ number from private mail: " + rQq.body);
+
+        // Spam comment with same email MUST NOT deface XiaoMing on public leaderboard
+        pSrv.sendJson("POST", "/api/comment",
+                      R"({"url":"/priv","nick":"SPAM_DEFACE","mail":"987654321@qq.com","link":"https://evil.spam","comment":"buy evilspam"})");
+
+        auto rPub = runtime::HttpClient::get(pSrv.base + "/api/comment?path=%2Fpriv");
+        EXPECT_TRUE(rPub.body.find("987654321") == std::string::npos &&
+                    rPub.body.find("198.51.100.88") == std::string::npos &&
+                    rPub.body.find("SuperUniqueUA") == std::string::npos &&
+                    rPub.body.find("\"mail\"") == std::string::npos &&
+                    rPub.body.find("\"ip\"") == std::string::npos &&
+                    rPub.body.find("\"ua\"") == std::string::npos &&
+                    rPub.body.find("\"browser\"") == std::string::npos &&
+                    rPub.body.find("\"orig\"") == std::string::npos,
+                    "Public GET /api/comment leaked private fields: " + rPub.body);
+
+        auto rTop = runtime::HttpClient::get(pSrv.base + "/api/user?pageSize=10");
+        EXPECT_TRUE(rTop.body.find("987654321") == std::string::npos &&
+                    rTop.body.find("SPAM_DEFACE") == std::string::npos &&
+                    rTop.body.find("XiaoMing") != std::string::npos,
+                    "Public leaderboard leaked QQ or allowed spam defacement: " + rTop.body);
+
+        auto rRss = runtime::HttpClient::get(pSrv.base + "/api/comment/rss?path=%2Fpriv");
+        EXPECT_TRUE(rRss.body.find("987654321") == std::string::npos &&
+                    rRss.body.find("evilspam") == std::string::npos,
+                    "RSS leaked QQ or spam!");
+
+        // Logged-in UserA posts comment; UserB MUST NOT see UserA's `orig` raw markdown!
+        pSrv.sendJson("POST", "/api/comment", R"({"url":"/priv-orig","comment":"UserA raw **secret**"})",
+                      {{"Authorization", "Bearer " + uATok}});
+        auto rAsB = runtime::HttpClient::get(pSrv.base + "/api/comment?path=%2Fpriv-orig",
+                                             {{"Authorization", "Bearer " + uBTok}});
+        EXPECT_TRUE(rAsB.body.find("\"orig\"") == std::string::npos,
+                    "Logged-in UserB received UserA's raw `orig` markdown: " + rAsB.body);
+        auto rAsA = runtime::HttpClient::get(pSrv.base + "/api/comment?path=%2Fpriv-orig",
+                                             {{"Authorization", "Bearer " + uATok}});
+        EXPECT_TRUE(rAsA.body.find("\"orig\"") != std::string::npos,
+                    "Author UserA did not receive own `orig` markdown!");
+
+        // Unverified user's verify:<token>:<exp> MUST NOT leak in public comment `type` or admin user list!
+        std::string unvHash = crypto::hashPassword("P123");
+        auto rUnvU = pSrv.sendJson(
+            "POST", "/api/db?table=Users",
+            "{\"email\":\"vtok@priv.com\",\"display_name\":\"VTok\",\"password\":" + json::quoteString(unvHash) +
+            ",\"type\":\"verify:SUPER_SECRET_VERIFY_TOKEN:9999999999999\"}",
+            {{"Authorization", "Bearer " + admTok}}
+        );
+        std::string vUid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rUnvU.body).root(), "data"), "objectId")));
+        pSrv.sendJson("POST", "/api/db?table=Comment",
+                      "{\"url\":\"/priv-vtok\",\"user_id\":\"" + vUid + "\",\"comment\":\"Imported\",\"status\":\"approved\"}",
+                      {{"Authorization", "Bearer " + admTok}});
+        auto rVPub = runtime::HttpClient::get(pSrv.base + "/api/comment?path=%2Fpriv-vtok");
+        EXPECT_TRUE(rVPub.body.find("SUPER_SECRET_VERIFY_TOKEN") == std::string::npos,
+                    "Public GET /api/comment leaked raw verify token!");
+        auto rVAdm = runtime::HttpClient::get(pSrv.base + "/api/user?pageSize=50",
+                                              {{"Authorization", "Bearer " + admTok}});
+        EXPECT_TRUE(rVAdm.body.find("SUPER_SECRET_VERIFY_TOKEN") == std::string::npos,
+                    "Admin GET /api/user leaked raw verify token!");
+    });
+
+    runIssue("SEC-HTTP-01", "fixed", "HTTP smuggling (CL+TE / dup CL), header injection, security headers & concurrent stress", [&] {
+        // 1. Conflicting Content-Length -> 400
+        std::string respDupCl = rawTcpExchange(
+            srv.port,
+            "POST /api/article HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\n12345"
+        );
+        EXPECT_TRUE(respDupCl.find("HTTP/1.1 400") != std::string::npos,
+                    "Conflicting Content-Length not rejected with 400: " + respDupCl.substr(0, 200));
+
+        // 2. Both Transfer-Encoding: chunked and Content-Length -> 400
+        std::string respClTe = rawTcpExchange(
+            srv.port,
+            "POST /api/article HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        );
+        EXPECT_TRUE(respClTe.find("HTTP/1.1 400") != std::string::npos,
+                    "CL+TE request smuggling not rejected with 400: " + respClTe.substr(0, 200));
+
+        // 3. Host / X-Forwarded-Host injection sanitized; X-Frame-Options & X-Content-Type-Options present
+        std::string respUi = rawTcpExchange(
+            srv.port,
+            "GET /ui/ HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Host: evil.com/inject\r\nConnection: close\r\n\r\n"
+        );
+        EXPECT_TRUE(respUi.find("evil.com") == std::string::npos &&
+                    respUi.find("X-Frame-Options: SAMEORIGIN") != std::string::npos &&
+                    respUi.find("X-Content-Type-Options: nosniff") != std::string::npos,
+                    "Host injection or missing security headers on /ui/: " + respUi.substr(0, 500));
+
+        // 4. Malformed CF-Connecting-IP rejected (falls back to real peer 127.0.0.1)
+        auto rBadIp = srv.sendJson(
+            "POST", "/api/comment",
+            R"({"url":"/bad-ip","nick":"U","comment":"Check IP validation"})",
+            {{"CF-Connecting-IP", "evil<script>1.2.3.4"}}
+        );
+        EXPECT_TRUE(rBadIp.status == 200, "Post with bad CF-Connecting-IP failed");
+        auto rBadIpAdmin = runtime::HttpClient::get(
+            srv.base + "/api/comment?path=%2Fbad-ip",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rBadIpAdmin.body.find("\"ip\":\"127.0.0.1\"") != std::string::npos,
+                    "Malformed CF-Connecting-IP was trusted: " + rBadIpAdmin.body);
+
+        // 5. Keyword LIKE wildcard escaping (% and _ treated as literals) & form-urlencoded POST
+        auto rForm = runtime::HttpClient::postForm(
+            srv.base + "/api/comment",
+            "url=%2Fkw-test&nick=FormUser&comment=Discount+100%25+off_now"
+        );
+        EXPECT_TRUE(rForm.status == 200, "Form-urlencoded comment post failed: " + rForm.body);
+        auto rKwMatch = runtime::HttpClient::get(
+            srv.base + "/api/comment?type=list&keyword=100%25",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rKwMatch.body.find("100%") != std::string::npos, "Literal % keyword search missed!");
+        auto rKwNoWildcard = runtime::HttpClient::get(
+            srv.base + "/api/comment?type=list&keyword=%25%25%25",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(yyjson_arr_size(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rKwNoWildcard.body).root(), "data"), "data")) == 0,
+                    "Unescaped %%% wildcard matched unrelated comments!");
+
+        // 6. Concurrent multi-thread functional stress (8 threads x mixed comment writes + counter inc + reads)
+        std::atomic<int> stressErrs{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int i = 0; i < 10; ++i) {
+                    auto rc = runtime::HttpClient::postJson(
+                        srv.base + "/api/comment",
+                        "{\"url\":\"/stress-mt\",\"nick\":\"T" + std::to_string(t) +
+                        "\",\"comment\":\"Msg " + std::to_string(t) + "-" + std::to_string(i) + "\"}"
+                    );
+                    if (rc.status != 200 || rc.body.find("\"errno\":0") == std::string::npos) ++stressErrs;
+                    auto ra = runtime::HttpClient::postJson(
+                        srv.base + "/api/article",
+                        R"({"path":"/stress-mt","type":"time","action":"inc"})"
+                    );
+                    if (ra.status != 200 || ra.body.find("\"errno\":0") == std::string::npos) ++stressErrs;
+                    auto rg = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fstress-mt&page=1&pageSize=10");
+                    if (rg.status != 200 || rg.body.find("\"errno\":0") == std::string::npos) ++stressErrs;
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        EXPECT_TRUE(stressErrs.load() == 0, "Concurrent stress had " + std::to_string(stressErrs.load()) + " errors!");
+
+        auto rFinalCnt = runtime::HttpClient::get(srv.base + "/api/comment?type=count&url=%2Fstress-mt");
+        int64_t finalComments = *json::asInt(yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rFinalCnt.body).root(), "data")));
+        auto rFinalArt = runtime::HttpClient::get(srv.base + "/api/article?path=%2Fstress-mt&type=time");
+        int64_t finalViews = *json::asInt(yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rFinalArt.body).root(), "data")), "time"));
+        EXPECT_TRUE(finalComments == 80 && finalViews == 80,
+                    "Concurrent stress count mismatch: comments=" + std::to_string(finalComments) +
+                    " views=" + std::to_string(finalViews));
+    });
+
+    // ========================================================================
     // Final Summary
     // ========================================================================
     int passed = 0, reproduced = 0;

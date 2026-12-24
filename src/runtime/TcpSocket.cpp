@@ -338,7 +338,18 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
         IoContext* io;
         WSABUF wsaBuf;
         int timeoutMs;
-        TimerHandle timer;
+        IoTimerNode timerNode;
+
+        ~RecvAwaiter() noexcept {
+            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                io->cancelIoTimer(timerNode);
+            }
+        }
+
+        static void onTimeout(void* p) noexcept {
+            auto* self = static_cast<RecvAwaiter*>(p);
+            CancelIoEx(reinterpret_cast<HANDLE>(self->sock), static_cast<OVERLAPPED*>(self));
+        }
 
         bool await_ready() const noexcept { return false; }
 
@@ -353,11 +364,7 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
             int err = WSAGetLastError();
             if (err == WSA_IO_PENDING) {
                 if (timeoutMs > 0 && io) {
-                    SOCKET s = sock;
-                    OVERLAPPED* ov = static_cast<OVERLAPPED*>(this);
-                    timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [s, ov]() {
-                        CancelIoEx(reinterpret_cast<HANDLE>(s), ov);
-                    });
+                    io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                 }
                 return true;
             }
@@ -366,7 +373,9 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
         }
 
         IoResult await_resume() noexcept {
-            timer.cancel();
+            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                io->cancelIoTimer(timerNode);
+            }
             return IoResult{bytesTransferred, static_cast<int>(errorCode)};
         }
     };
@@ -395,33 +404,45 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
                 IoContext* io;
                 int fd;
                 int timeoutMs;
-                TimerHandle timer;
+                IoTimerNode timerNode;
                 bool timedOut = false;
+
+                ~WaitReadTimeout() noexcept {
+                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                        io->cancelIoTimer(timerNode);
+                    }
+                }
+
+                static void onTimeout(void* p) noexcept {
+                    auto* self = static_cast<WaitReadTimeout*>(p);
+                    if (auto waiter = self->io->takeReadWaiter(self->fd)) {
+                        self->timedOut = true;
+                        waiter.resume();
+                    }
+                }
 
                 bool await_ready() const noexcept { return false; }
 
                 void await_suspend(std::coroutine_handle<> h) {
                     io->watchRead(fd, h);
                     if (timeoutMs > 0) {
-                        int targetFd = fd;
-                        IoContext* targetIo = io;
-                        bool* flag = &timedOut;
-                        timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [targetIo, targetFd, flag]() {
-                            if (auto waiter = targetIo->takeReadWaiter(targetFd)) {
-                                *flag = true;
-                                waiter.resume();
-                            }
-                        });
+                        io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                     }
                 }
 
                 bool await_resume() noexcept {
-                    timer.cancel();
+                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                        io->cancelIoTimer(timerNode);
+                    }
                     return timedOut;
                 }
             };
 
-            bool timedOut = co_await WaitReadTimeout{mIo, mFd, timeoutMs, {}, false};
+            WaitReadTimeout waitAw{};
+            waitAw.io = mIo;
+            waitAw.fd = mFd;
+            waitAw.timeoutMs = timeoutMs;
+            bool timedOut = co_await waitAw;
             if (timedOut) co_return IoResult{0, ETIMEDOUT};
             continue;
         }
@@ -454,7 +475,18 @@ coro::Task<int> TcpSocket::sendvAll(
             WSABUF bufs[2];
             DWORD bufCount;
             int timeoutMs;
-            TimerHandle timer;
+            IoTimerNode timerNode;
+
+            ~SendAwaiter() noexcept {
+                if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                    io->cancelIoTimer(timerNode);
+                }
+            }
+
+            static void onTimeout(void* p) noexcept {
+                auto* self = static_cast<SendAwaiter*>(p);
+                CancelIoEx(reinterpret_cast<HANDLE>(self->sock), static_cast<OVERLAPPED*>(self));
+            }
 
             bool await_ready() const noexcept { return false; }
 
@@ -468,11 +500,7 @@ coro::Task<int> TcpSocket::sendvAll(
                 int err = WSAGetLastError();
                 if (err == WSA_IO_PENDING) {
                     if (timeoutMs > 0 && io) {
-                        SOCKET s = sock;
-                        OVERLAPPED* ov = static_cast<OVERLAPPED*>(this);
-                        timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [s, ov]() {
-                            CancelIoEx(reinterpret_cast<HANDLE>(s), ov);
-                        });
+                        io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                     }
                     return true;
                 }
@@ -481,7 +509,9 @@ coro::Task<int> TcpSocket::sendvAll(
             }
 
             IoResult await_resume() noexcept {
-                timer.cancel();
+                if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                    io->cancelIoTimer(timerNode);
+                }
                 return IoResult{bytesTransferred, static_cast<int>(errorCode)};
             }
         };
@@ -573,33 +603,45 @@ coro::Task<int> TcpSocket::sendvAll(
                 IoContext* io;
                 int fd;
                 int timeoutMs;
-                TimerHandle timer;
+                IoTimerNode timerNode;
                 bool timedOut = false;
+
+                ~WaitWriteTimeout() noexcept {
+                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                        io->cancelIoTimer(timerNode);
+                    }
+                }
+
+                static void onTimeout(void* p) noexcept {
+                    auto* self = static_cast<WaitWriteTimeout*>(p);
+                    if (auto waiter = self->io->takeWriteWaiter(self->fd)) {
+                        self->timedOut = true;
+                        waiter.resume();
+                    }
+                }
 
                 bool await_ready() const noexcept { return false; }
 
                 void await_suspend(std::coroutine_handle<> h) {
                     io->watchWrite(fd, h);
                     if (timeoutMs > 0) {
-                        int targetFd = fd;
-                        IoContext* targetIo = io;
-                        bool* flag = &timedOut;
-                        timer = io->addTimer(std::chrono::milliseconds(timeoutMs), [targetIo, targetFd, flag]() {
-                            if (auto waiter = targetIo->takeWriteWaiter(targetFd)) {
-                                *flag = true;
-                                waiter.resume();
-                            }
-                        });
+                        io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                     }
                 }
 
                 bool await_resume() noexcept {
-                    timer.cancel();
+                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                        io->cancelIoTimer(timerNode);
+                    }
                     return timedOut;
                 }
             };
 
-            bool timedOut = co_await WaitWriteTimeout{mIo, mFd, timeoutMs, {}, false};
+            WaitWriteTimeout waitAw{};
+            waitAw.io = mIo;
+            waitAw.fd = mFd;
+            waitAw.timeoutMs = timeoutMs;
+            bool timedOut = co_await waitAw;
             if (timedOut) co_return ETIMEDOUT;
             continue;
         }

@@ -194,6 +194,7 @@ Config Config::loadFromEnvironment(const std::string& envFilePath) {
     cfg.readCacheMaxBytes = static_cast<std::size_t>(readCacheKb) * 1024u;
     cfg.httpIdleTimeoutSec = std::max(5, env.getInt("XALINE_IDLE_TIMEOUT", 30));
     cfg.httpReadTimeoutSec = std::max(5, env.getInt("XALINE_READ_TIMEOUT", 15));
+    cfg.maxConnections = static_cast<std::size_t>(std::max(16, env.getInt("XALINE_MAX_CONNS", 2048)));
     cfg.trustProxy = env.getBool("TRUST_PROXY", true);
     cfg.logLevel = util::toLower(env.getStr("LOG_LEVEL", env.getStr("XALINE_LOG_LEVEL", "info")));
 
@@ -221,6 +222,8 @@ Config Config::loadFromEnvironment(const std::string& envFilePath) {
         cfg.jwtSecret = crypto::randomHex(32);
         log::warn("JWT_TOKEN is not set; generated an ephemeral secret (tokens reset on restart).");
     }
+    cfg.jwtTtlSec = std::max<int64_t>(0, env.getInt("XALINE_JWT_TTL", 30 * 86400));
+    cfg.authRateLimit = env.getBool("XALINE_AUTH_RATE_LIMIT", true);
 
     cfg.serverUrl = env.getStr("SERVER_URL", "");
     cfg.siteName = env.getStr("SITE_NAME", "Waline");
@@ -274,6 +277,7 @@ Config Config::loadFromEnvironment(const std::string& envFilePath) {
         cfg.avatarProxy = *ap;
     }
     cfg.gravatarStr = env.getStr("GRAVATAR_STR", "");
+    cfg.exposeQqAvatarFromMail = env.getBool("XALINE_QQ_AVATAR_FROM_MAIL", false);
     cfg.ip2regionDbV4 = env.getStr("IP2REGION_DB_V4", env.getStr("IP2REGION_DB", ""));
     cfg.ip2regionDbV6 = env.getStr("IP2REGION_DB_V6", "");
     cfg.regionLookupUrl = env.getStr("REGION_LOOKUP_URL", "");

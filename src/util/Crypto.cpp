@@ -8,7 +8,12 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/opensslv.h>
 #include <openssl/rand.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#endif
 
 #include "util/Json.h"
 #include "util/StringUtil.h"
@@ -360,7 +365,7 @@ std::string toHex(const uint8_t* data, std::size_t len) {
     return out;
 }
 
-std::vector<uint8_t> evpDigest(const EVP_MD* md, std::string_view data) {
+std::size_t evpDigestStack(const EVP_MD* md, std::string_view data, uint8_t out[EVP_MAX_MD_SIZE]) {
     struct TlsMdCtx {
         EVP_MD_CTX* ctx = nullptr;
         TlsMdCtx() : ctx(EVP_MD_CTX_new()) {}
@@ -370,27 +375,70 @@ std::vector<uint8_t> evpDigest(const EVP_MD* md, std::string_view data) {
     if (!tls.ctx) throw std::runtime_error("EVP_MD_CTX_new failed");
 
     unsigned int outLen = 0;
-    std::vector<uint8_t> out(EVP_MAX_MD_SIZE);
     bool ok = EVP_DigestInit_ex(tls.ctx, md, nullptr) == 1 &&
               EVP_DigestUpdate(tls.ctx, data.data(), data.size()) == 1 &&
-              EVP_DigestFinal_ex(tls.ctx, out.data(), &outLen) == 1;
+              EVP_DigestFinal_ex(tls.ctx, out, &outLen) == 1;
     if (!ok) throw std::runtime_error("EVP_Digest failed");
-    out.resize(outLen);
-    return out;
+    return static_cast<std::size_t>(outLen);
 }
 
-std::vector<uint8_t> hmacDigest(const EVP_MD* md, std::string_view key, std::string_view data) {
+std::vector<uint8_t> evpDigest(const EVP_MD* md, std::string_view data) {
+    uint8_t buf[EVP_MAX_MD_SIZE];
+    std::size_t len = evpDigestStack(md, data, buf);
+    return std::vector<uint8_t>(buf, buf + len);
+}
+
+std::size_t hmacDigestStack(const EVP_MD* md, std::string_view key, std::string_view data, uint8_t out[EVP_MAX_MD_SIZE]) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    // Reuse thread_local EVP_MAC + EVP_MAC_CTX to eliminate OpenSSL 3 per-call provider fetch & heap allocs!
+    const char* digestName = (md == EVP_sha256()) ? "SHA256"
+                           : (md == EVP_sha1())   ? "SHA1"
+                           : nullptr;
+    if (digestName) {
+        struct TlsHmac {
+            EVP_MAC* mac = nullptr;
+            EVP_MAC_CTX* ctx = nullptr;
+            TlsHmac() {
+                mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+                if (mac) ctx = EVP_MAC_CTX_new(mac);
+            }
+            ~TlsHmac() {
+                if (ctx) EVP_MAC_CTX_free(ctx);
+                if (mac) EVP_MAC_free(mac);
+            }
+        };
+        thread_local TlsHmac tls;
+        if (tls.ctx) {
+            OSSL_PARAM params[2] = {
+                OSSL_PARAM_construct_utf8_string(
+                    OSSL_MAC_PARAM_DIGEST, const_cast<char*>(digestName), 0
+                ),
+                OSSL_PARAM_construct_end()
+            };
+            std::size_t outLen = 0;
+            if (EVP_MAC_init(tls.ctx, reinterpret_cast<const unsigned char*>(key.data()), key.size(), params) == 1 &&
+                EVP_MAC_update(tls.ctx, reinterpret_cast<const unsigned char*>(data.data()), data.size()) == 1 &&
+                EVP_MAC_final(tls.ctx, out, &outLen, EVP_MAX_MD_SIZE) == 1) {
+                return outLen;
+            }
+        }
+    }
+#endif
     unsigned int outLen = 0;
-    std::vector<uint8_t> out(EVP_MAX_MD_SIZE);
     unsigned char* res = HMAC(
         md,
         key.data(), static_cast<int>(key.size()),
         reinterpret_cast<const unsigned char*>(data.data()), data.size(),
-        out.data(), &outLen
+        out, &outLen
     );
     if (!res) throw std::runtime_error("HMAC failed");
-    out.resize(outLen);
-    return out;
+    return static_cast<std::size_t>(outLen);
+}
+
+std::vector<uint8_t> hmacDigest(const EVP_MD* md, std::string_view key, std::string_view data) {
+    uint8_t buf[EVP_MAX_MD_SIZE];
+    std::size_t len = hmacDigestStack(md, key, data, buf);
+    return std::vector<uint8_t>(buf, buf + len);
 }
 
 } // namespace
@@ -421,15 +469,26 @@ uint32_t randomUniform(uint32_t upperExclusive) {
 }
 
 std::vector<uint8_t> md5Raw(std::string_view data) { return evpDigest(EVP_md5(), data); }
+void md5HexTo(std::string_view data, char out32[32]) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    uint8_t buf[EVP_MAX_MD_SIZE];
+    evpDigestStack(EVP_md5(), data, buf);
+    for (int i = 0; i < 16; ++i) {
+        out32[i * 2] = kHex[buf[i] >> 4];
+        out32[i * 2 + 1] = kHex[buf[i] & 0x0F];
+    }
+}
 std::string md5Hex(std::string_view data) {
-    auto raw = md5Raw(data);
-    return toHex(raw.data(), raw.size());
+    char hex[32];
+    md5HexTo(data, hex);
+    return std::string(hex, 32);
 }
 std::vector<uint8_t> sha1Raw(std::string_view data) { return evpDigest(EVP_sha1(), data); }
 std::vector<uint8_t> sha256Raw(std::string_view data) { return evpDigest(EVP_sha256(), data); }
 std::string sha256Hex(std::string_view data) {
-    auto raw = sha256Raw(data);
-    return toHex(raw.data(), raw.size());
+    uint8_t buf[EVP_MAX_MD_SIZE];
+    std::size_t len = evpDigestStack(EVP_sha256(), data, buf);
+    return toHex(buf, len);
 }
 std::vector<uint8_t> hmacSha1Raw(std::string_view key, std::string_view data) {
     return hmacDigest(EVP_sha1(), key, data);
@@ -500,11 +559,14 @@ static int b64Val(char c, bool url) noexcept {
     return -1;
 }
 
-static std::optional<std::vector<uint8_t>> decodeB64Impl(std::string_view s, bool url) {
+static std::optional<std::size_t> decodeB64Into(
+    std::string_view s, bool url, uint8_t* dst, std::size_t cap
+) noexcept {
     while (!s.empty() && s.back() == '=') s.remove_suffix(1);
     if (s.size() % 4 == 1) return std::nullopt;
-    std::vector<uint8_t> out;
-    out.reserve((s.size() * 3) / 4);
+    std::size_t needed = (s.size() * 3) / 4;
+    if (needed > cap) return std::nullopt;
+    std::size_t outLen = 0;
     std::size_t i = 0;
     while (i + 4 <= s.size()) {
         int a = b64Val(s[i], url), b = b64Val(s[i + 1], url),
@@ -512,22 +574,32 @@ static std::optional<std::vector<uint8_t>> decodeB64Impl(std::string_view s, boo
         if (a < 0 || b < 0 || c < 0 || d < 0) return std::nullopt;
         uint32_t v = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
                      (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
-        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
-        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
-        out.push_back(static_cast<uint8_t>(v & 0xFF));
+        dst[outLen++] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        dst[outLen++] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        dst[outLen++] = static_cast<uint8_t>(v & 0xFF);
         i += 4;
     }
     std::size_t rem = s.size() - i;
     if (rem == 2) {
         int a = b64Val(s[i], url), b = b64Val(s[i + 1], url);
         if (a < 0 || b < 0) return std::nullopt;
-        out.push_back(static_cast<uint8_t>((a << 2) | (b >> 4)));
+        dst[outLen++] = static_cast<uint8_t>((a << 2) | (b >> 4));
     } else if (rem == 3) {
         int a = b64Val(s[i], url), b = b64Val(s[i + 1], url), c = b64Val(s[i + 2], url);
         if (a < 0 || b < 0 || c < 0) return std::nullopt;
-        out.push_back(static_cast<uint8_t>((a << 2) | (b >> 4)));
-        out.push_back(static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2)));
+        dst[outLen++] = static_cast<uint8_t>((a << 2) | (b >> 4));
+        dst[outLen++] = static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2));
     }
+    return outLen;
+}
+
+static std::optional<std::vector<uint8_t>> decodeB64Impl(std::string_view s, bool url) {
+    while (!s.empty() && s.back() == '=') s.remove_suffix(1);
+    if (s.size() % 4 == 1) return std::nullopt;
+    std::vector<uint8_t> out((s.size() * 3) / 4);
+    auto n = decodeB64Into(s, url, out.data(), out.size());
+    if (!n) return std::nullopt;
+    out.resize(*n);
     return out;
 }
 
@@ -631,15 +703,38 @@ std::string computeTotp(std::string_view base32Secret, int64_t timeStep) {
     return std::string(buf, 6);
 }
 
-bool verifyTotp(std::string_view base32Secret, std::string_view code, int window, int64_t nowSec) {
-    if (code.size() != 6 || !util::isDigitsOnly(code)) return false;
+std::optional<int64_t> verifyTotpStep(std::string_view base32Secret, std::string_view code, int window, int64_t nowSec) {
+    if (code.size() != 6 || !util::isDigitsOnly(code)) return std::nullopt;
     if (nowSec < 0) nowSec = util::nowEpochSec();
     int64_t step = nowSec / 30;
     for (int delta = -window; delta <= window; ++delta) {
         std::string expected = computeTotp(base32Secret, step + delta);
-        if (!expected.empty() && timingSafeEqual(expected, code)) return true;
+        if (!expected.empty() && timingSafeEqual(expected, code)) return step + delta;
     }
-    return false;
+    return std::nullopt;
+}
+
+bool verifyTotp(std::string_view base32Secret, std::string_view code, int window, int64_t nowSec) {
+    return verifyTotpStep(base32Secret, code, window, nowSec).has_value();
+}
+
+std::string computePasswordVersion(std::string_view passwordHash, std::string_view secret) {
+    uint8_t mac[EVP_MAX_MD_SIZE];
+    char stackBuf[256];
+    std::string heapBuf;
+    std::string_view msg;
+    if (passwordHash.size() + 3 <= sizeof(stackBuf)) {
+        stackBuf[0] = 'p'; stackBuf[1] = 'v'; stackBuf[2] = ':';
+        std::memcpy(stackBuf + 3, passwordHash.data(), passwordHash.size());
+        msg = std::string_view(stackBuf, passwordHash.size() + 3);
+    } else {
+        heapBuf.reserve(passwordHash.size() + 3);
+        heapBuf += "pv:";
+        heapBuf += passwordHash;
+        msg = heapBuf;
+    }
+    std::size_t len = hmacDigestStack(EVP_sha256(), secret, msg, mac);
+    return toHex(mac, std::min<std::size_t>(len, 8)); // 16 hex chars (64-bit MAC)
 }
 
 std::string jwtSignHs256(std::string_view subject, std::string_view secret) {
@@ -651,8 +746,33 @@ std::string jwtSignHs256(std::string_view subject, std::string_view secret) {
     return signingInput + "." + base64UrlEncode(sig.data(), sig.size());
 }
 
-std::optional<std::string> jwtVerifyHs256(std::string_view token, std::string_view secret, int64_t nowSec) {
-    if (secret.empty()) return std::nullopt;
+std::string jwtSignClaimsHs256(
+    std::string_view subject,
+    std::string_view secret,
+    int64_t ttlSec,
+    std::string_view purpose,
+    std::string_view passwordVersion,
+    int64_t nowSec
+) {
+    if (nowSec < 0) nowSec = util::nowEpochSec();
+    json::WriteDoc doc;
+    auto* obj = doc.obj();
+    doc.addStr(obj, "sub", subject);
+    doc.addInt(obj, "iat", nowSec);
+    if (ttlSec > 0) doc.addInt(obj, "exp", nowSec + ttlSec);
+    if (!purpose.empty()) doc.addStr(obj, "purpose", purpose);
+    if (!passwordVersion.empty()) doc.addStr(obj, "pv", passwordVersion);
+    doc.setRoot(obj);
+
+    std::string header = base64UrlEncode(R"({"alg":"HS256","typ":"JWT"})");
+    std::string payload = base64UrlEncode(doc.dump());
+    std::string signingInput = header + "." + payload;
+    auto sig = hmacSha256Raw(secret, signingInput);
+    return signingInput + "." + base64UrlEncode(sig.data(), sig.size());
+}
+
+std::optional<JwtClaims> jwtVerifyDetailedHs256(std::string_view token, std::string_view secret, int64_t nowSec) {
+    if (secret.empty() || token.size() > 4096) return std::nullopt;
     auto dot1 = token.find('.');
     if (dot1 == std::string_view::npos) return std::nullopt;
     auto dot2 = token.find('.', dot1 + 1);
@@ -664,48 +784,87 @@ std::optional<std::string> jwtVerifyHs256(std::string_view token, std::string_vi
     std::string_view sigB64 = token.substr(dot2 + 1);
     if (headerB64.empty() || payloadB64.empty() || sigB64.empty()) return std::nullopt;
 
-    auto sigBytes = base64UrlDecode(sigB64);
-    if (!sigBytes) return std::nullopt;
+    uint8_t sigBuf[64];
+    auto sigLen = decodeB64Into(sigB64, true, sigBuf, sizeof(sigBuf));
+    if (!sigLen) return std::nullopt;
 
-    auto expectedSig = hmacSha256Raw(secret, token.substr(0, dot2));
-    if (!timingSafeEqual(expectedSig.data(), expectedSig.size(), sigBytes->data(), sigBytes->size())) {
+    uint8_t expectedSig[EVP_MAX_MD_SIZE];
+    std::size_t expectedLen = hmacDigestStack(EVP_sha256(), secret, token.substr(0, dot2), expectedSig);
+    if (!timingSafeEqual(expectedSig, expectedLen, sigBuf, *sigLen)) {
         return std::nullopt;
     }
 
-    auto headerBytes = base64UrlDecode(headerB64);
-    auto payloadBytes = base64UrlDecode(payloadB64);
-    if (!headerBytes || !payloadBytes) return std::nullopt;
+    uint8_t hdrStack[256];
+    std::optional<std::vector<uint8_t>> hdrHeap;
+    std::string_view headerView;
+    if (auto n = decodeB64Into(headerB64, true, hdrStack, sizeof(hdrStack))) {
+        headerView = std::string_view(reinterpret_cast<const char*>(hdrStack), *n);
+    } else {
+        hdrHeap = base64UrlDecode(headerB64);
+        if (!hdrHeap) return std::nullopt;
+        headerView = std::string_view(reinterpret_cast<const char*>(hdrHeap->data()), hdrHeap->size());
+    }
 
-    auto hdrDoc = json::ReadDoc::parse(
-        std::string_view(reinterpret_cast<const char*>(headerBytes->data()), headerBytes->size())
-    );
+    uint8_t plStack[512];
+    std::optional<std::vector<uint8_t>> plHeap;
+    std::string_view payloadView;
+    if (auto n = decodeB64Into(payloadB64, true, plStack, sizeof(plStack))) {
+        payloadView = std::string_view(reinterpret_cast<const char*>(plStack), *n);
+    } else {
+        plHeap = base64UrlDecode(payloadB64);
+        if (!plHeap) return std::nullopt;
+        payloadView = std::string_view(reinterpret_cast<const char*>(plHeap->data()), plHeap->size());
+    }
+
+    auto hdrDoc = json::ReadDoc::parse(headerView);
     if (!hdrDoc || !yyjson_is_obj(hdrDoc.root())) return std::nullopt;
     auto alg = json::asString(yyjson_obj_get(hdrDoc.root(), "alg"));
     if (!alg || *alg != "HS256") return std::nullopt;
 
-    std::string payloadStr(reinterpret_cast<const char*>(payloadBytes->data()), payloadBytes->size());
     yyjson_val* typVal = yyjson_obj_get(hdrDoc.root(), "typ");
     if (!typVal) {
-        // Raw string subject token (Waline standard)
-        return payloadStr.empty() ? std::nullopt : std::optional<std::string>(std::move(payloadStr));
+        // Raw string subject token (Waline standard legacy compatibility)
+        if (payloadView.empty()) return std::nullopt;
+        JwtClaims claims;
+        claims.subject.assign(payloadView.data(), payloadView.size());
+        claims.isLegacy = true;
+        return claims;
     }
 
     // Standard JSON claims JWT
-    auto plDoc = json::ReadDoc::parse(payloadStr);
+    auto plDoc = json::ReadDoc::parse(payloadView);
     if (!plDoc || !yyjson_is_obj(plDoc.root())) return std::nullopt;
     auto sub = json::asString(yyjson_obj_get(plDoc.root(), "sub"));
     if (!sub || sub->empty()) return std::nullopt;
 
     if (nowSec < 0) nowSec = util::nowEpochSec();
+    JwtClaims claims;
+    claims.subject = std::string(*sub);
+    if (yyjson_val* iatVal = yyjson_obj_get(plDoc.root(), "iat")) {
+        if (auto iat = json::asInt(iatVal)) claims.iat = *iat;
+    }
     if (yyjson_val* expVal = yyjson_obj_get(plDoc.root(), "exp")) {
         auto exp = json::asInt(expVal);
         if (!exp || nowSec >= *exp) return std::nullopt;
+        claims.exp = *exp;
     }
     if (yyjson_val* nbfVal = yyjson_obj_get(plDoc.root(), "nbf")) {
         auto nbf = json::asInt(nbfVal);
         if (!nbf || nowSec < *nbf) return std::nullopt;
     }
-    return std::string(*sub);
+    if (auto p = json::asString(yyjson_obj_get(plDoc.root(), "purpose"))) {
+        claims.purpose = std::string(*p);
+    }
+    if (auto pv = json::asString(yyjson_obj_get(plDoc.root(), "pv"))) {
+        claims.passwordVersion = std::string(*pv);
+    }
+    return claims;
+}
+
+std::optional<std::string> jwtVerifyHs256(std::string_view token, std::string_view secret, int64_t nowSec) {
+    auto claims = jwtVerifyDetailedHs256(token, secret, nowSec);
+    if (!claims) return std::nullopt;
+    return std::move(claims->subject);
 }
 
 std::string hashBcrypt(std::string_view password, int cost) {
@@ -817,6 +976,13 @@ bool verifyPassword(std::string_view password, std::string_view storedHash) {
         return verifyWalinePbkdf2(password, storedHash);
     }
     return false;
+}
+
+void dummyVerifyPassword(std::string_view password) {
+    // Valid cost-10 bcrypt hash used solely to equalize login response timing for unknown emails
+    static constexpr std::string_view kDummyHash =
+        "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+    (void)verifyBcrypt(password.substr(0, std::min<std::size_t>(password.size(), 72)), kDummyHash);
 }
 
 std::optional<std::string> maybeUpgradePasswordHash(std::string_view password, std::string_view storedHash) {

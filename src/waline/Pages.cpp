@@ -140,10 +140,11 @@ std::string renderRssXml(
 
     auto buildItemLink = [&](std::string_view cUrl, std::string_view id) -> std::string {
         if (cUrl.empty()) return siteUrl.empty() ? "" : (siteUrl + "#" + std::string(id));
-        if (cUrl.starts_with("http://") || cUrl.starts_with("https://") || cUrl.starts_with("//")) {
+        if (cUrl.starts_with("http://") || cUrl.starts_with("https://")) {
             return std::string(cUrl) + "#" + std::string(id);
         }
         std::string p(cUrl);
+        while (p.starts_with("//")) p.erase(p.begin());
         if (!p.empty() && p.front() != '/') p.insert(p.begin(), '/');
         return siteUrl + p + "#" + std::string(id);
     };

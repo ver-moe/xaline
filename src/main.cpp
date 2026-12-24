@@ -146,14 +146,18 @@ int main(int argc, char** argv) {
         srvOpts.idleTimeoutSec = cfg.httpIdleTimeoutSec;
         srvOpts.readTimeoutSec = cfg.httpReadTimeoutSec;
         srvOpts.maxBodyBytes = cfg.maxBodyBytes;
+        srvOpts.maxConnections = cfg.maxConnections;
         srvOpts.trustProxy = cfg.trustProxy;
 
         xaline::http::HttpServer server(
             io, srvOpts,
             [&waline](const xaline::http::Request& req) -> xaline::coro::Task<xaline::http::Response> {
-                co_return co_await waline.handleRequest(req);
+                return waline.handleRequest(req);
             }
         );
+        server.setFastSyncHandler([&waline](const xaline::http::Request& req) {
+            return waline.tryFastPublicCacheHit(req);
+        });
 
         int err = server.start();
         if (err != 0) {

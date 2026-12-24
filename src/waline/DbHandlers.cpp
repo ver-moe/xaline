@@ -41,7 +41,7 @@ http::Response WalineService::handleDbPost(const RequestCtx& ctx) {
         return okResponse(inserted, false, ctx.deprecated);
     } catch (const std::exception& ex) {
         log::error("DB import (POST /api/db?table={}) failed: {}", table, ex.what());
-        return failResponse(500, 500, ex.what(), "", ctx.deprecated);
+        return failResponse(500, 500, "Database operation failed", "", ctx.deprecated);
     }
 }
 
@@ -69,7 +69,7 @@ http::Response WalineService::handleDbPut(const RequestCtx& ctx) {
         return okResponse(updated, false, ctx.deprecated);
     } catch (const std::exception& ex) {
         log::error("DB update (PUT /api/db?table={}&objectId={}) failed: {}", table, objectId, ex.what());
-        return failResponse(500, 500, ex.what(), "", ctx.deprecated);
+        return failResponse(500, 500, "Database operation failed", "", ctx.deprecated);
     }
 }
 

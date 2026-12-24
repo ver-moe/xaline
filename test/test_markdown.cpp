@@ -4,6 +4,7 @@
 
 #include "config/Config.h"
 #include "markdown/MarkdownRenderer.h"
+#include "util/Crypto.h"
 #include "util/Json.h"
 #include "util/Locale.h"
 #include "util/StringUtil.h"
@@ -68,6 +69,14 @@ int main() {
         );
         CHECK(emojiXss2.find("<img") == std::string::npos && emojiXss2.find("&lt;img") != std::string::npos);
 
+        // Tilde fenced code block and URLs with ~ must NOT be mangled by subscript pre-pass
+        std::string fenceSub = md.render("~~~\n~not_sub~\n~~~");
+        CHECK(fenceSub.find("<pre><code>~not_sub~") != std::string::npos);
+        CHECK(fenceSub.find("\xEE\x80\x80") == std::string::npos);
+        std::string urlTilde = md.render("Check https://example.com/~alice/~bob ok");
+        CHECK(urlTilde.find("https://example.com/~alice/~bob") != std::string::npos);
+        CHECK(urlTilde.find("<sub>") == std::string::npos);
+
         // LRU cache hit produces identical output
         CHECK(md.render("**bold** ~~strike~~ H~2~O x^2^ !!secret!! :rocket:") == h1);
     }
@@ -117,13 +126,22 @@ int main() {
         CHECK(ua2.formatOs() == "macOS 14.5.0");
     }
 
-    // 4. Avatar resolver
+    // 4. Avatar resolver (privacy default: never leak plaintext QQ number from private @qq.com mail)
     {
         Config cfg;
-        CHECK(waline::resolveAvatar(cfg, "", "123456@qq.com", "Alice") == "https://q1.qlogo.cn/g?b=qq&nk=123456&s=100");
+        CHECK(waline::resolveAvatar(cfg, "", "123456@qq.com", "Alice") ==
+              "https://seccdn.libravatar.org/avatar/" + crypto::md5Hex("123456@qq.com"));
+        CHECK(waline::resolveAvatar(cfg, "", "123456@qq.com", "Alice").find("123456") == std::string::npos);
         CHECK(waline::resolveAvatar(cfg, "", "a@b.com", "987654") == "https://q1.qlogo.cn/g?b=qq&nk=987654&s=100");
         CHECK(waline::resolveAvatar(cfg, "", " Hello@Example.com ", "Bob") ==
               "https://seccdn.libravatar.org/avatar/cb8419c1d471d55fbca0d63d1fb2b6ac");
+        // Unsafe explicit avatar URL must be stripped and fall back to hashed avatar
+        CHECK(waline::resolveAvatar(cfg, "javascript:alert(1)", "hello@example.com", "Bob") ==
+              "https://seccdn.libravatar.org/avatar/cb8419c1d471d55fbca0d63d1fb2b6ac");
+        // Explicit opt-in for legacy QQ mail avatar still works
+        cfg.exposeQqAvatarFromMail = true;
+        CHECK(waline::resolveAvatar(cfg, "", "123456@qq.com", "Alice") == "https://q1.qlogo.cn/g?b=qq&nk=123456&s=100");
+        cfg.exposeQqAvatarFromMail = false;
         cfg.avatarProxy = "https://proxy.example.com/avatar";
         CHECK(waline::resolveAvatar(cfg, "https://cdn.site/me.png", "", "").starts_with("https://proxy.example.com/avatar?url="));
     }

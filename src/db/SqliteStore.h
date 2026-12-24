@@ -43,7 +43,6 @@ class SqliteStore {
         ~CachedStmt() {
             if (stmt) {
                 sqlite3_reset(stmt);
-                sqlite3_clear_bindings(stmt);
             }
         }
         CachedStmt(const CachedStmt&) = delete;
@@ -95,6 +94,25 @@ public:
     void releaseMemory();
 
     // --- Comments ---
+    struct CommentThreadBundle {
+        CommentPageResult page;
+        std::vector<CommentRow> replies;
+        std::vector<UserRow> users;
+        std::vector<AuthorCount> authorCounts;
+    };
+
+    // Single-snapshot thread fetch: executes counts + roots + replies + users + author levels
+    // under ONE ReadLease & ONE WAL read transaction (1 file lock instead of 6!)
+    CommentThreadBundle listCommentThreadBundle(
+        std::string_view url,
+        std::string_view viewerUserId,
+        bool isAdmin,
+        CommentSort sort,
+        int page,
+        int pageSize,
+        bool needLevels
+    );
+
     CommentPageResult listRootComments(
         std::string_view url,
         std::string_view viewerUserId,
@@ -185,6 +203,7 @@ public:
     );
 
     // --- Counters ---
+    bool hasCounterColumn(std::string_view col) const;
     std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> getCounters(
         const std::vector<std::string>& paths,
         const std::vector<std::string>& types
@@ -204,8 +223,9 @@ public:
     std::vector<std::optional<int64_t>> changeCountersBatch(const std::vector<CounterOp>& ops);
 
     // --- Users ---
-    std::optional<UserRow> getUserById(std::string_view id, bool excludeBanned = false);
+    std::optional<UserRow> getUserById(std::string_view id, bool excludeInactive = false);
     std::optional<UserRow> getUserByEmail(std::string_view email);
+    bool hasActiveUserWithEmail(std::string_view email);
     std::optional<UserRow> getUserByOAuth(std::string_view provider, std::string_view profileId);
     std::vector<UserRow> getUsersByIds(const std::vector<std::string>& ids);
     UserPageResult listUsers(int page, int pageSize);
@@ -229,6 +249,7 @@ private:
     bool ensureCounterColumn(std::string_view col);
     bool ensureUserOAuthColumn(std::string_view col);
     static CommentRow readCommentRow(sqlite3_stmt* stmt);
+    static CommentRow readCommentRowFast(sqlite3_stmt* stmt);
     static UserRow readUserRow(sqlite3_stmt* stmt);
     static yyjson_mut_val* stmtRowToJson(sqlite3_stmt* stmt, json::WriteDoc& doc);
 };

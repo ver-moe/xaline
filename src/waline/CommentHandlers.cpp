@@ -73,6 +73,9 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
             if (raw.empty()) continue;
             for (auto& part : util::split(raw, ',', false, false)) {
                 urls.push_back(std::move(part));
+                if (urls.size() > 200) {
+                    return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"url","rule":"max200"})");
+                }
             }
         }
 
@@ -196,50 +199,30 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"path","rule":"required"})");
     }
 
-    auto formatThreadsResponse = [&](
+    auto formatThreadsFromData = [&](
         const std::vector<db::CommentRow>& roots,
+        const std::vector<db::CommentRow>& children,
+        const std::vector<db::UserRow>& users,
+        const std::vector<db::AuthorCount>& authorCounts,
         int page,
         int pageSize,
         int64_t totalPages,
         int64_t totalCount,
         bool countFromRendered
     ) -> http::Response {
-        std::vector<std::string> rootIds;
-        rootIds.reserve(roots.size());
-        for (const auto& r : roots) rootIds.push_back(r.objectId);
-
-        auto children = mStore.listRepliesForRoots(*pathOpt, rootIds, ctx.userId(), ctx.isAdmin());
-
-        // Collect all user_ids and mails for batch lookup + levels calculation
-        std::unordered_set<std::string> uidSet;
-        std::unordered_set<std::string> mailSet;
-        for (const auto& r : roots) {
-            if (!r.userId.empty()) uidSet.insert(r.userId);
-            if (!r.mail.empty()) mailSet.insert(r.mail);
-        }
-        for (const auto& c : children) {
-            if (!c.userId.empty()) uidSet.insert(c.userId);
-            if (!c.mail.empty()) mailSet.insert(c.mail);
-        }
-
-        std::vector<std::string> uids(uidSet.begin(), uidSet.end());
-        auto users = mStore.getUsersByIds(uids);
         std::unordered_map<std::string, db::UserRow> usersById;
-        for (auto& u : users) usersById[u.objectId] = std::move(u);
-
-        std::vector<db::AuthorCount> authorCounts;
-        if (mCfg.levels.has_value()) {
-            std::vector<std::string> mails(mailSet.begin(), mailSet.end());
-            authorCounts = mStore.countApprovedByAuthors(uids, mails);
-        }
+        usersById.reserve(users.size() * 2);
+        for (const auto& u : users) usersById.emplace(u.objectId, u);
 
         auto levelForRow = [&](const db::CommentRow& c) -> std::optional<int> {
             if (!mCfg.levels.has_value()) return std::nullopt;
             int64_t cnt = 0;
+            bool hasUid = !c.userId.empty() && c.userId != "0";
+            std::string normMail = hasUid ? std::string{} : util::toLower(util::trimView(c.mail));
             for (const auto& ac : authorCounts) {
-                if (!c.userId.empty()) {
+                if (hasUid) {
                     if (ac.userId == c.userId) cnt += ac.count;
-                } else if (ac.userId.empty() && util::iequals(ac.mail, c.mail)) {
+                } else if (!normMail.empty() && (ac.userId.empty() || ac.userId == "0") && ac.mail == normMail) {
                     cnt += ac.count;
                 }
             }
@@ -247,7 +230,8 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
         };
 
         // Group children by rid
-        std::unordered_map<std::string, std::vector<const db::CommentRow*>> childrenByRid;
+        std::unordered_map<std::string_view, std::vector<const db::CommentRow*>> childrenByRid;
+        childrenByRid.reserve(roots.size() * 2);
         for (const auto& c : children) {
             childrenByRid[c.rid].push_back(&c);
         }
@@ -256,37 +240,38 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
         auto* respObj = doc.obj();
         auto* dataArr = doc.arr();
 
-        struct ReplyMeta {
-            std::string nick;
-            std::string link;
-            std::string avatar;
+        struct ReplyMetaView {
+            std::string_view nick;
+            std::string_view link;
+            std::string_view avatar;
         };
-
-        auto extractReplyMeta = [&](const db::CommentRow& c) -> ReplyMeta {
-            const db::UserRow* author = nullptr;
-            if (!c.userId.empty()) {
-                if (auto it = usersById.find(c.userId); it != usersById.end()) author = &it->second;
-            }
-            std::string_view nick = author ? std::string_view(author->displayName) : std::string_view(c.nick);
-            std::string_view mail = author ? std::string_view(author->email) : std::string_view(c.mail);
-            std::string_view link = author ? std::string_view(author->url) : std::string_view(c.link);
-            std::string_view av = author ? std::string_view(author->avatar) : std::string_view{};
-            return {std::string(nick), std::string(link), resolveAvatar(mCfg, av, mail, nick)};
+        auto readMetaFromMut = [](yyjson_mut_val* obj) -> ReplyMetaView {
+            auto getSv = [&](const char* k) -> std::string_view {
+                yyjson_mut_val* v = yyjson_mut_obj_get(obj, k);
+                if (v && yyjson_mut_is_str(v)) return {yyjson_mut_get_str(v), yyjson_mut_get_len(v)};
+                return {};
+            };
+            return {getSv("nick"), getSv("link"), getSv("avatar")};
         };
 
         for (const auto& root : roots) {
             auto* rootJson = formatCommentJson(root, ctx, usersById, levelForRow(root), doc);
             auto* childArr = doc.arr();
 
-            std::unordered_map<std::string, ReplyMeta> threadMeta;
-            threadMeta[root.objectId] = extractReplyMeta(root);
+            if (auto it = childrenByRid.find(root.objectId); it != childrenByRid.end() && !it->second.empty()) {
+                std::unordered_map<std::string_view, ReplyMetaView> threadMeta;
+                threadMeta.reserve((it->second.size() + 1) * 2);
+                threadMeta.emplace(root.objectId, readMetaFromMut(rootJson));
 
-            if (auto it = childrenByRid.find(root.objectId); it != childrenByRid.end()) {
-                for (const db::CommentRow* ch : it->second) {
-                    threadMeta[ch->objectId] = extractReplyMeta(*ch);
-                }
+                // Format each child ONCE (zero double resolveAvatar / MD5 computation!)
+                std::vector<std::pair<const db::CommentRow*, yyjson_mut_val*>> formattedChildren;
+                formattedChildren.reserve(it->second.size());
                 for (const db::CommentRow* ch : it->second) {
                     auto* chJson = formatCommentJson(*ch, ctx, usersById, levelForRow(*ch), doc);
+                    threadMeta.emplace(ch->objectId, readMetaFromMut(chJson));
+                    formattedChildren.emplace_back(ch, chJson);
+                }
+                for (auto& [ch, chJson] : formattedChildren) {
                     if (!ch->pid.empty()) {
                         if (auto pit = threadMeta.find(ch->pid); pit != threadMeta.end()) {
                             auto* ru = doc.obj();
@@ -332,12 +317,35 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
         }
 
         auto roots = mStore.listRootCommentsByIds(*pathOpt, dedupIds, ctx.userId(), ctx.isAdmin());
-        return formatThreadsResponse(
-            roots, 1, static_cast<int>(dedupIds.size()), roots.empty() ? 0 : 1, 0, true
+        std::vector<std::string> rootIds;
+        rootIds.reserve(roots.size());
+        for (const auto& r : roots) rootIds.push_back(r.objectId);
+        auto children = mStore.listRepliesForRoots(*pathOpt, rootIds, ctx.userId(), ctx.isAdmin());
+
+        std::unordered_set<std::string> uidSet;
+        std::unordered_set<std::string> mailSet;
+        for (const auto& r : roots) {
+            if (!r.userId.empty() && r.userId != "0") uidSet.insert(r.userId);
+            else if (!r.mail.empty()) mailSet.insert(r.mail);
+        }
+        for (const auto& c : children) {
+            if (!c.userId.empty() && c.userId != "0") uidSet.insert(c.userId);
+            else if (!c.mail.empty()) mailSet.insert(c.mail);
+        }
+        std::vector<std::string> uids(uidSet.begin(), uidSet.end());
+        auto users = mStore.getUsersByIds(uids);
+        std::vector<db::AuthorCount> authorCounts;
+        if (mCfg.levels.has_value()) {
+            std::vector<std::string> mails(mailSet.begin(), mailSet.end());
+            authorCounts = mStore.countApprovedByAuthors(uids, mails);
+        }
+        return formatThreadsFromData(
+            roots, children, users, authorCounts,
+            1, static_cast<int>(dedupIds.size()), roots.empty() ? 0 : 1, 0, true
         );
     }
 
-    // 5b. Standard paginated list
+    // 5b. Standard paginated list (single-snapshot bundled query!)
     int page = 1;
     int pageSize = 10;
     if (auto p = ctx.req.query.get("page"); p && !p->empty()) {
@@ -358,9 +366,14 @@ http::Response WalineService::handleCommentGet(const RequestCtx& ctx) {
     else if (sortBy == "like_desc") sort = db::CommentSort::PopularityDesc;
     else return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"sortBy"})");
 
-    auto pageRes = mStore.listRootComments(*pathOpt, ctx.userId(), ctx.isAdmin(), sort, page, pageSize);
-    int64_t totalPages = (pageRes.rootCount + pageSize - 1) / pageSize;
-    return formatThreadsResponse(pageRes.roots, page, pageSize, totalPages, pageRes.totalCount, false);
+    auto bundle = mStore.listCommentThreadBundle(
+        *pathOpt, ctx.userId(), ctx.isAdmin(), sort, page, pageSize, mCfg.levels.has_value()
+    );
+    int64_t totalPages = (bundle.page.rootCount + pageSize - 1) / pageSize;
+    return formatThreadsFromData(
+        bundle.page.roots, bundle.replies, bundle.users, bundle.authorCounts,
+        page, pageSize, totalPages, bundle.page.totalCount, false
+    );
 }
 
 std::optional<http::Response> WalineService::prepareCommentPost(
@@ -374,10 +387,10 @@ std::optional<http::Response> WalineService::prepareCommentPost(
 
     auto commentOpt = json::asString(yyjson_obj_get(body, "comment"));
     auto urlOpt = json::asString(yyjson_obj_get(body, "url"));
-    if (!commentOpt || commentOpt->empty()) {
+    if (!commentOpt || commentOpt->empty() || commentOpt->size() > 65536) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"comment","rule":"required"})");
     }
-    if (!urlOpt || urlOpt->empty()) {
+    if (!urlOpt || urlOpt->empty() || urlOpt->size() > 2048) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"url","rule":"required"})");
     }
 
@@ -394,22 +407,59 @@ std::optional<http::Response> WalineService::prepareCommentPost(
 
     bool okField = true;
     std::string link = readOptStr("link", okField);
-    if (!okField) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"link","rule":"string"})");
+    if (!okField || link.size() > 2048 || !util::isSafeExternalUrl(link)) {
+        return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"link","rule":"string"})");
+    }
     std::string mail = readOptStr("mail", okField);
-    if (!okField) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"mail","rule":"string"})");
+    if (!okField || mail.size() > 320) {
+        return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"mail","rule":"string"})");
+    }
+    mail = util::trim(mail);
+    if (!ctx.isLoggedIn() && !mail.empty() && !util::isValidEmail(mail)) {
+        return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"mail","rule":"email"})");
+    }
     std::string nick = readOptStr("nick", okField);
-    if (!okField) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"nick","rule":"string"})");
+    if (!okField || nick.size() > 256) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"nick","rule":"string"})");
     std::string ua = readOptStr("ua", okField);
-    if (!okField) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"ua","rule":"string"})");
+    if (!okField || ua.size() > 1024) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"ua","rule":"string"})");
     std::string at = readOptStr("at", okField);
-    if (!okField) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"at","rule":"string"})");
+    if (!okField || at.size() > 256) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"at","rule":"string"})");
     if (ua.empty()) ua = ctx.req.headerStr("user-agent");
+    if (ua.size() > 1024) ua.resize(1024);
 
     bool pidOk = true, ridOk = true;
     auto pidOpt = parseOptionalReplyId(yyjson_obj_get(body, "pid"), pidOk);
-    if (!pidOk) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"pid","rule":"stringOrPositiveInteger"})");
+    if (!pidOk || (pidOpt && *pidOpt == "0")) {
+        return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"pid","rule":"stringOrPositiveInteger"})");
+    }
     auto ridOpt = parseOptionalReplyId(yyjson_obj_get(body, "rid"), ridOk);
-    if (!ridOk) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"rid","rule":"stringOrPositiveInteger"})");
+    if (!ridOk || (ridOpt && *ridOpt == "0")) {
+        return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"rid","rule":"stringOrPositiveInteger"})");
+    }
+
+    auto isVisibleToPoster = [&](const db::CommentRow& target) -> bool {
+        if (ctx.isAdmin()) return true;
+        if (target.status != "waiting" && target.status != "spam") return true;
+        return ctx.isLoggedIn() && !target.userId.empty() && target.userId == ctx.user->objectId;
+    };
+    if (ridOpt && !ridOpt->empty()) {
+        auto rootRow = mStore.getCommentById(*ridOpt);
+        if (!rootRow || rootRow->url != *urlOpt ||
+            (!rootRow->rid.empty() && rootRow->rid != "0") ||
+            !isVisibleToPoster(*rootRow)) {
+            return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"rid"})");
+        }
+    }
+    if (pidOpt && !pidOpt->empty()) {
+        auto parentRow = mStore.getCommentById(*pidOpt);
+        if (!parentRow || parentRow->url != *urlOpt || !isVisibleToPoster(*parentRow)) {
+            return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"pid"})");
+        }
+        if (ridOpt && !ridOpt->empty() &&
+            parentRow->objectId != *ridOpt && parentRow->rid != *ridOpt) {
+            return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"pid"})");
+        }
+    }
 
     yyjson_val* anchorVal = yyjson_obj_get(body, "anchor");
     std::string anchorSerialized;
@@ -465,9 +515,10 @@ std::optional<http::Response> WalineService::prepareCommentPost(
     row.anchor = std::move(anchorSerialized);
     row.insertedAt = util::formatIso8601Utc(util::nowEpochMs());
     if (ctx.isLoggedIn()) {
+        // Always bind canonical account identity unconditionally (never trust body mail/nick/link when logged in)
         row.userId = ctx.user->objectId;
-        if (!ctx.user->email.empty()) row.mail = ctx.user->email;
-        if (!ctx.user->displayName.empty()) row.nick = ctx.user->displayName;
+        row.mail = ctx.user->email;
+        row.nick = ctx.user->displayName;
         row.link = ctx.user->url;
     }
 
@@ -485,12 +536,21 @@ std::optional<http::Response> WalineService::prepareCommentPost(
             );
         }
         row.status = mCfg.audit ? "waiting" : "approved";
+        // Anti-impersonation: anonymous comments using a registered account's email or AUTHOR_EMAIL
+        // cannot publish immediately — route to admin moderation ("waiting").
+        if (!ctx.isLoggedIn() && row.status == "approved" && !row.mail.empty()) {
+            bool matchesAuthor = !mCfg.authorEmail.empty() &&
+                                 util::iequals(util::trimView(row.mail), util::trimView(mCfg.authorEmail));
+            if (matchesAuthor || mStore.hasActiveUserWithEmail(row.mail)) {
+                row.status = "waiting";
+            }
+        }
         if (row.status == "approved" && !mCfg.akismetKey.empty()) {
             if (checkAkismetSpam(mCfg, row, ctx.serverUrl)) {
                 row.status = "spam";
             }
         }
-        if (row.status != "spam" && containsForbiddenWord(mCfg, outRawComment)) {
+        if (row.status != "spam" && mSecurityRules.containsForbiddenWord(outRawComment)) {
             row.status = "spam";
         }
     }
@@ -524,10 +584,14 @@ http::Response WalineService::finishCommentPost(
     if (needWebhook || needNotify) {
         std::optional<db::CommentRow> parentRow;
         std::optional<db::UserRow> parentUser;
-        if (!saved.pid.empty()) {
-            parentRow = mStore.getCommentById(saved.pid);
-            if (parentRow && !parentRow->userId.empty()) {
-                parentUser = mStore.getUserById(parentRow->userId);
+        if (!saved.pid.empty() && saved.pid != "0") {
+            auto candidate = mStore.getCommentById(saved.pid);
+            if (candidate && candidate->url == saved.url &&
+                candidate->status != "waiting" && candidate->status != "spam") {
+                parentRow = std::move(candidate);
+                if (!parentRow->userId.empty()) {
+                    parentUser = mStore.getUserById(parentRow->userId);
+                }
             }
         }
 
@@ -633,7 +697,7 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
     yyjson_val* commentVal = yyjson_obj_get(body, "comment");
     if (commentVal != nullptr) {
         auto s = json::asString(commentVal);
-        if (!s || s->empty()) {
+        if (!s || s->empty() || s->size() > 65536) {
             return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"comment","rule":"required"})");
         }
     }
@@ -641,6 +705,10 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
     yyjson_val* likeVal = yyjson_obj_get(body, "like");
     if (likeVal != nullptr && !yyjson_is_bool(likeVal) && !yyjson_is_num(likeVal)) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"like"})");
+    }
+
+    if (!ctx.isAdmin() && isIpDisallowed(mCfg, ctx.req.clientIp)) {
+        return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
     }
 
     auto oldOpt = mStore.getCommentById(id);
@@ -658,6 +726,14 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
     } else {
         if (!ctx.isLoggedIn()) return failResponse(401, 401, "UNAUTHORIZED", "", ctx.deprecated);
         if (!ctx.isAdmin() && old.userId != ctx.user->objectId) {
+            return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
+        }
+        // Only administrators may set an explicit numeric like count (prevents guest like-count forgery)
+        if (!ctx.isAdmin() && likeVal != nullptr && !yyjson_is_bool(likeVal)) {
+            return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
+        }
+        // Non-admins may not edit comments already rejected as spam
+        if (!ctx.isAdmin() && commentVal != nullptr && old.status == "spam") {
             return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
         }
     }
@@ -681,25 +757,56 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
     }
 
     db::CommentPatch patch;
-    if (commentVal) patch.comment = std::string(yyjson_get_str(commentVal), yyjson_get_len(commentVal));
+    if (commentVal) {
+        patch.comment = std::string(yyjson_get_str(commentVal), yyjson_get_len(commentVal));
+        // Re-apply spam/forbidden-word/audit controls when a non-admin edits their comment text
+        if (!ctx.isAdmin()) {
+            std::string nextStatus = mCfg.audit ? "waiting" : old.status;
+            if (mSecurityRules.containsForbiddenWord(*patch.comment)) {
+                nextStatus = "spam";
+            } else if (nextStatus == "approved" && !mCfg.akismetKey.empty()) {
+                db::CommentRow probe = old;
+                probe.comment = *patch.comment;
+                probe.ip = ctx.req.clientIp;
+                if (checkAkismetSpam(mCfg, probe, ctx.serverUrl)) {
+                    nextStatus = "spam";
+                }
+            }
+            if (nextStatus != old.status) {
+                patch.status = std::move(nextStatus);
+            }
+        }
+    }
     if (likeVal) {
         if (yyjson_is_bool(likeVal)) {
             int64_t delta = yyjson_get_bool(likeVal)
                 ? static_cast<int64_t>(crypto::randomUniform(static_cast<uint32_t>(mCfg.likeIncMax)) + 1)
                 : -1;
             patch.like = std::max<int64_t>(0, old.like + delta);
-        } else if (yyjson_is_int(likeVal)) {
-            patch.like = std::max<int64_t>(0, yyjson_get_sint(likeVal));
-        } else if (yyjson_is_real(likeVal)) {
-            patch.like = std::max<int64_t>(0, static_cast<int64_t>(yyjson_get_real(likeVal)));
+        } else if (ctx.isAdmin()) {
+            if (yyjson_is_int(likeVal)) {
+                patch.like = std::max<int64_t>(0, yyjson_get_sint(likeVal));
+            } else if (yyjson_is_real(likeVal)) {
+                patch.like = std::max<int64_t>(0, static_cast<int64_t>(yyjson_get_real(likeVal)));
+            }
         }
     }
 
     if (ctx.isAdmin()) {
-        if (auto v = json::asString(yyjson_obj_get(body, "status"))) patch.status = std::string(*v);
+        if (auto v = json::asString(yyjson_obj_get(body, "status"))) {
+            if (*v != "approved" && *v != "waiting" && *v != "spam") {
+                return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"status"})");
+            }
+            patch.status = std::string(*v);
+        }
         if (auto v = json::asString(yyjson_obj_get(body, "nick"))) patch.nick = std::string(*v);
         if (auto v = json::asString(yyjson_obj_get(body, "mail"))) patch.mail = std::string(*v);
-        if (auto v = json::asString(yyjson_obj_get(body, "link"))) patch.link = std::string(*v);
+        if (auto v = json::asString(yyjson_obj_get(body, "link"))) {
+            if (!util::isSafeExternalUrl(*v)) {
+                return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"link"})");
+            }
+            patch.link = std::string(*v);
+        }
         if (auto v = json::asString(yyjson_obj_get(body, "url"))) patch.url = std::string(*v);
         if (yyjson_val* sv = yyjson_obj_get(body, "sticky")) {
             if (yyjson_is_bool(sv)) patch.sticky = yyjson_get_bool(sv);
@@ -724,14 +831,27 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
     }
 
     if (yyjson_val* anchorVal = yyjson_obj_get(body, "anchor")) {
-        bool hasParent = !old.pid.empty() || !old.rid.empty() ||
-                         (patch.pid && !patch.pid->empty()) || (patch.rid && !patch.rid->empty());
+        auto nonEmptyId = [](const std::string& s) { return !s.empty() && s != "0"; };
+        bool hasParent = nonEmptyId(old.pid) || nonEmptyId(old.rid) ||
+                         (patch.pid && nonEmptyId(*patch.pid)) || (patch.rid && nonEmptyId(*patch.rid));
         if (hasParent) {
             return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"anchor","rule":"rootOnly"})");
         }
         auto ser = normalizeAndSerializeAnchor(anchorVal);
         if (!ser) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"anchor"})");
         patch.anchor = std::move(*ser);
+    }
+
+    bool hasAnyChange = patch.comment || patch.anchor || patch.status || patch.sticky || patch.like ||
+                        patch.nick || patch.mail || patch.link || patch.url || patch.pid || patch.rid;
+    if (!hasAnyChange) {
+        std::unordered_map<std::string, db::UserRow> usersById;
+        if (!old.userId.empty()) {
+            if (auto u = mStore.getUserById(old.userId)) usersById[u->objectId] = std::move(*u);
+        }
+        json::WriteDoc doc;
+        doc.setRoot(formatCommentJson(old, ctx, usersById, std::nullopt, doc));
+        return okResponse(doc.dump(), false, ctx.deprecated);
     }
 
     auto updated = mStore.updateComment(id, patch);
@@ -790,7 +910,7 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
 
 http::Response WalineService::handleCommentDelete(const RequestCtx& ctx, std::string_view pathId) {
     std::string id(ctx.req.query.get("id").value_or(pathId));
-    if (id.empty()) {
+    if (id.empty() || id == "0") {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"objectId","rule":"required"})");
     }
     if (!ctx.isLoggedIn()) return failResponse(401, 401, "UNAUTHORIZED", "", ctx.deprecated);

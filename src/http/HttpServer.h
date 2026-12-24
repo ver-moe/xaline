@@ -21,13 +21,19 @@ struct ServerOptions {
     int readTimeoutSec = 15;
     std::size_t maxHeaderBytes = 32 * 1024;
     std::size_t maxBodyBytes = 5 * 1024 * 1024;
+    std::size_t maxConnections = 2048;
     bool trustProxy = true;
 };
 
 class HttpServer {
+public:
+    using FastSyncHandler = std::function<std::optional<Response>(const Request&)>;
+
+private:
     runtime::IoContext& mIo;
     ServerOptions mOpts;
     RequestHandler mHandler;
+    FastSyncHandler mFastSyncHandler;
     runtime::TcpSocket mListener;
     coro::TrackedScope mConnScope;
     std::atomic<bool> mRunning{false};
@@ -39,6 +45,9 @@ public:
     HttpServer(const HttpServer&) = delete;
     HttpServer& operator=(const HttpServer&) = delete;
 
+    // Optional synchronous fast-path handler (e.g., PublicReadCache hits) that bypasses coroutine allocation
+    void setFastSyncHandler(FastSyncHandler fn) { mFastSyncHandler = std::move(fn); }
+
     int start();
     void stop();
     uint16_t boundPort() const noexcept { return mListener.localPort(); }
@@ -47,7 +56,7 @@ public:
 private:
     coro::Task<void> acceptLoop();
     coro::Task<void> handleConnection(runtime::TcpSocket sock);
-    static std::string cachedDateHeader();
+    static std::string_view cachedDateHeaderView();
 };
 
 } // namespace xaline::http

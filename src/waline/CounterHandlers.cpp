@@ -11,6 +11,9 @@ http::Response WalineService::handleArticleGet(const RequestCtx& ctx) {
         if (raw.empty()) continue;
         for (auto& part : util::split(raw, ',', false, false)) {
             paths.push_back(std::move(part));
+            if (paths.size() > 200) {
+                return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"path","rule":"max200"})");
+            }
         }
     }
 
@@ -19,6 +22,9 @@ http::Response WalineService::handleArticleGet(const RequestCtx& ctx) {
         if (raw.empty()) continue;
         for (auto& part : util::split(raw, ',', false, false)) {
             types.push_back(std::move(part));
+            if (types.size() > 32) {
+                return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type","rule":"max32"})");
+            }
         }
     }
     if (types.empty()) types.push_back("time");
@@ -45,6 +51,21 @@ http::Response WalineService::handleArticleGet(const RequestCtx& ctx) {
     }
 
     json::WriteDoc doc;
+    if (ctx.deprecated && paths.size() == 1) {
+        // Single path with multiple types returns single object in deprecated mode
+        auto* item = doc.obj();
+        auto pit = counters.find(paths[0]);
+        for (const auto& ty : types) {
+            int64_t v = 0;
+            if (pit != counters.end()) {
+                if (auto tit = pit->second.find(ty); tit != pit->second.end()) v = tit->second;
+            }
+            doc.addIntKey(item, ty, v);
+        }
+        doc.setRoot(item);
+        return okResponse(doc.dump(), true, true);
+    }
+
     auto* arr = doc.arr();
     for (const auto& p : paths) {
         auto pit = counters.find(p);
@@ -67,32 +88,21 @@ http::Response WalineService::handleArticleGet(const RequestCtx& ctx) {
         }
     }
 
-    if (ctx.deprecated && paths.size() == 1) {
-        // Single path with multiple types returns single object in deprecated mode
-        auto* item = doc.obj();
-        auto pit = counters.find(paths[0]);
-        for (const auto& ty : types) {
-            int64_t v = 0;
-            if (pit != counters.end()) {
-                if (auto tit = pit->second.find(ty); tit != pit->second.end()) v = tit->second;
-            }
-            doc.addIntKey(item, ty, v);
-        }
-        doc.setRoot(item);
-        return okResponse(doc.dump(), true, true);
-    }
-
     doc.setRoot(arr);
     return okResponse(doc.dump(), ctx.deprecated, ctx.deprecated);
 }
 
 http::Response WalineService::handleArticlePost(const RequestCtx& ctx) {
+    if (isIpDisallowed(mCfg, ctx.req.clientIp)) {
+        return failResponse(403, 403, "FORBIDDEN", "", ctx.deprecated);
+    }
+
     json::ReadDoc bodyDoc;
     parseBodyAsJson(ctx.req, bodyDoc);
     yyjson_val* body = bodyDoc.root();
 
     auto pathOpt = json::asString(yyjson_obj_get(body, "path"));
-    if (!pathOpt || pathOpt->empty()) {
+    if (!pathOpt || pathOpt->empty() || pathOpt->size() > 2048) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"path","rule":"required"})");
     }
 
@@ -102,7 +112,7 @@ http::Response WalineService::handleArticlePost(const RequestCtx& ctx) {
         if (!ts || ts->empty()) return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type"})");
         type = std::string(*ts);
     }
-    if (!util::isValidCounterType(type)) {
+    if (!util::isValidPublicCounterType(type) && !mStore.hasCounterColumn(type)) {
         return failLocalized(ctx, "VALIDATION_ERROR", R"({"field":"type"})");
     }
 

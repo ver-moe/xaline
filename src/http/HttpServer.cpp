@@ -37,12 +37,10 @@ void HttpServer::stop() {
     }
 }
 
-std::string HttpServer::cachedDateHeader() {
-    static std::mutex mtx;
-    static int64_t lastSec = -1;
-    static std::string cached;
+std::string_view HttpServer::cachedDateHeaderView() {
+    thread_local int64_t lastSec = -1;
+    thread_local std::string cached;
     int64_t nowSec = util::nowEpochSec();
-    std::lock_guard lock(mtx);
     if (nowSec != lastSec) {
         lastSec = nowSec;
         cached = util::formatRfc1123Utc(nowSec * 1000LL);
@@ -59,52 +57,73 @@ coro::Task<void> HttpServer::acceptLoop() {
             log::warn("Accept failed with error {}", err);
             continue;
         }
+        if (mOpts.maxConnections > 0 &&
+            mConnScope.active.load(std::memory_order_relaxed) >= mOpts.maxConnections) {
+            client.close();
+            continue;
+        }
         mConnScope.spawn(handleConnection(std::move(client)));
     }
 }
 
 namespace {
 
-std::string resolveClientIp(const Request& req, bool trustProxy) {
+void resolveClientIpInto(const Request& req, bool trustProxy, std::string& out) {
     if (trustProxy) {
         if (auto cf = req.header("cf-connecting-ip"); cf && !cf->empty()) {
-            return util::trim(*cf);
+            auto t = util::trimView(*cf);
+            if (util::isValidIpAddress(t)) { out.assign(t.data(), t.size()); return; }
         }
         if (auto xff = req.header("x-forwarded-for"); xff && !xff->empty()) {
             auto comma = xff->find(',');
             std::string_view first = (comma == std::string_view::npos) ? *xff : xff->substr(0, comma);
             auto trimmed = util::trimView(first);
-            if (!trimmed.empty()) return std::string(trimmed);
+            if (util::isValidIpAddress(trimmed)) { out.assign(trimmed.data(), trimmed.size()); return; }
         }
         if (auto realIp = req.header("x-real-ip"); realIp && !realIp->empty()) {
-            return util::trim(*realIp);
+            auto t = util::trimView(*realIp);
+            if (util::isValidIpAddress(t)) { out.assign(t.data(), t.size()); return; }
         }
     }
-    return req.remoteIp;
+    out.assign(req.remoteIp.data(), req.remoteIp.size());
 }
 
-std::string resolveServerOrigin(const Request& req, bool trustProxy) {
-    std::string proto = "http";
+void resolveServerOriginInto(const Request& req, bool trustProxy, std::string& out) {
+    std::string_view proto = "http";
     if (trustProxy) {
         if (auto xfp = req.header("x-forwarded-proto"); xfp && !xfp->empty()) {
             auto comma = xfp->find(',');
-            std::string_view first = (comma == std::string_view::npos) ? *xfp : xfp->substr(0, comma);
-            auto t = util::toLower(util::trimView(first));
-            if (t == "http" || t == "https") proto = std::move(t);
+            std::string_view first = util::trimView((comma == std::string_view::npos) ? *xfp : xfp->substr(0, comma));
+            if (util::iequals(first, "https")) proto = "https";
+            else if (util::iequals(first, "http")) proto = "http";
         }
     }
-    std::string host = "localhost";
+    std::string_view host = "localhost";
+    auto tryHost = [&](std::string_view candidate) {
+        auto trimmed = util::trimView(candidate);
+        if (util::isValidHostHeader(trimmed)) {
+            host = trimmed;
+            return true;
+        }
+        return false;
+    };
     if (trustProxy) {
+        bool set = false;
         if (auto xfh = req.header("x-forwarded-host"); xfh && !xfh->empty()) {
             auto comma = xfh->find(',');
-            host = util::trim((comma == std::string_view::npos) ? *xfh : xfh->substr(0, comma));
-        } else if (auto h = req.header("host"); h && !h->empty()) {
-            host = util::trim(*h);
+            set = tryHost((comma == std::string_view::npos) ? *xfh : xfh->substr(0, comma));
+        }
+        if (!set) {
+            if (auto h = req.header("host"); h && !h->empty()) tryHost(*h);
         }
     } else if (auto h = req.header("host"); h && !h->empty()) {
-        host = util::trim(*h);
+        tryHost(*h);
     }
-    return proto + "://" + host;
+    out.clear();
+    out.reserve(proto.size() + 3 + host.size());
+    out.append(proto.data(), proto.size());
+    out.append("://", 3);
+    out.append(host.data(), host.size());
 }
 
 } // namespace
@@ -116,14 +135,16 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
     Request req;
     req.headers.reserve(16);
     req.query.pairs.reserve(8);
+    std::string hdrWire;
+    hdrWire.reserve(512);
 
     auto sendQuickError = [&](int code, std::string_view msg) -> coro::Task<void> {
         Response r = Response::json(
             "{\"errno\":" + std::to_string(code) + ",\"errmsg\":\"" + std::string(msg) + "\"}", code
         );
-        r.setHeader("Server", "xaline/" XALINE_VERSION);
-        std::string hdr = r.serializeHeaders(false, cachedDateHeader());
-        co_await sock.sendvAll(hdr.data(), hdr.size(), r.body.data(), r.body.size());
+        r.serializeHeadersInto(hdrWire, false, cachedDateHeaderView());
+        auto bv = r.bodyView();
+        co_await sock.sendvAll(hdrWire.data(), hdrWire.size(), bv.data(), bv.size());
     };
 
     while (mRunning.load(std::memory_order_acquire) && !mIo.isStopping()) {
@@ -162,7 +183,14 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
 
             prevLen = dataLen;
             int timeoutMs = (dataLen == 0) ? (mOpts.idleTimeoutSec * 1000) : (mOpts.readTimeoutSec * 1000);
-            auto rr = co_await sock.recv(buf.data() + dataLen, buf.size() - dataLen, timeoutMs);
+            runtime::IoResult rr{};
+#ifdef _WIN32
+            rr = co_await sock.recvDirect(buf.data() + dataLen, buf.size() - dataLen, timeoutMs);
+#else
+            if (!sock.tryRecvNow(buf.data() + dataLen, buf.size() - dataLen, rr)) {
+                rr = co_await sock.recv(buf.data() + dataLen, buf.size() - dataLen, timeoutMs);
+            }
+#endif
             if (rr.error != 0 || rr.bytes == 0) {
                 co_return;
             }
@@ -170,19 +198,18 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         }
 
         req.rawMethod.assign(methodPtr, methodLen);
-        req.method = req.rawMethod;
+        req.method.assign(methodPtr, methodLen);
         req.rawTarget.assign(targetPtr, targetLen);
         req.path.clear();
         req.queryString.clear();
-        req.query.pairs.clear();
-        req.headers.clear();
         req.body.clear();
         req.minorVersion = minorVer;
-        req.remoteIp = sock.peerIp();
-        if (req.headers.capacity() < numHeaders) req.headers.reserve(numHeaders);
+        req.remoteIp.assign(sock.peerIp().data(), sock.peerIp().size());
+        req.headers.resize(numHeaders);
 
         bool hasContentLength = false;
         std::size_t contentLength = 0;
+        bool hasTransferEncoding = false;
         bool isChunked = false;
         bool connClose = (minorVer == 0);
         bool connKeepAlive = false;
@@ -190,25 +217,45 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         for (std::size_t i = 0; i < numHeaders; ++i) {
             std::string_view k(rawHeaders[i].name, rawHeaders[i].name_len);
             std::string_view v(rawHeaders[i].value, rawHeaders[i].value_len);
-            req.headers.push_back({std::string(k), std::string(v)});
+            req.headers[i].name.assign(k.data(), k.size());
+            req.headers[i].value.assign(v.data(), v.size());
 
             if (util::iequals(k, "content-length")) {
-                auto parsedLen = util::parseInt64(util::trimView(v));
+                auto trimmedLen = util::trimView(v);
+                if (!util::isDigitsOnly(trimmedLen)) {
+                    co_await sendQuickError(400, "Invalid Content-Length");
+                    co_return;
+                }
+                auto parsedLen = util::parseInt64(trimmedLen);
                 if (!parsedLen || *parsedLen < 0) {
                     co_await sendQuickError(400, "Invalid Content-Length");
                     co_return;
                 }
+                std::size_t nextLen = static_cast<std::size_t>(*parsedLen);
+                if (hasContentLength && nextLen != contentLength) {
+                    co_await sendQuickError(400, "Conflicting Content-Length");
+                    co_return;
+                }
                 hasContentLength = true;
-                contentLength = static_cast<std::size_t>(*parsedLen);
+                contentLength = nextLen;
             } else if (util::iequals(k, "transfer-encoding")) {
-                if (util::toLower(v).find("chunked") != std::string::npos) {
+                hasTransferEncoding = true;
+                if (util::icontains(v, "chunked")) {
                     isChunked = true;
                 }
             } else if (util::iequals(k, "connection")) {
-                auto low = util::toLower(v);
-                if (low.find("close") != std::string::npos) connClose = true;
-                if (low.find("keep-alive") != std::string::npos) connKeepAlive = true;
+                if (util::icontains(v, "close")) connClose = true;
+                if (util::icontains(v, "keep-alive")) connKeepAlive = true;
             }
+        }
+        // RFC 9112 §6.3: reject requests carrying both Transfer-Encoding and Content-Length (request smuggling)
+        if (hasTransferEncoding && hasContentLength) {
+            co_await sendQuickError(400, "Ambiguous Transfer-Encoding and Content-Length");
+            co_return;
+        }
+        if (hasTransferEncoding && !isChunked) {
+            co_await sendQuickError(400, "Unsupported Transfer-Encoding");
+            co_return;
         }
         req.keepAlive = !connClose && (minorVer >= 1 || connKeepAlive);
 
@@ -219,6 +266,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             decoder.consume_trailer = 1;
             std::string chunkBuf(buf.data() + headerBytes, dataLen - static_cast<std::size_t>(headerBytes));
             std::size_t decodedTotal = 0;
+            const std::size_t maxChunkRawBytes = mOpts.maxBodyBytes + 65536;
 
             while (true) {
                 std::size_t chunkLen = chunkBuf.size() - decodedTotal;
@@ -228,7 +276,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
                     co_return;
                 }
                 decodedTotal += chunkLen;
-                if (decodedTotal > mOpts.maxBodyBytes) {
+                if (decodedTotal > mOpts.maxBodyBytes || chunkBuf.size() > maxChunkRawBytes) {
                     co_await sendQuickError(413, "Payload Too Large");
                     co_return;
                 }
@@ -252,6 +300,10 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
                 auto rr = co_await sock.recv(tmp, sizeof(tmp), mOpts.readTimeoutSec * 1000);
                 if (rr.error != 0 || rr.bytes == 0) co_return;
                 chunkBuf.append(tmp, rr.bytes);
+                if (chunkBuf.size() > maxChunkRawBytes) {
+                    co_await sendQuickError(413, "Payload Too Large");
+                    co_return;
+                }
             }
         } else if (hasContentLength && contentLength > 0) {
             if (contentLength > mOpts.maxBodyBytes) {
@@ -263,7 +315,14 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
                 buf.resize(needed);
             }
             while (dataLen < needed) {
-                auto rr = co_await sock.recv(buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000);
+                runtime::IoResult rr{};
+#ifdef _WIN32
+                rr = co_await sock.recvDirect(buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000);
+#else
+                if (!sock.tryRecvNow(buf.data() + dataLen, needed - dataLen, rr)) {
+                    rr = co_await sock.recv(buf.data() + dataLen, needed - dataLen, mOpts.readTimeoutSec * 1000);
+                }
+#endif
                 if (rr.error != 0 || rr.bytes == 0) co_return;
                 dataLen += rr.bytes;
             }
@@ -280,38 +339,45 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             dataLen = leftover;
         }
 
-        // Split path & query string
+        // Split path & query string (reusing req.path / req.queryString / req.query capacities!)
         if (auto qpos = req.rawTarget.find('?'); qpos != std::string::npos) {
-            req.path = util::urlDecode(std::string_view(req.rawTarget).substr(0, qpos), false);
-            req.queryString = req.rawTarget.substr(qpos + 1);
-            req.query = util::parseQueryString(req.queryString);
+            util::urlDecodeInto(std::string_view(req.rawTarget).substr(0, qpos), req.path, false);
+            req.queryString.assign(req.rawTarget.data() + qpos + 1, req.rawTarget.size() - qpos - 1);
+            util::parseQueryStringInto(req.queryString, req.query);
         } else {
-            req.path = util::urlDecode(req.rawTarget, false);
+            util::urlDecodeInto(req.rawTarget, req.path, false);
+            req.query.pairs.clear();
         }
 
         // Waline POST ?method=GET|PUT|DELETE override
         if (req.rawMethod == "POST") {
             if (auto m = req.query.get("method")) {
-                auto upper = util::toUpper(*m);
-                if (upper == "GET" || upper == "PUT" || upper == "DELETE") {
-                    req.method = std::move(upper);
-                }
+                if (util::iequals(*m, "GET")) req.method = "GET";
+                else if (util::iequals(*m, "PUT")) req.method = "PUT";
+                else if (util::iequals(*m, "DELETE")) req.method = "DELETE";
             }
         }
 
-        req.clientIp = resolveClientIp(req, mOpts.trustProxy);
-        req.serverOrigin = resolveServerOrigin(req, mOpts.trustProxy);
+        resolveClientIpInto(req, mOpts.trustProxy, req.clientIp);
+        resolveServerOriginInto(req, mOpts.trustProxy, req.serverOrigin);
 
-        // Dispatch request
+        // Dispatch request (check zero-coro-alloc fast sync path first, e.g., PublicReadCache hits!)
         Response resp;
         bool isHead = (req.method == "HEAD");
         if (req.method == "OPTIONS") {
             resp = Response::noContent();
-            applyCorsHeaders(req, resp);
         } else {
             try {
                 if (isHead) req.method = "GET";
-                resp = co_await mHandler(req);
+                if (mFastSyncHandler) {
+                    if (auto fastResp = mFastSyncHandler(req)) {
+                        resp = std::move(*fastResp);
+                    } else {
+                        resp = co_await mHandler(req);
+                    }
+                } else {
+                    resp = co_await mHandler(req);
+                }
             } catch (const std::exception& ex) {
                 log::error("Unhandled exception for {} {}: {}", req.rawMethod, req.path, ex.what());
                 resp = Response::json("{\"errno\":500,\"errmsg\":\"Internal Server Error\"}", 500);
@@ -319,16 +385,56 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
                 log::error("Unknown exception for {} {}", req.rawMethod, req.path);
                 resp = Response::json("{\"errno\":500,\"errmsg\":\"Internal Server Error\"}", 500);
             }
-            applyCorsHeaders(req, resp);
         }
 
-        if (!resp.hasHeader("Server")) resp.setHeader("Server", "xaline/" XALINE_VERSION);
-        if (!resp.hasHeader("X-Waline-Version")) resp.setHeader("X-Waline-Version", "1.45.0");
-
-        std::string hdrWire = resp.serializeHeaders(req.keepAlive, cachedDateHeader());
-        int sendErr = isHead
-            ? co_await sock.sendAll(hdrWire.data(), hdrWire.size())
-            : co_await sock.sendvAll(hdrWire.data(), hdrWire.size(), resp.body.data(), resp.body.size());
+        // Serialize headers directly into reusable hdrWire (with CORS & security headers inlined, zero extra Header allocs!)
+        resp.serializeHeadersInto(hdrWire, req.keepAlive, cachedDateHeaderView());
+        // Insert CORS headers right before final "\r\n"
+        if (hdrWire.size() >= 2) {
+            hdrWire.resize(hdrWire.size() - 2);
+            appendCorsHeadersRaw(req, hdrWire);
+            hdrWire += "\r\n";
+        }
+        auto bv = resp.bodyView();
+        const char* bodyPtr = isHead ? nullptr : bv.data();
+        const std::size_t bodyLen = isHead ? 0 : bv.size();
+        int sendErr = 0;
+#ifdef _WIN32
+        const std::size_t totalToSend = hdrWire.size() + bodyLen;
+        auto sr = co_await sock.sendvDirect(hdrWire.data(), hdrWire.size(), bodyPtr, bodyLen);
+        if (sr.error != 0) {
+            sendErr = sr.error;
+        } else if (sr.bytes == 0 && totalToSend > 0) {
+            sendErr = WSAECONNRESET;
+        } else if (sr.bytes < totalToSend) {
+            std::size_t sent = sr.bytes;
+            const char* p1 = hdrWire.data();
+            std::size_t rem1 = hdrWire.size();
+            const char* p2 = bodyPtr;
+            std::size_t rem2 = bodyLen;
+            std::size_t take1 = std::min(rem1, sent);
+            p1 += take1; rem1 -= take1; sent -= take1;
+            std::size_t take2 = std::min(rem2, sent);
+            p2 += take2; rem2 -= take2;
+            sendErr = co_await sock.sendvAll(p1, rem1, p2, rem2);
+        }
+#else
+        std::size_t sentNow = 0;
+        int fastSend = sock.trySendvNow(hdrWire.data(), hdrWire.size(), bodyPtr, bodyLen, sentNow);
+        if (fastSend == -1) {
+            const char* p1 = hdrWire.data();
+            std::size_t rem1 = hdrWire.size();
+            const char* p2 = bodyPtr;
+            std::size_t rem2 = bodyLen;
+            std::size_t take1 = std::min(rem1, sentNow);
+            p1 += take1; rem1 -= take1; sentNow -= take1;
+            std::size_t take2 = std::min(rem2, sentNow);
+            p2 += take2; rem2 -= take2;
+            sendErr = co_await sock.sendvAll(p1, rem1, p2, rem2);
+        } else {
+            sendErr = fastSend;
+        }
+#endif
         if (sendErr != 0 || !req.keepAlive) {
             co_return;
         }

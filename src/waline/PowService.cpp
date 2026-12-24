@@ -76,19 +76,18 @@ bool PowService::consume(yyjson_val* proofObj) {
     if ((*expires) * 1000LL <= nowMs) return false;
 
     std::lock_guard lock(mMutex);
-    // Sweep expired entries (never evict a live proof)
-    for (auto it = mUsedSalts.begin(); it != mUsedSalts.end(); ) {
-        if (it->second * 1000LL <= nowMs) {
-            it = mUsedSalts.erase(it);
-        } else {
-            ++it;
-        }
+    // O(1) amortized expiry sweep from front (all issued proofs share constant mTtl)
+    int64_t nowSec = nowMs / 1000LL;
+    while (!mExpiryQueue.empty() && mExpiryQueue.front().first <= nowSec) {
+        mUsedSalts.erase(mExpiryQueue.front().second);
+        mExpiryQueue.pop_front();
     }
     std::string saltKey(*salt);
     if (mUsedSalts.contains(saltKey) || mUsedSalts.size() >= kCapacity) {
         return false;
     }
-    mUsedSalts.emplace(std::move(saltKey), *expires);
+    mExpiryQueue.emplace_back(*expires, saltKey);
+    mUsedSalts.insert(std::move(saltKey));
     return true;
 }
 

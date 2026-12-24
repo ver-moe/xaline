@@ -11,6 +11,150 @@
 
 namespace xaline::waline {
 
+void CompiledSecurityRules::compile(const Config& cfg) {
+    secureDomains.clear();
+    secureDomains.reserve(cfg.secureDomains.size());
+    for (const auto& rule : cfg.secureDomains) {
+        if (rule.empty()) continue;
+        DomainRule dr;
+        dr.raw = rule;
+        if (rule.size() >= 2 && rule.front() == '/' && rule.back() == '/') {
+            dr.isRegex = true;
+            try {
+                dr.re.emplace(rule.substr(1, rule.size() - 2), std::regex::ECMAScript);
+            } catch (...) {
+                dr.re.reset();
+            }
+        }
+        secureDomains.push_back(std::move(dr));
+    }
+
+    forbiddenWords.clear();
+    forbiddenWords.reserve(cfg.forbiddenWords.size());
+    for (const auto& word : cfg.forbiddenWords) {
+        if (word.empty()) continue;
+        WordRule wr;
+        wr.lowerLiteral = util::toLower(word);
+        if (word.find_first_of(".*+?^$()[]{}|\\") != std::string::npos) {
+            try {
+                wr.re.emplace(word, std::regex::ECMAScript | std::regex::icase);
+                wr.isRegex = true;
+            } catch (...) {
+                wr.isRegex = false;
+            }
+        }
+        forbiddenWords.push_back(std::move(wr));
+    }
+}
+
+bool CompiledSecurityRules::matchesSecureDomainHost(std::string_view hostname) const {
+    if (hostname.empty()) return false;
+    std::string hostStr;
+    for (const auto& rule : secureDomains) {
+        if (rule.isRegex) {
+            if (rule.re) {
+                if (hostStr.empty()) hostStr.assign(hostname);
+                if (std::regex_search(hostStr, *rule.re)) return true;
+            }
+        } else if (util::iequals(rule.raw, hostname)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CompiledSecurityRules::containsForbiddenWord(std::string_view content) const {
+    if (forbiddenWords.empty() || content.empty()) return false;
+    std::string lowContent;
+    for (const auto& rule : forbiddenWords) {
+        if (rule.isRegex && rule.re) {
+            if (std::regex_search(content.begin(), content.end(), *rule.re)) return true;
+        } else {
+            if (lowContent.empty()) lowContent = util::toLower(content);
+            if (lowContent.find(rule.lowerLiteral) != std::string::npos) return true;
+        }
+    }
+    return false;
+}
+
+bool AuthRateLimiter::isLimited(std::string_view key, int maxHits, int64_t windowSec, int64_t nowSec) const {
+    if (maxHits <= 0 || windowSec <= 0 || key.empty()) return false;
+    if (nowSec < 0) nowSec = util::nowEpochSec();
+    std::lock_guard lock(mMutex);
+    auto it = mBuckets.find(std::string(key));
+    if (it == mBuckets.end()) return false;
+    if (nowSec - it->second.windowStartSec >= windowSec) return false;
+    return it->second.count >= maxHits;
+}
+
+bool AuthRateLimiter::allowAndRecord(std::string_view key, int maxHits, int64_t windowSec, int64_t nowSec) {
+    if (maxHits <= 0 || windowSec <= 0 || key.empty()) return true;
+    if (nowSec < 0) nowSec = util::nowEpochSec();
+    std::lock_guard lock(mMutex);
+    if (mBuckets.size() >= kMaxBuckets) {
+        for (auto it = mBuckets.begin(); it != mBuckets.end(); ) {
+            if (nowSec - it->second.windowStartSec >= windowSec) it = mBuckets.erase(it);
+            else ++it;
+        }
+        if (mBuckets.size() >= kMaxBuckets) mBuckets.clear();
+    }
+    auto& b = mBuckets[std::string(key)];
+    if (b.windowStartSec == 0 || (nowSec - b.windowStartSec) >= windowSec) {
+        b.windowStartSec = nowSec;
+        b.count = 1;
+        return true;
+    }
+    if (b.count >= maxHits) return false;
+    ++b.count;
+    return true;
+}
+
+void AuthRateLimiter::recordFailure(std::string_view key, int64_t windowSec, int64_t nowSec) {
+    if (windowSec <= 0 || key.empty()) return;
+    if (nowSec < 0) nowSec = util::nowEpochSec();
+    std::lock_guard lock(mMutex);
+    if (mBuckets.size() >= kMaxBuckets) {
+        for (auto it = mBuckets.begin(); it != mBuckets.end(); ) {
+            if (nowSec - it->second.windowStartSec >= windowSec) it = mBuckets.erase(it);
+            else ++it;
+        }
+        if (mBuckets.size() >= kMaxBuckets) mBuckets.clear();
+    }
+    auto& b = mBuckets[std::string(key)];
+    if (b.windowStartSec == 0 || (nowSec - b.windowStartSec) >= windowSec) {
+        b.windowStartSec = nowSec;
+        b.count = 1;
+    } else {
+        ++b.count;
+    }
+}
+
+void AuthRateLimiter::clear(std::string_view key) {
+    if (key.empty()) return;
+    std::lock_guard lock(mMutex);
+    mBuckets.erase(std::string(key));
+}
+
+bool TotpReplayGuard::consumeStep(std::string_view userId, int64_t timeStep) {
+    if (userId.empty()) return false;
+    std::lock_guard lock(mMutex);
+    if (mLastStepByUser.size() >= kMaxEntries) {
+        int64_t cutoff = timeStep - 10;
+        for (auto it = mLastStepByUser.begin(); it != mLastStepByUser.end(); ) {
+            if (it->second < cutoff) it = mLastStepByUser.erase(it);
+            else ++it;
+        }
+        if (mLastStepByUser.size() >= kMaxEntries) mLastStepByUser.clear();
+    }
+    std::string key(userId);
+    auto it = mLastStepByUser.find(key);
+    if (it != mLastStepByUser.end() && timeStep <= it->second) {
+        return false; // Replayed or older TOTP step rejected!
+    }
+    mLastStepByUser[std::move(key)] = timeStep;
+    return true;
+}
+
 bool matchesSecureDomain(std::string_view rule, std::string_view hostname) {
     if (hostname.empty() || rule.empty()) return false;
     if (rule.size() >= 2 && rule.front() == '/' && rule.back() == '/') {
@@ -30,7 +174,8 @@ bool checkReferrerSecureDomains(
     std::string_view path,
     bool hasOAuthCode,
     std::string_view refererHeader,
-    std::string_view originHeader
+    std::string_view originHeader,
+    const CompiledSecurityRules* compiled
 ) {
     if (cfg.secureDomains.empty()) return true;
 
@@ -54,6 +199,9 @@ bool checkReferrerSecureDomains(
     if (checkedHost == "localhost" || checkedHost == "127.0.0.1") return true;
     for (const auto& svc : oauthServices) {
         if (!svc.origin.empty() && util::iequals(svc.origin, checkedHost)) return true;
+    }
+    if (compiled) {
+        return compiled->matchesSecureDomainHost(checkedHost);
     }
     for (const auto& rule : cfg.secureDomains) {
         if (matchesSecureDomain(rule, checkedHost)) return true;

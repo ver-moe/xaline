@@ -12,6 +12,15 @@ namespace xaline::db {
 
 namespace {
 
+constexpr const char* kCommentSelectCols =
+    "\"id\",\"user_id\",\"comment\",\"anchor\",\"insertedAt\",\"ip\",\"link\",\"mail\",\"nick\","
+    "\"rid\",\"pid\",\"sticky\",\"status\",\"like\",\"ua\",\"url\",\"createdAt\",\"updatedAt\"";
+
+bool isBuiltinCounterCol(std::string_view col) noexcept {
+    if (col == "time") return true;
+    return col.size() == 9 && col.starts_with("reaction") && col[8] >= '0' && col[8] <= '8';
+}
+
 struct StmtGuard {
     sqlite3_stmt* stmt = nullptr;
     ~StmtGuard() {
@@ -27,9 +36,11 @@ inline void drainStmt(sqlite3_stmt* stmt) noexcept {
     while (sqlite3_step(stmt) == SQLITE_ROW) {}
 }
 
-sqlite3_stmt* prepareOrThrow(sqlite3* conn, const std::string& sql) {
+sqlite3_stmt* prepareOrThrow(sqlite3* conn, const std::string& sql, bool persistent = false) {
     sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(conn, sql.c_str(), static_cast<int>(sql.size()), &stmt, nullptr);
+    int rc = persistent
+        ? sqlite3_prepare_v3(conn, sql.c_str(), static_cast<int>(sql.size()), SQLITE_PREPARE_PERSISTENT, &stmt, nullptr)
+        : sqlite3_prepare_v2(conn, sql.c_str(), static_cast<int>(sql.size()), &stmt, nullptr);
     if (rc != SQLITE_OK) {
         std::string err = sqlite3_errmsg(conn);
         throw std::runtime_error("SQLite prepare error: " + err + " | SQL: " + sql);
@@ -57,7 +68,6 @@ void SqliteStore::PooledConn::close() {
 sqlite3_stmt* SqliteStore::PooledConn::acquireStmt(const std::string& sql) {
     if (auto it = stmtCache.find(sql); it != stmtCache.end()) {
         sqlite3_reset(it->second);
-        sqlite3_clear_bindings(it->second);
         return it->second;
     }
     if (stmtCache.size() >= kMaxCachedStmts) {
@@ -65,7 +75,7 @@ sqlite3_stmt* SqliteStore::PooledConn::acquireStmt(const std::string& sql) {
         if (victim->second) sqlite3_finalize(victim->second);
         stmtCache.erase(victim);
     }
-    sqlite3_stmt* stmt = prepareOrThrow(db, sql);
+    sqlite3_stmt* stmt = prepareOrThrow(db, sql, true);
     stmtCache.emplace(sql, stmt);
     return stmt;
 }
@@ -74,6 +84,10 @@ namespace {
 
 void bindText(sqlite3_stmt* stmt, int idx, std::string_view v) {
     sqlite3_bind_text(stmt, idx, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
+}
+
+void bindTextStatic(sqlite3_stmt* stmt, int idx, std::string_view v) {
+    sqlite3_bind_text(stmt, idx, v.data(), static_cast<int>(v.size()), SQLITE_STATIC);
 }
 
 void bindTextOrNull(sqlite3_stmt* stmt, int idx, std::string_view v) {
@@ -205,6 +219,13 @@ std::string SqliteStore::tableName(std::string_view logical) const {
 }
 
 sqlite3* SqliteStore::openConnection(bool readOnly) {
+    // Disable SQLite's global MEMSTATUS stats mutex once before first DB open:
+    // eliminates ~12% cross-thread RtlEnterCriticalSection contention in sqlite3Malloc!
+    static std::once_flag sMemStatusOnce;
+    std::call_once(sMemStatusOnce, []() {
+        sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0);
+    });
+
     sqlite3* conn = nullptr;
     // Every connection is exclusively leased under mWriteMutex or ReadLease -> NOMUTEX avoids redundant SQLite mutexes
     int flags = SQLITE_OPEN_NOMUTEX |
@@ -222,6 +243,8 @@ sqlite3* SqliteStore::openConnection(bool readOnly) {
             execSql(conn, "PRAGMA synchronous=NORMAL;");
             execSql(conn, "PRAGMA wal_autocheckpoint=256;");     // ~1 MiB WAL cap: halves slow-SSD checkpoint tail latency & page cache
             execSql(conn, "PRAGMA journal_size_limit=2097152;"); // <= 2 MiB on-disk WAL retention
+        } else {
+            execSql(conn, "PRAGMA query_only=ON;");
         }
         execSql(conn, "PRAGMA temp_store=MEMORY;");
         execSql(conn, "PRAGMA cache_size=-" + std::to_string(mCacheKb) + ";");
@@ -346,13 +369,21 @@ void SqliteStore::init() {
         }
     }
 
-    // Performance indexes
+    // Performance indexes (kept lean to minimize write amplification on slow SSDs)
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_url_rid_status\" ON " + tComment + " (\"url\", \"rid\", \"status\");");
-    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_rid_url_status\" ON " + tComment + " (\"rid\", \"url\", \"status\");");
+    execSql(mWriteConn,
+        "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_roots_desc\" ON " + tComment +
+        " (\"url\", "
+        "(CASE WHEN LOWER(COALESCE(CAST(\"sticky\" AS TEXT), '')) IN ('1', 'true') "
+        "OR CAST(COALESCE(\"sticky\", 0) AS INTEGER) != 0 THEN 1 ELSE 0 END) DESC, "
+        "\"insertedAt\" DESC, \"id\" DESC) WHERE (\"rid\" IS NULL OR \"rid\" = '' OR \"rid\" = 0);"
+    );
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_insertedAt\" ON " + tComment + " (\"insertedAt\");");
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_ip_insertedAt\" ON " + tComment + " (\"ip\", \"insertedAt\");");
-    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_mail\" ON " + tComment + " (\"mail\");");
-    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_user_id\" ON " + tComment + " (\"user_id\");");
+    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_mail_lower\" ON " + tComment + " (LOWER(TRIM(COALESCE(\"mail\", ''))));");
+    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_url_mail\" ON " + tComment + " (\"url\", \"mail\");");
+    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_url_uid\" ON " + tComment + " (\"url\", \"user_id\");");
+    execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "comment_user_id_status\" ON " + tComment + " (\"user_id\", \"status\");");
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "users_email\" ON " + tUsers + " (\"email\");");
     execSql(mWriteConn, "CREATE INDEX IF NOT EXISTS \"idx_" + mPrefix + "users_email_lower\" ON " + tUsers + " (LOWER(\"email\"));");
 
@@ -389,7 +420,18 @@ void SqliteStore::refreshSchemaColumns() {
     }
 }
 
+bool SqliteStore::hasCounterColumn(std::string_view col) const {
+    if (col.empty()) return false;
+    if (isBuiltinCounterCol(col)) return true;
+    std::lock_guard slock(mSchemaMutex);
+    for (const auto& existing : mCounterCols) {
+        if (util::iequals(existing, col)) return true;
+    }
+    return false;
+}
+
 bool SqliteStore::ensureCounterColumn(std::string_view col) {
+    if (isBuiltinCounterCol(col)) return true;
     if (!util::isValidCounterType(col)) {
         throw std::invalid_argument("Invalid counter column: " + std::string(col));
     }
@@ -397,6 +439,10 @@ bool SqliteStore::ensureCounterColumn(std::string_view col) {
         std::lock_guard slock(mSchemaMutex);
         for (const auto& existing : mCounterCols) {
             if (util::iequals(existing, col)) return true;
+        }
+        // Bound table width strictly to prevent SQLITE_MAX_COLUMN exhaustion DoS
+        if (mCounterCols.size() >= 64) {
+            throw std::runtime_error("Counter column limit reached");
         }
     }
     // Caller holds mWriteMutex
@@ -438,6 +484,30 @@ bool SqliteStore::ensureUserOAuthColumn(std::string_view col) {
     return false;
 }
 
+CommentRow SqliteStore::readCommentRowFast(sqlite3_stmt* stmt) {
+    // Fixed column order matching kCommentSelectCols (zero sqlite3_column_name calls!)
+    CommentRow r;
+    r.objectId   = colText(stmt, 0);
+    r.userId     = colText(stmt, 1);
+    r.comment    = colText(stmt, 2);
+    r.anchor     = colText(stmt, 3);
+    r.insertedAt = colText(stmt, 4);
+    r.ip         = colText(stmt, 5);
+    r.link       = colText(stmt, 6);
+    r.mail       = colText(stmt, 7);
+    r.nick       = colText(stmt, 8);
+    r.rid        = colText(stmt, 9);
+    r.pid        = colText(stmt, 10);
+    r.sticky     = colBool(stmt, 11);
+    r.status     = colText(stmt, 12);
+    r.like       = colInt64(stmt, 13);
+    r.ua         = colText(stmt, 14);
+    r.url        = colText(stmt, 15);
+    r.createdAt  = colText(stmt, 16);
+    r.updatedAt  = colText(stmt, 17);
+    return r;
+}
+
 CommentRow SqliteStore::readCommentRow(sqlite3_stmt* stmt) {
     CommentRow r;
     int cols = sqlite3_column_count(stmt);
@@ -470,6 +540,7 @@ UserRow SqliteStore::readUserRow(sqlite3_stmt* stmt) {
     int cols = sqlite3_column_count(stmt);
     const auto& coreCols = coreUserColumns();
     for (int i = 0; i < cols; ++i) {
+        if (sqlite3_column_type(stmt, i) == SQLITE_NULL) continue;
         std::string_view name(sqlite3_column_name(stmt, i));
         if (name == "id") r.objectId = colText(stmt, i);
         else if (name == "display_name") r.displayName = colText(stmt, i);
@@ -523,6 +594,204 @@ yyjson_mut_val* SqliteStore::stmtRowToJson(sqlite3_stmt* stmt, json::WriteDoc& d
 // Comment Queries
 // ============================================================================
 
+SqliteStore::CommentThreadBundle SqliteStore::listCommentThreadBundle(
+    std::string_view url,
+    std::string_view viewerUserId,
+    bool isAdmin,
+    CommentSort sort,
+    int page,
+    int pageSize,
+    bool needLevels
+) {
+    CommentThreadBundle bundle;
+    ReadLease lease(this);
+    const std::string t = tableName("Comment");
+    const std::string tUsers = tableName("Users");
+    std::vector<std::string> visBinds;
+    std::string vis = visibilityClause(viewerUserId, isAdmin, visBinds);
+
+    // Hold a single WAL read snapshot for all 4-5 queries (1 file lock/unlock instead of 6!)
+    bool inReadTxn = false;
+    if (!mIsMemory) {
+        CachedStmt beg(*lease.conn, "BEGIN DEFERRED;");
+        sqlite3_step(beg.stmt);
+        inReadTxn = true;
+    }
+    struct ReadTxnGuard {
+        PooledConn* conn;
+        bool active;
+        ~ReadTxnGuard() {
+            if (active && conn) {
+                try {
+                    CachedStmt end(*conn, "COMMIT;");
+                    sqlite3_step(end.stmt);
+                } catch (...) {}
+            }
+        }
+    } txnGuard{lease.conn, inReadTxn};
+
+    // 1) Combined total + root count in ONE covering index scan!
+    {
+        CachedStmt sg(
+            *lease.conn,
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN (\"rid\" IS NULL OR \"rid\" = '' OR \"rid\" = 0) THEN 1 ELSE 0 END), 0) "
+            "FROM " + t + " WHERE \"url\" = ? AND " + vis
+        );
+        int idx = 1;
+        bindTextStatic(sg.stmt, idx++, url);
+        for (const auto& b : visBinds) bindTextStatic(sg.stmt, idx++, b);
+        if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            bundle.page.totalCount = colInt64(sg.stmt, 0);
+            bundle.page.rootCount = colInt64(sg.stmt, 1);
+        }
+    }
+    if (bundle.page.rootCount == 0) return bundle;
+
+    // 2) Ordered root comments (uses partial ordered index idx_wl_comment_roots_desc on default sort!
+    //    Emit validated integer literal LIMIT <pageSize> instead of LIMIT ? to prevent SQLite from
+    //    auto-repreparing the statement on EVERY single execution!)
+    const std::string rootPred = "(\"rid\" IS NULL OR \"rid\" = '' OR \"rid\" = 0)";
+    const std::string stickyOrder =
+        "(CASE WHEN LOWER(COALESCE(CAST(\"sticky\" AS TEXT), '')) IN ('1', 'true') "
+        "OR CAST(COALESCE(\"sticky\", 0) AS INTEGER) != 0 THEN 1 ELSE 0 END) DESC";
+    std::string orderBy;
+    switch (sort) {
+    case CommentSort::InsertedAtAsc:
+        orderBy = stickyOrder + ", \"insertedAt\" ASC NULLS LAST, \"id\" ASC";
+        break;
+    case CommentSort::PopularityDesc: {
+        std::string popExpr =
+            "(COALESCE(" + t + ".\"like\", 0) + ("
+            "SELECT COALESCE(SUM(1 + COALESCE(r.\"like\", 0)), 0) FROM " + t + " AS r "
+            "WHERE r.\"rid\" = CAST(" + t + ".\"id\" AS TEXT) "
+            "AND r.\"url\" = " + t + ".\"url\" "
+            "AND COALESCE(r.\"status\", '') NOT IN ('waiting', 'spam')))";
+        orderBy = stickyOrder + ", " + popExpr + " DESC, \"id\" DESC";
+        break;
+    }
+    case CommentSort::InsertedAtDesc:
+    default:
+        // Note: SQLite DESC natively orders NULLs last, matching idx_wl_comment_roots_desc with zero temp sort!
+        orderBy = stickyOrder + ", \"insertedAt\" DESC, \"id\" DESC";
+        break;
+    }
+
+    int safeLimit = std::clamp(pageSize, 1, 100);
+    int offset = std::max((page - 1) * safeLimit, 0);
+    {
+        CachedStmt sg(
+            *lease.conn,
+            std::string("SELECT ") + kCommentSelectCols + " FROM " + t +
+            " WHERE \"url\" = ? AND " + rootPred + " AND " + vis +
+            " ORDER BY " + orderBy + " LIMIT " + std::to_string(safeLimit) + " OFFSET ?"
+        );
+        int idx = 1;
+        bindTextStatic(sg.stmt, idx++, url);
+        for (const auto& b : visBinds) bindTextStatic(sg.stmt, idx++, b);
+        sqlite3_bind_int(sg.stmt, idx++, offset);
+        bundle.page.roots.reserve(static_cast<std::size_t>(std::min<int64_t>(safeLimit, bundle.page.rootCount)));
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            bundle.page.roots.push_back(readCommentRowFast(sg.stmt));
+        }
+    }
+    if (bundle.page.roots.empty()) return bundle;
+
+    // 3) Replies for roots (uses idx_wl_comment_url_rid_status directly; sort tiny reply list in C++
+    //    to avoid SQLite allocating a temp B-tree for ORDER BY across IN (...))
+    {
+        std::string sql =
+            std::string("SELECT ") + kCommentSelectCols + " FROM " + t +
+            " WHERE \"url\" = ? AND \"rid\" IN (" + makePlaceholders(bundle.page.roots.size()) + ") AND " +
+            vis;
+        CachedStmt sg(*lease.conn, sql);
+        int idx = 1;
+        bindTextStatic(sg.stmt, idx++, url);
+        for (const auto& r : bundle.page.roots) bindTextStatic(sg.stmt, idx++, r.objectId);
+        for (const auto& b : visBinds) bindTextStatic(sg.stmt, idx++, b);
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            bundle.replies.push_back(readCommentRowFast(sg.stmt));
+        }
+        if (bundle.replies.size() > 1) {
+            std::sort(bundle.replies.begin(), bundle.replies.end(), [](const CommentRow& a, const CommentRow& b) {
+                auto na = util::parseInt64(a.objectId);
+                auto nb = util::parseInt64(b.objectId);
+                if (na && nb) return *na < *nb;
+                return a.objectId < b.objectId;
+            });
+        }
+    }
+
+    // Collect distinct user_ids and unlinked lowercased mails
+    std::vector<std::string> uids;
+    std::vector<std::string> mails;
+    std::unordered_set<std::string> seenUids;
+    std::unordered_set<std::string> seenMails;
+    auto collectAuthor = [&](const CommentRow& c) {
+        if (!c.userId.empty() && c.userId != "0") {
+            if (seenUids.insert(c.userId).second) uids.push_back(c.userId);
+        } else if (needLevels && !c.mail.empty()) {
+            std::string lm = util::toLower(util::trimView(c.mail));
+            if (!lm.empty() && seenMails.insert(lm).second) mails.push_back(std::move(lm));
+        }
+    };
+    for (const auto& r : bundle.page.roots) collectAuthor(r);
+    for (const auto& c : bundle.replies) collectAuthor(c);
+
+    // 4) Batch user lookup using INTEGER PRIMARY KEY directly when numeric!
+    if (!uids.empty()) {
+        bool allNumeric = std::all_of(uids.begin(), uids.end(), [](const std::string& s) {
+            return util::isDigitsOnly(s);
+        });
+        std::string sql = "SELECT * FROM " + tUsers +
+            (allNumeric ? " WHERE \"id\" IN (" : " WHERE CAST(\"id\" AS TEXT) IN (") +
+            makePlaceholders(uids.size()) + ")";
+        CachedStmt sg(*lease.conn, sql);
+        int idx = 1;
+        for (const auto& uid : uids) {
+            if (allNumeric) sqlite3_bind_int64(sg.stmt, idx++, *util::parseInt64(uid));
+            else bindTextStatic(sg.stmt, idx++, uid);
+        }
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            bundle.users.push_back(readUserRow(sg.stmt));
+        }
+    }
+
+    // 5) Indexed author level counts (Q5 uses COVERING index idx_wl_comment_user_id_status!)
+    if (needLevels) {
+        if (!uids.empty()) {
+            CachedStmt sg(
+                *lease.conn,
+                "SELECT \"user_id\", COUNT(*) FROM " + t +
+                " WHERE \"user_id\" IN (" + makePlaceholders(uids.size()) + ")"
+                " AND COALESCE(\"status\", '') NOT IN ('waiting', 'spam')"
+                " GROUP BY \"user_id\""
+            );
+            int idx = 1;
+            for (const auto& uid : uids) bindTextStatic(sg.stmt, idx++, uid);
+            while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+                bundle.authorCounts.push_back({colText(sg.stmt, 0), {}, colInt64(sg.stmt, 1)});
+            }
+        }
+        if (!mails.empty()) {
+            CachedStmt sg(
+                *lease.conn,
+                "SELECT LOWER(TRIM(COALESCE(\"mail\", ''))), COUNT(*) FROM " + t +
+                " WHERE LOWER(TRIM(COALESCE(\"mail\", ''))) IN (" + makePlaceholders(mails.size()) + ")"
+                " AND COALESCE(\"user_id\", '') IN ('', '0')"
+                " AND COALESCE(\"status\", '') NOT IN ('waiting', 'spam')"
+                " GROUP BY LOWER(TRIM(COALESCE(\"mail\", '')))"
+            );
+            int idx = 1;
+            for (const auto& m : mails) bindTextStatic(sg.stmt, idx++, m);
+            while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+                bundle.authorCounts.push_back({{}, colText(sg.stmt, 0), colInt64(sg.stmt, 1)});
+            }
+        }
+    }
+
+    return bundle;
+}
+
 CommentPageResult SqliteStore::listRootComments(
     std::string_view url,
     std::string_view viewerUserId,
@@ -538,32 +807,29 @@ CommentPageResult SqliteStore::listRootComments(
 
     CommentPageResult res;
 
-    // 1) Total visible comments on page (roots + replies)
+    // 1) Combined total + root visible comment count in one scan
     {
-        CachedStmt sg(*lease.conn, "SELECT COUNT(*) FROM " + t + " WHERE \"url\" = ? AND " + vis);
+        CachedStmt sg(
+            *lease.conn,
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN (\"rid\" IS NULL OR \"rid\" = '' OR \"rid\" = 0) THEN 1 ELSE 0 END), 0) "
+            "FROM " + t + " WHERE \"url\" = ? AND " + vis
+        );
         int idx = 1;
         bindText(sg.stmt, idx++, url);
         for (const auto& b : visBinds) bindText(sg.stmt, idx++, b);
-        if (sqlite3_step(sg.stmt) == SQLITE_ROW) res.totalCount = colInt64(sg.stmt, 0);
-    }
-
-    // 2) Root visible comment count
-    const std::string rootPred = "(\"rid\" IS NULL OR \"rid\" = '' OR \"rid\" = 0)";
-    {
-        CachedStmt sg(*lease.conn, "SELECT COUNT(*) FROM " + t + " WHERE \"url\" = ? AND " + rootPred + " AND " + vis);
-        int idx = 1;
-        bindText(sg.stmt, idx++, url);
-        for (const auto& b : visBinds) bindText(sg.stmt, idx++, b);
-        if (sqlite3_step(sg.stmt) == SQLITE_ROW) res.rootCount = colInt64(sg.stmt, 0);
+        if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            res.totalCount = colInt64(sg.stmt, 0);
+            res.rootCount = colInt64(sg.stmt, 1);
+        }
     }
 
     if (res.rootCount == 0) return res;
 
-    // 3) Ordered root comments
-    // Normalize sticky as boolean integer so legacy TEXT '' does not sort above INTEGER 1 in SQLite
+    // 2) Ordered root comments
+    const std::string rootPred = "(\"rid\" IS NULL OR \"rid\" = '' OR \"rid\" = 0)";
     const std::string stickyOrder =
-        "CASE WHEN LOWER(COALESCE(CAST(\"sticky\" AS TEXT), '')) IN ('1', 'true') "
-        "OR CAST(COALESCE(\"sticky\", 0) AS INTEGER) != 0 THEN 1 ELSE 0 END DESC";
+        "(CASE WHEN LOWER(COALESCE(CAST(\"sticky\" AS TEXT), '')) IN ('1', 'true') "
+        "OR CAST(COALESCE(\"sticky\", 0) AS INTEGER) != 0 THEN 1 ELSE 0 END) DESC";
     std::string orderBy;
     switch (sort) {
     case CommentSort::InsertedAtAsc:
@@ -573,7 +839,7 @@ CommentPageResult SqliteStore::listRootComments(
         std::string popExpr =
             "(COALESCE(" + t + ".\"like\", 0) + ("
             "SELECT COALESCE(SUM(1 + COALESCE(r.\"like\", 0)), 0) FROM " + t + " AS r "
-            "WHERE CAST(r.\"rid\" AS TEXT) = CAST(" + t + ".\"id\" AS TEXT) "
+            "WHERE r.\"rid\" = CAST(" + t + ".\"id\" AS TEXT) "
             "AND r.\"url\" = " + t + ".\"url\" "
             "AND COALESCE(r.\"status\", '') NOT IN ('waiting', 'spam')))";
         orderBy = stickyOrder + ", " + popExpr + " DESC, \"id\" DESC";
@@ -581,24 +847,25 @@ CommentPageResult SqliteStore::listRootComments(
     }
     case CommentSort::InsertedAtDesc:
     default:
-        orderBy = stickyOrder + ", \"insertedAt\" DESC NULLS LAST, \"id\" DESC";
+        orderBy = stickyOrder + ", \"insertedAt\" DESC, \"id\" DESC";
         break;
     }
 
-    int offset = std::max((page - 1) * pageSize, 0);
+    int safeLimit = std::clamp(pageSize, 1, 100);
+    int offset = std::max((page - 1) * safeLimit, 0);
     CachedStmt sg(
         *lease.conn,
-        "SELECT * FROM " + t + " WHERE \"url\" = ? AND " + rootPred + " AND " + vis +
-        " ORDER BY " + orderBy + " LIMIT ? OFFSET ?"
+        std::string("SELECT ") + kCommentSelectCols + " FROM " + t +
+        " WHERE \"url\" = ? AND " + rootPred + " AND " + vis +
+        " ORDER BY " + orderBy + " LIMIT " + std::to_string(safeLimit) + " OFFSET ?"
     );
     int idx = 1;
-    bindText(sg.stmt, idx++, url);
-    for (const auto& b : visBinds) bindText(sg.stmt, idx++, b);
-    sqlite3_bind_int(sg.stmt, idx++, pageSize);
+    bindTextStatic(sg.stmt, idx++, url);
+    for (const auto& b : visBinds) bindTextStatic(sg.stmt, idx++, b);
     sqlite3_bind_int(sg.stmt, idx++, offset);
 
     while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-        res.roots.push_back(readCommentRow(sg.stmt));
+        res.roots.push_back(readCommentRowFast(sg.stmt));
     }
     return res;
 }
@@ -657,18 +924,18 @@ std::vector<CommentRow> SqliteStore::listRepliesForRoots(
     std::string vis = visibilityClause(viewerUserId, isAdmin, visBinds);
 
     std::string sql =
-        "SELECT * FROM " + t +
-        " WHERE \"url\" = ? AND " + vis +
-        " AND CAST(\"rid\" AS TEXT) IN (" + makePlaceholders(rootIds.size()) + ") ORDER BY \"id\" ASC";
+        std::string("SELECT ") + kCommentSelectCols + " FROM " + t +
+        " WHERE \"url\" = ? AND \"rid\" IN (" + makePlaceholders(rootIds.size()) + ") AND " +
+        vis + " ORDER BY \"id\" ASC";
     CachedStmt sg(*lease.conn, sql);
     int idx = 1;
     bindText(sg.stmt, idx++, url);
-    for (const auto& b : visBinds) bindText(sg.stmt, idx++, b);
     for (const auto& rid : rootIds) bindText(sg.stmt, idx++, rid);
+    for (const auto& b : visBinds) bindText(sg.stmt, idx++, b);
 
     std::vector<CommentRow> rows;
     while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-        rows.push_back(readCommentRow(sg.stmt));
+        rows.push_back(readCommentRowFast(sg.stmt));
     }
     return rows;
 }
@@ -757,17 +1024,18 @@ std::vector<CommentRow> SqliteStore::listRecentComments(int count, std::string_v
     std::vector<std::string> visBinds;
     std::string vis = visibilityClause(viewerUserId, false, visBinds);
 
+    int safeCount = std::clamp(count, 1, 100);
     CachedStmt sg(
         *lease.conn,
-        "SELECT * FROM " + t + " WHERE " + vis + " ORDER BY \"insertedAt\" DESC, \"id\" DESC LIMIT ?"
+        std::string("SELECT ") + kCommentSelectCols + " FROM " + t + " WHERE " + vis +
+        " ORDER BY \"insertedAt\" DESC, \"id\" DESC LIMIT " + std::to_string(safeCount)
     );
     int idx = 1;
-    for (const auto& b : visBinds) bindText(sg.stmt, idx++, b);
-    sqlite3_bind_int(sg.stmt, idx++, count);
+    for (const auto& b : visBinds) bindTextStatic(sg.stmt, idx++, b);
 
     std::vector<CommentRow> rows;
     while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-        rows.push_back(readCommentRow(sg.stmt));
+        rows.push_back(readCommentRowFast(sg.stmt));
     }
     return rows;
 }
@@ -795,6 +1063,7 @@ AdminCommentPageResult SqliteStore::listCommentsForAdmin(
                 "(CAST(\"user_id\" AS TEXT) = ? OR ("
                 "(COALESCE(CAST(\"user_id\" AS TEXT), '') IN ('', '0') "
                 "OR NOT EXISTS (SELECT 1 FROM " + tUsers + " AS u WHERE CAST(u.\"id\" AS TEXT) = CAST(" + t + ".\"user_id\" AS TEXT))) "
+                "AND COALESCE(\"status\", '') NOT IN ('waiting', 'spam') "
                 "AND LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?)))"
             );
             binds.emplace_back(ownerUserId);
@@ -803,7 +1072,7 @@ AdminCommentPageResult SqliteStore::listCommentsForAdmin(
             clauses.push_back("CAST(\"user_id\" AS TEXT) = ?");
             binds.emplace_back(ownerUserId);
         } else if (!mailTrimmed.empty()) {
-            clauses.push_back("LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?)");
+            clauses.push_back("COALESCE(\"status\", '') NOT IN ('waiting', 'spam') AND LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?)");
             binds.emplace_back(mailTrimmed);
         } else {
             clauses.push_back("1=0");
@@ -818,8 +1087,16 @@ AdminCommentPageResult SqliteStore::listCommentsForAdmin(
         }
     }
     if (!keyword.empty()) {
-        clauses.push_back("\"comment\" LIKE ?");
-        binds.push_back("%" + std::string(keyword) + "%");
+        std::string escapedKw;
+        escapedKw.reserve(keyword.size() + 4);
+        escapedKw.push_back('%');
+        for (char c : keyword) {
+            if (c == '%' || c == '_' || c == '\\') escapedKw.push_back('\\');
+            escapedKw.push_back(c);
+        }
+        escapedKw.push_back('%');
+        clauses.push_back("\"comment\" LIKE ? ESCAPE '\\'");
+        binds.push_back(std::move(escapedKw));
     }
 
     std::string whereSql = "1=1";
@@ -922,29 +1199,37 @@ std::vector<AuthorCount> SqliteStore::countApprovedByAuthors(
     if (userIds.empty() && mails.empty()) return {};
     ReadLease lease(this);
     const std::string t = tableName("Comment");
+    std::vector<AuthorCount> out;
 
-    std::vector<std::string> orParts;
+    // Split into 2 indexed queries (idx_wl_comment_user_id + idx_wl_comment_mail_lower) instead of full table scan!
     if (!userIds.empty()) {
-        orParts.push_back("CAST(\"user_id\" AS TEXT) IN (" + makePlaceholders(userIds.size()) + ")");
+        CachedStmt sg(
+            *lease.conn,
+            "SELECT \"user_id\", COUNT(*) FROM " + t +
+            " WHERE \"user_id\" IN (" + makePlaceholders(userIds.size()) + ")"
+            " AND COALESCE(\"status\", '') NOT IN ('waiting', 'spam')"
+            " GROUP BY \"user_id\""
+        );
+        int idx = 1;
+        for (const auto& id : userIds) bindText(sg.stmt, idx++, id);
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            out.push_back({colText(sg.stmt, 0), {}, colInt64(sg.stmt, 1)});
+        }
     }
     if (!mails.empty()) {
-        orParts.push_back("\"mail\" IN (" + makePlaceholders(mails.size()) + ")");
-    }
-    std::string cond = (orParts.size() == 2) ? ("(" + orParts[0] + " OR " + orParts[1] + ")") : orParts[0];
-
-    CachedStmt sg(
-        *lease.conn,
-        "SELECT CAST(\"user_id\" AS TEXT), \"mail\", COUNT(*) FROM " + t +
-        " WHERE COALESCE(\"status\", '') NOT IN ('waiting', 'spam') AND " + cond +
-        " GROUP BY CAST(\"user_id\" AS TEXT), \"mail\""
-    );
-    int idx = 1;
-    for (const auto& id : userIds) bindText(sg.stmt, idx++, id);
-    for (const auto& m : mails) bindText(sg.stmt, idx++, m);
-
-    std::vector<AuthorCount> out;
-    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-        out.push_back({colText(sg.stmt, 0), colText(sg.stmt, 1), colInt64(sg.stmt, 2)});
+        CachedStmt sg(
+            *lease.conn,
+            "SELECT LOWER(TRIM(COALESCE(\"mail\", ''))), COUNT(*) FROM " + t +
+            " WHERE LOWER(TRIM(COALESCE(\"mail\", ''))) IN (" + makePlaceholders(mails.size()) + ")"
+            " AND COALESCE(\"user_id\", '') IN ('', '0')"
+            " AND COALESCE(\"status\", '') NOT IN ('waiting', 'spam')"
+            " GROUP BY LOWER(TRIM(COALESCE(\"mail\", '')))"
+        );
+        int idx = 1;
+        for (const auto& m : mails) bindText(sg.stmt, idx++, util::toLower(util::trimView(m)));
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            out.push_back({{}, colText(sg.stmt, 0), colInt64(sg.stmt, 1)});
+        }
     }
     return out;
 }
@@ -981,7 +1266,9 @@ std::optional<CommentRow> SqliteStore::findLatestCommentByMail(std::string_view 
     sg.stmt = prepareOrThrow(
         lease.conn->db,
         "SELECT * FROM " + tableName("Comment") +
-        " WHERE LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?) ORDER BY \"id\" DESC LIMIT 1"
+        " WHERE COALESCE(\"status\", '') NOT IN ('waiting', 'spam') "
+        "AND COALESCE(CAST(\"user_id\" AS TEXT), '') IN ('', '0') "
+        "AND LOWER(TRIM(COALESCE(\"mail\", ''))) = LOWER(?) ORDER BY \"id\" DESC LIMIT 1"
     );
     bindText(sg.stmt, 1, util::trimView(mail));
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) return readCommentRow(sg.stmt);
@@ -991,13 +1278,31 @@ std::optional<CommentRow> SqliteStore::findLatestCommentByMail(std::string_view 
 std::optional<CommentRow> SqliteStore::getCommentById(std::string_view id) {
     if (id.empty()) return std::nullopt;
     ReadLease lease(this);
-    StmtGuard sg;
-    sg.stmt = prepareOrThrow(
-        lease.conn->db,
-        "SELECT * FROM " + tableName("Comment") + " WHERE CAST(\"id\" AS TEXT) = ? LIMIT 1"
+    if (util::isDigitsOnly(id)) {
+        if (auto num = util::parseInt64(id)) {
+            CachedStmt sg(
+                *lease.conn,
+                std::string("SELECT ") + kCommentSelectCols + " FROM " + tableName("Comment") + " WHERE \"id\" = ? LIMIT 1"
+            );
+            sqlite3_bind_int64(sg.stmt, 1, *num);
+            if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+                CommentRow row = readCommentRowFast(sg.stmt);
+                drainStmt(sg.stmt);
+                return row;
+            }
+            return std::nullopt;
+        }
+    }
+    CachedStmt sg(
+        *lease.conn,
+        std::string("SELECT ") + kCommentSelectCols + " FROM " + tableName("Comment") + " WHERE CAST(\"id\" AS TEXT) = ? LIMIT 1"
     );
     bindText(sg.stmt, 1, id);
-    if (sqlite3_step(sg.stmt) == SQLITE_ROW) return readCommentRow(sg.stmt);
+    if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        CommentRow row = readCommentRowFast(sg.stmt);
+        drainStmt(sg.stmt);
+        return row;
+    }
     return std::nullopt;
 }
 
@@ -1110,6 +1415,7 @@ CommentRow SqliteStore::addComment(const CommentRow& data) {
     }
     CommentRow row = readCommentRow(sg.stmt);
     drainStmt(sg.stmt); // Step RETURNING to SQLITE_DONE so sqlite3_wal_hook/autocheckpoint fires!
+    sqlite3_clear_bindings(sg.stmt); // Release large comment text buffer immediately
     mCommentGen.fetch_add(1, std::memory_order_release);
     return row;
 }
@@ -1129,10 +1435,13 @@ std::vector<SqliteStore::CommentBatchResult> SqliteStore::addCommentsBatch(
         "INSERT INTO " + t +
         " (\"user_id\",\"comment\",\"anchor\",\"insertedAt\",\"ip\",\"link\",\"mail\",\"nick\","
         "\"rid\",\"pid\",\"sticky\",\"status\",\"like\",\"ua\",\"url\",\"createdAt\",\"updatedAt\") "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *";
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING " + std::string(kCommentSelectCols);
 
     bool useTxn = (items.size() > 1);
-    if (useTxn) execSql(mWriteConn, "BEGIN IMMEDIATE;");
+    if (useTxn) {
+        CachedStmt beg(mWriteConn, "BEGIN IMMEDIATE;");
+        sqlite3_step(beg.stmt);
+    }
     try {
         for (std::size_t i = 0; i < items.size(); ++i) {
             const auto& item = items[i];
@@ -1141,10 +1450,11 @@ std::vector<SqliteStore::CommentBatchResult> SqliteStore::addCommentsBatch(
             if (!item.skipChecks) {
                 bool isDup = false;
                 if (!data.userId.empty()) {
+                    // Uses idx_wl_comment_url_uid directly (O(1) instead of scanning all comments on URL!)
                     CachedStmt sg(
                         mWriteConn,
                         "SELECT COALESCE(\"anchor\", '') FROM " + t +
-                        " WHERE \"url\" = ? AND CAST(\"user_id\" AS TEXT) = ? AND \"comment\" = ?"
+                        " WHERE \"url\" = ? AND \"user_id\" = ? AND \"comment\" = ?"
                     );
                     bindText(sg.stmt, 1, data.url);
                     bindText(sg.stmt, 2, data.userId);
@@ -1153,34 +1463,35 @@ std::vector<SqliteStore::CommentBatchResult> SqliteStore::addCommentsBatch(
                         if (colText(sg.stmt, 0) == data.anchor) { isDup = true; break; }
                     }
                 } else if (!data.mail.empty()) {
+                    // Uses idx_wl_comment_url_mail directly (O(1) instead of scanning all comments on URL!)
                     CachedStmt sg(
                         mWriteConn,
                         "SELECT COALESCE(\"anchor\", '') FROM " + t +
-                        " WHERE \"url\" = ? AND COALESCE(CAST(\"user_id\" AS TEXT), '') = '' "
-                        "AND COALESCE(\"mail\", '') = ? AND COALESCE(\"nick\", '') = ? "
-                        "AND COALESCE(\"link\", '') = ? AND \"comment\" = ?"
+                        " WHERE \"url\" = ? AND \"mail\" = ? AND \"comment\" = ? "
+                        "AND COALESCE(\"user_id\", '') = '' AND COALESCE(\"nick\", '') = ? AND COALESCE(\"link\", '') = ?"
                     );
                     bindText(sg.stmt, 1, data.url);
                     bindText(sg.stmt, 2, data.mail);
-                    bindText(sg.stmt, 3, data.nick);
-                    bindText(sg.stmt, 4, data.link);
-                    bindText(sg.stmt, 5, data.comment);
+                    bindText(sg.stmt, 3, data.comment);
+                    bindText(sg.stmt, 4, data.nick);
+                    bindText(sg.stmt, 5, data.link);
                     while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
                         if (colText(sg.stmt, 0) == data.anchor) { isDup = true; break; }
                     }
                 } else {
+                    // Uses idx_wl_comment_ip_insertedAt when ip is set
                     CachedStmt sg(
                         mWriteConn,
                         "SELECT COALESCE(\"anchor\", '') FROM " + t +
-                        " WHERE \"url\" = ? AND COALESCE(CAST(\"user_id\" AS TEXT), '') = '' "
-                        "AND COALESCE(\"mail\", '') = '' AND COALESCE(\"ip\", '') = ? "
-                        "AND COALESCE(\"nick\", '') = ? AND COALESCE(\"link\", '') = ? AND \"comment\" = ?"
+                        " WHERE \"ip\" = ? AND \"url\" = ? AND \"comment\" = ? "
+                        "AND COALESCE(\"user_id\", '') = '' AND COALESCE(\"mail\", '') = '' "
+                        "AND COALESCE(\"nick\", '') = ? AND COALESCE(\"link\", '') = ?"
                     );
-                    bindText(sg.stmt, 1, data.url);
-                    bindText(sg.stmt, 2, data.ip);
-                    bindText(sg.stmt, 3, data.nick);
-                    bindText(sg.stmt, 4, data.link);
-                    bindText(sg.stmt, 5, data.comment);
+                    bindText(sg.stmt, 1, data.ip);
+                    bindText(sg.stmt, 2, data.url);
+                    bindText(sg.stmt, 3, data.comment);
+                    bindText(sg.stmt, 4, data.nick);
+                    bindText(sg.stmt, 5, data.link);
                     while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
                         if (colText(sg.stmt, 0) == data.anchor) { isDup = true; break; }
                     }
@@ -1231,11 +1542,15 @@ std::vector<SqliteStore::CommentBatchResult> SqliteStore::addCommentsBatch(
                 throw std::runtime_error(std::string("Failed to insert comment: ") + sqlite3_errmsg(mWriteConn));
             }
             results[i].status = CommentBatchResult::Status::Ok;
-            results[i].saved = readCommentRow(sg.stmt);
+            results[i].saved = readCommentRowFast(sg.stmt);
             drainStmt(sg.stmt);
+            sqlite3_clear_bindings(sg.stmt);
             anyInserted = true;
         }
-        if (useTxn) execSql(mWriteConn, "COMMIT;");
+        if (useTxn) {
+            CachedStmt com(mWriteConn, "COMMIT;");
+            sqlite3_step(com.stmt);
+        }
     } catch (...) {
         if (useTxn) sqlite3_exec(mWriteConn, "ROLLBACK;", nullptr, nullptr, nullptr);
         throw;
@@ -1334,6 +1649,7 @@ std::optional<CommentRow> SqliteStore::adjustCommentLike(std::string_view id, in
 }
 
 void SqliteStore::deleteCommentCascade(std::string_view id) {
+    if (id.empty() || id == "0") return;
     std::lock_guard lock(mWriteMutex);
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
@@ -1543,7 +1859,7 @@ std::optional<int64_t> SqliteStore::changeCounter(
     } else {
         CachedStmt sg(
             mWriteConn,
-            "UPDATE " + t + " SET " + col + " = COALESCE(NULLIF(" + col + ", 0), 1) - 1, \"updatedAt\" = ? "
+            "UPDATE " + t + " SET " + col + " = MAX(COALESCE(" + col + ", 0) - 1, 0), \"updatedAt\" = ? "
             "WHERE \"url\" = ? RETURNING " + col
         );
         bindText(sg.stmt, 1, ts);
@@ -1573,7 +1889,10 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
     }
     std::string defaultTs = util::formatIso8601Utc(util::nowEpochMs());
 
-    execSql(mWriteConn, "BEGIN IMMEDIATE;");
+    {
+        CachedStmt beg(mWriteConn, "BEGIN IMMEDIATE;");
+        sqlite3_step(beg.stmt);
+    }
     try {
         for (std::size_t i = 0; i < ops.size(); ++i) {
             const auto& op = ops[i];
@@ -1627,7 +1946,7 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
             } else {
                 CachedStmt sg(
                     mWriteConn,
-                    "UPDATE " + t + " SET " + col + " = COALESCE(NULLIF(" + col + ", 0), 1) - 1, \"updatedAt\" = ? "
+                    "UPDATE " + t + " SET " + col + " = MAX(COALESCE(" + col + ", 0) - 1, 0), \"updatedAt\" = ? "
                     "WHERE \"url\" = ? RETURNING " + col
                 );
                 bindText(sg.stmt, 1, ts);
@@ -1638,7 +1957,10 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
                 }
             }
         }
-        execSql(mWriteConn, "COMMIT;");
+        {
+            CachedStmt com(mWriteConn, "COMMIT;");
+            sqlite3_step(com.stmt);
+        }
     } catch (...) {
         sqlite3_exec(mWriteConn, "ROLLBACK;", nullptr, nullptr, nullptr);
         throw;
@@ -1652,14 +1974,18 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
 // User Queries
 // ============================================================================
 
-std::optional<UserRow> SqliteStore::getUserById(std::string_view id, bool excludeBanned) {
+std::optional<UserRow> SqliteStore::getUserById(std::string_view id, bool excludeInactive) {
     if (id.empty()) return std::nullopt;
     ReadLease lease(this);
-    std::string sql = "SELECT * FROM " + tableName("Users") + " WHERE CAST(\"id\" AS TEXT) = ?";
-    if (excludeBanned) sql += " AND \"type\" != 'banned'";
+    bool isNum = util::isDigitsOnly(id);
+    std::optional<int64_t> numVal = isNum ? util::parseInt64(id) : std::nullopt;
+    std::string sql = "SELECT * FROM " + tableName("Users") +
+        (numVal ? " WHERE \"id\" = ?" : " WHERE CAST(\"id\" AS TEXT) = ?");
+    if (excludeInactive) sql += " AND \"type\" != 'banned' AND \"type\" NOT LIKE 'verify:%'";
     sql += " LIMIT 1";
     CachedStmt sg(*lease.conn, sql);
-    bindText(sg.stmt, 1, id);
+    if (numVal) sqlite3_bind_int64(sg.stmt, 1, *numVal);
+    else bindText(sg.stmt, 1, id);
     if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
         UserRow row = readUserRow(sg.stmt);
         drainStmt(sg.stmt);
@@ -1683,6 +2009,21 @@ std::optional<UserRow> SqliteStore::getUserByEmail(std::string_view email) {
         return row;
     }
     return std::nullopt;
+}
+
+bool SqliteStore::hasActiveUserWithEmail(std::string_view email) {
+    email = util::trimView(email);
+    if (email.empty()) return false;
+    ReadLease lease(this);
+    CachedStmt sg(
+        *lease.conn,
+        "SELECT 1 FROM " + tableName("Users") +
+        " WHERE LOWER(\"email\") = LOWER(?) AND \"type\" != 'banned' AND \"type\" NOT LIKE 'verify:%' LIMIT 1"
+    );
+    bindText(sg.stmt, 1, email);
+    bool found = (sqlite3_step(sg.stmt) == SQLITE_ROW);
+    drainStmt(sg.stmt);
+    return found;
 }
 
 std::optional<UserRow> SqliteStore::getUserByOAuth(std::string_view provider, std::string_view profileId) {
@@ -1709,13 +2050,20 @@ std::optional<UserRow> SqliteStore::getUserByOAuth(std::string_view provider, st
 std::vector<UserRow> SqliteStore::getUsersByIds(const std::vector<std::string>& ids) {
     if (ids.empty()) return {};
     ReadLease lease(this);
+    bool allNum = std::all_of(ids.begin(), ids.end(), [](const std::string& s) {
+        return util::isDigitsOnly(s);
+    });
     CachedStmt sg(
         *lease.conn,
-        "SELECT * FROM " + tableName("Users") + " WHERE CAST(\"id\" AS TEXT) IN (" +
+        "SELECT * FROM " + tableName("Users") +
+        (allNum ? " WHERE \"id\" IN (" : " WHERE CAST(\"id\" AS TEXT) IN (") +
         makePlaceholders(ids.size()) + ")"
     );
     int idx = 1;
-    for (const auto& id : ids) bindText(sg.stmt, idx++, id);
+    for (const auto& id : ids) {
+        if (allNum) sqlite3_bind_int64(sg.stmt, idx++, *util::parseInt64(id));
+        else bindText(sg.stmt, idx++, id);
+    }
     std::vector<UserRow> out;
     while (sqlite3_step(sg.stmt) == SQLITE_ROW) out.push_back(readUserRow(sg.stmt));
     return out;
@@ -1752,7 +2100,10 @@ std::optional<UserRow> SqliteStore::createUserAccount(const UserRow& user, bool 
         ensureUserOAuthColumn(prov);
     }
 
-    execSql(mWriteConn, "BEGIN IMMEDIATE;");
+    {
+        CachedStmt beg(mWriteConn, "BEGIN IMMEDIATE;");
+        sqlite3_step(beg.stmt);
+    }
     try {
         // Check existing account with same email (if email provided)
         std::optional<UserRow> existing;
@@ -1892,7 +2243,10 @@ std::optional<UserRow> SqliteStore::updateUser(std::string_view id, const UserPa
     const std::string tUsers = tableName("Users");
     const std::string tComment = tableName("Comment");
 
-    execSql(mWriteConn, "BEGIN IMMEDIATE;");
+    {
+        CachedStmt beg(mWriteConn, "BEGIN IMMEDIATE;");
+        sqlite3_step(beg.stmt);
+    }
     try {
         std::optional<UserRow> oldUser;
         {
@@ -1968,16 +2322,17 @@ std::optional<UserRow> SqliteStore::updateUser(std::string_view id, const UserPa
                 sqlite3_step(updByUid.stmt);
             }
 
-            // 2) Unlinked/orphaned approved comments matching the user's previous non-empty email
-            //    (e.g. pre-login comments or migrated Valine/Waline rows without user_id).
-            //    Never touch waiting/spam comments, empty emails, or comments owned by another user.
+            // 2) For site administrator accounts only: sync unlinked/orphaned approved comments matching
+            //    the administrator's previous non-empty email (e.g. pre-login or migrated legacy comments).
+            //    Restricting unlinked-mail sync to administrators prevents a non-admin guest from hijacking
+            //    another person's anonymous comments via a two-step email swap!
             std::string_view oldEmailTrimmed = util::trimView(oldUser->email);
-            bool activeAccount = !oldUser->type.starts_with("verify:") && oldUser->type != "banned";
+            bool isAdminAccount = (oldUser->type == "administrator");
             bool profileChanged =
                 (patch.email && oldUser->email != *patch.email) ||
                 (patch.displayName && oldUser->displayName != *patch.displayName) ||
                 (patch.url && oldUser->url != *patch.url);
-            if (activeAccount && !oldEmailTrimmed.empty() && profileChanged) {
+            if (isAdminAccount && !oldEmailTrimmed.empty() && profileChanged) {
                 StmtGuard updByMail;
                 updByMail.stmt = prepareOrThrow(
                     mWriteConn,
@@ -2259,6 +2614,9 @@ std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val
     }
 
     std::size_t totalParams = cols.size() + defaults.size();
+    if (totalParams == 0) {
+        throw std::runtime_error("No importable columns provided");
+    }
     StmtGuard sg;
     sg.stmt = prepareOrThrow(
         mWriteConn,

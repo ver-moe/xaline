@@ -52,24 +52,50 @@ std::string resolveAvatar(
     std::string_view nick
 ) {
     std::string url;
-    if (!explicitAvatar.empty()) {
-        url = std::string(explicitAvatar);
+    auto trimmedExplicit = util::trimView(explicitAvatar);
+    if (!trimmedExplicit.empty() && util::isSafeAvatarUrl(trimmedExplicit)) {
+        url = std::string(trimmedExplicit);
     } else if (!cfg.gravatarStr.empty()) {
         url = renderCustomGravatar(cfg.gravatarStr, mail, nick);
     } else {
         auto trimmedNick = util::trimView(nick);
         auto trimmedMail = util::trimView(mail);
         if (!trimmedNick.empty() && util::isDigitsOnly(trimmedNick)) {
+            // Nick is already public; safe to derive QQ avatar when commenter chose a numeric nick
             url = "https://q1.qlogo.cn/g?b=qq&nk=" + util::urlEncode(trimmedNick) + "&s=100";
         } else {
-            auto lowMail = util::toLower(trimmedMail);
-            constexpr std::string_view kQqSuffix = "@qq.com";
-            if (lowMail.size() > kQqSuffix.size() && lowMail.ends_with(kQqSuffix) &&
-                util::isDigitsOnly(std::string_view(lowMail).substr(0, lowMail.size() - kQqSuffix.size()))) {
-                std::string qqNum = lowMail.substr(0, lowMail.size() - kQqSuffix.size());
-                url = "https://q1.qlogo.cn/g?b=qq&nk=" + util::urlEncode(qqNum) + "&s=100";
+            // Fast zero-alloc stack lowercase for typical emails (<= 256 bytes)
+            char lowBuf[256];
+            std::string lowHeap;
+            std::string_view lowMail;
+            if (trimmedMail.size() <= sizeof(lowBuf)) {
+                for (std::size_t i = 0; i < trimmedMail.size(); ++i) {
+                    char c = trimmedMail[i];
+                    lowBuf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+                }
+                lowMail = std::string_view(lowBuf, trimmedMail.size());
             } else {
-                url = "https://seccdn.libravatar.org/avatar/" + crypto::md5Hex(lowMail);
+                lowHeap = util::toLower(trimmedMail);
+                lowMail = lowHeap;
+            }
+            constexpr std::string_view kQqSuffix = "@qq.com";
+            // Privacy by default: do NOT leak plaintext QQ number from private @qq.com mail
+            // unless explicitly opted-in via XALINE_QQ_AVATAR_FROM_MAIL=true.
+            if (cfg.exposeQqAvatarFromMail &&
+                lowMail.size() > kQqSuffix.size() && lowMail.ends_with(kQqSuffix) &&
+                util::isDigitsOnly(lowMail.substr(0, lowMail.size() - kQqSuffix.size()))) {
+                std::string_view qqNum = lowMail.substr(0, lowMail.size() - kQqSuffix.size());
+                url.reserve(32 + qqNum.size());
+                url += "https://q1.qlogo.cn/g?b=qq&nk=";
+                url += qqNum; // already digits-only, no urlEncode needed
+                url += "&s=100";
+            } else {
+                constexpr std::string_view kLibravatarPrefix = "https://seccdn.libravatar.org/avatar/";
+                char hex32[32];
+                crypto::md5HexTo(lowMail, hex32);
+                url.reserve(kLibravatarPrefix.size() + 32);
+                url.append(kLibravatarPrefix.data(), kLibravatarPrefix.size());
+                url.append(hex32, 32);
             }
         }
     }

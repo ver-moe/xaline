@@ -17,6 +17,13 @@ struct ParsedUserAgent {
     std::string formatOs() const;
 };
 
+struct FormattedUserAgent {
+    std::string_view browser;
+    std::string_view os;
+};
+
 ParsedUserAgent parseUserAgent(std::string_view ua);
+// Fast thread-local cached UA formatter (zero alloc & zero substring scans on cache hit)
+FormattedUserAgent parseUserAgentCached(std::string_view ua);
 
 } // namespace xaline::util

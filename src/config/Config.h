@@ -18,6 +18,7 @@ struct Config {
     int httpIdleTimeoutSec = 30;
     int httpReadTimeoutSec = 15;
     std::size_t maxBodyBytes = 5 * 1024 * 1024; // 5 MiB (matches Waline payload limit)
+    std::size_t maxConnections = 2048;
     bool trustProxy = true;
     std::string logLevel = "info";
 
@@ -27,6 +28,8 @@ struct Config {
 
     // Auth & Security
     std::string jwtSecret;
+    int64_t jwtTtlSec = 30 * 86400; // 30 days default session TTL (0 = no exp)
+    bool authRateLimit = true;
     std::string serverUrl;
     std::string siteName = "Waline";
     std::string siteUrl;
@@ -57,6 +60,7 @@ struct Config {
     std::optional<std::vector<int>> levels; // nullopt if disabled
     std::string avatarProxy;
     std::string gravatarStr;
+    bool exposeQqAvatarFromMail = false; // Privacy default: never leak plaintext QQ number from @qq.com mail
     std::string ip2regionDbV4;
     std::string ip2regionDbV6;
     std::string regionLookupUrl;

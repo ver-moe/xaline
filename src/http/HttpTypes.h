@@ -1,6 +1,8 @@
 #pragma once
 
+#include <charconv>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -47,10 +49,30 @@ struct Request {
 
 struct Response {
     int status = 200;
+    const char* contentType = nullptr; // Static Content-Type fast path (zero heap allocs on cache hits)
     std::vector<Header> headers;
     std::string body;
+    std::shared_ptr<const std::string> sharedBody; // Zero-copy body for PublicReadCache hits
+
+    std::string_view bodyView() const noexcept {
+        return sharedBody ? std::string_view(*sharedBody) : std::string_view(body);
+    }
+
+    void reset() noexcept {
+        status = 200;
+        contentType = nullptr;
+        headers.clear();
+        body.clear();
+        sharedBody.reset();
+    }
+
+    void addHeader(std::string_view name, std::string_view value) {
+        if (util::iequals(name, "content-type")) contentType = nullptr;
+        headers.push_back({std::string(name), std::string(value)});
+    }
 
     void setHeader(std::string name, std::string value) {
+        if (util::iequals(name, "content-type")) contentType = nullptr;
         for (auto& h : headers) {
             if (util::iequals(h.name, name)) {
                 h.value = std::move(value);
@@ -61,6 +83,7 @@ struct Response {
     }
 
     bool hasHeader(std::string_view name) const noexcept {
+        if (contentType && util::iequals(name, "content-type")) return true;
         for (const auto& h : headers) {
             if (util::iequals(h.name, name)) return true;
         }
@@ -93,15 +116,23 @@ struct Response {
     static Response json(std::string jsonBody, int code = 200) {
         Response r;
         r.status = code;
-        r.setHeader("Content-Type", "application/json; charset=utf-8");
+        r.contentType = "application/json; charset=utf-8";
         r.body = std::move(jsonBody);
+        return r;
+    }
+
+    static Response jsonShared(std::shared_ptr<const std::string> sharedJsonBody, int code = 200) {
+        Response r;
+        r.status = code;
+        r.contentType = "application/json; charset=utf-8";
+        r.sharedBody = std::move(sharedJsonBody);
         return r;
     }
 
     static Response html(std::string htmlBody, int code = 200) {
         Response r;
         r.status = code;
-        r.setHeader("Content-Type", "text/html; charset=utf-8");
+        r.contentType = "text/html; charset=utf-8";
         r.body = std::move(htmlBody);
         return r;
     }
@@ -109,7 +140,7 @@ struct Response {
     static Response xml(std::string xmlBody, int code = 200) {
         Response r;
         r.status = code;
-        r.setHeader("Content-Type", "application/rss+xml; charset=utf-8");
+        r.contentType = "application/rss+xml; charset=utf-8";
         r.body = std::move(xmlBody);
         return r;
     }
@@ -117,7 +148,7 @@ struct Response {
     static Response redirect(std::string location, int code = 302) {
         Response r;
         r.status = code;
-        r.setHeader("Location", std::move(location));
+        r.headers.push_back({"Location", std::move(location)});
         return r;
     }
 
@@ -127,31 +158,56 @@ struct Response {
         return r;
     }
 
-    std::string serializeHeaders(bool keepAlive, std::string_view dateHeader) const {
-        std::string out;
-        out.reserve(256 + headers.size() * 48);
+    void serializeHeadersInto(std::string& out, bool keepAlive, std::string_view dateHeader) const {
+        out.clear();
+        std::size_t need = 256 + headers.size() * 48;
+        if (out.capacity() < need) out.reserve(need);
         out += "HTTP/1.1 ";
-        out += std::to_string(status);
-        out += ' ';
+        char numBuf[32];
+        auto [pCode, ecCode] = std::to_chars(numBuf, numBuf + sizeof(numBuf), status);
+        if (ecCode == std::errc{}) out.append(numBuf, static_cast<std::size_t>(pCode - numBuf));
+        out.push_back(' ');
         out += reasonPhrase(status);
         out += "\r\n";
+
+        if (contentType) {
+            out += "Content-Type: ";
+            out += contentType;
+            out += "\r\n";
+        }
+
+        bool hasServer = false;
+        bool hasWalineVer = false;
+        bool hasNoSniff = false;
         for (const auto& h : headers) {
             if (util::iequals(h.name, "content-length") || util::iequals(h.name, "connection") ||
                 util::iequals(h.name, "date")) {
                 continue;
             }
+            if (util::iequals(h.name, "server")) hasServer = true;
+            else if (util::iequals(h.name, "x-waline-version")) hasWalineVer = true;
+            else if (util::iequals(h.name, "x-content-type-options")) hasNoSniff = true;
             out += h.name;
             out += ": ";
             out += h.value;
             out += "\r\n";
         }
+        if (!hasServer) out += "Server: xaline/" XALINE_VERSION "\r\n";
+        if (!hasWalineVer) out += "X-Waline-Version: 1.45.0\r\n";
+        if (!hasNoSniff) out += "X-Content-Type-Options: nosniff\r\n";
         out += "Date: ";
         out += dateHeader;
         out += "\r\nContent-Length: ";
-        out += std::to_string(body.size());
+        auto [pCl, ecCl] = std::to_chars(numBuf, numBuf + sizeof(numBuf), bodyView().size());
+        if (ecCl == std::errc{}) out.append(numBuf, static_cast<std::size_t>(pCl - numBuf));
         out += "\r\nConnection: ";
         out += keepAlive ? "keep-alive" : "close";
         out += "\r\n\r\n";
+    }
+
+    std::string serializeHeaders(bool keepAlive, std::string_view dateHeader) const {
+        std::string out;
+        serializeHeadersInto(out, keepAlive, dateHeader);
         return out;
     }
 };

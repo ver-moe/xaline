@@ -94,3 +94,10 @@ ctest --test-dir build/clang-cl-release --output-on-failure
 - `XALINE_SQLITE_CACHE_KB`: SQLite page cache per connection in KiB (auto: `1024` on <=128 MiB RAM)
 - `XALINE_READ_CACHE_KB`: Strongly-consistent bounded public GET cache in KiB (auto: `256` on <=128 MiB RAM, `0` disables)
 - `XALINE_MD_CACHE`: Bounded LRU Markdown render cache entries (auto: `128` on <=128 MiB RAM)
+- `XALINE_MAX_CONNS`: Maximum concurrent TCP connections (default: `2048`)
+
+## Security & Privacy Options
+
+- `XALINE_JWT_TTL`: Session JWT lifetime in seconds (default: `2592000` / 30 days; `0` disables expiry). Password changes automatically revoke previously issued session tokens.
+- `XALINE_AUTH_RATE_LIMIT`: Built-in brute-force rate limiter on login, registration, password reset, and 2FA endpoints (default: `true`).
+- `XALINE_QQ_AVATAR_FROM_MAIL`: Whether to derive `q1.qlogo.cn` avatar URLs from private `@qq.com` email addresses (default: `false` to prevent leaking commenters' QQ numbers; uses Libravatar MD5 instead).

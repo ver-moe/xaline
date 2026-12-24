@@ -8,6 +8,13 @@
 #include <ctime>
 #include <limits>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
 namespace xaline::util {
 
 std::string_view trimView(std::string_view s) noexcept {
@@ -48,6 +55,22 @@ bool iequals(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
+bool icontains(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (needle.size() > hay.size()) return false;
+    const std::size_t limit = hay.size() - needle.size();
+    unsigned char firstLo = static_cast<unsigned char>(needle[0]);
+    if (firstLo >= 'A' && firstLo <= 'Z') firstLo += ('a' - 'A');
+    for (std::size_t i = 0; i <= limit; ++i) {
+        unsigned char c = static_cast<unsigned char>(hay[i]);
+        if (c >= 'A' && c <= 'Z') c += ('a' - 'A');
+        if (c == firstLo && iequals(hay.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool isFalseString(std::string_view s) noexcept {
     auto t = trimView(s);
     return t == "0" || iequals(t, "false");
@@ -79,9 +102,20 @@ static int hexVal(char c) noexcept {
     return -1;
 }
 
-std::string urlDecode(std::string_view s, bool plusAsSpace) {
-    std::string out;
-    out.reserve(s.size());
+void urlDecodeInto(std::string_view s, std::string& out, bool plusAsSpace) {
+    bool hasSpecial = false;
+    for (char c : s) {
+        if (c == '%' || (plusAsSpace && c == '+')) {
+            hasSpecial = true;
+            break;
+        }
+    }
+    if (!hasSpecial) {
+        out.assign(s.data(), s.size());
+        return;
+    }
+    out.clear();
+    if (out.capacity() < s.size()) out.reserve(s.size());
     for (std::size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '%' && i + 2 < s.size()) {
             int hi = hexVal(s[i + 1]);
@@ -97,6 +131,11 @@ std::string urlDecode(std::string_view s, bool plusAsSpace) {
         }
         out.push_back(s[i]);
     }
+}
+
+std::string urlDecode(std::string_view s, bool plusAsSpace) {
+    std::string out;
+    urlDecodeInto(s, out, plusAsSpace);
     return out;
 }
 
@@ -136,9 +175,9 @@ bool QueryParams::has(std::string_view key) const noexcept {
     return get(key).has_value();
 }
 
-QueryParams parseQueryString(std::string_view query) {
-    QueryParams qp;
+void parseQueryStringInto(std::string_view query, QueryParams& qp) {
     if (!query.empty() && query.front() == '?') query.remove_prefix(1);
+    std::size_t idx = 0;
     std::size_t pos = 0;
     while (pos < query.size()) {
         std::size_t amp = query.find('&', pos);
@@ -146,19 +185,28 @@ QueryParams parseQueryString(std::string_view query) {
             ? query.substr(pos)
             : query.substr(pos, amp - pos);
         if (!part.empty()) {
+            if (idx >= qp.pairs.size()) {
+                qp.pairs.emplace_back();
+            }
+            auto& kv = qp.pairs[idx++];
             std::size_t eq = part.find('=');
             if (eq == std::string_view::npos) {
-                qp.pairs.emplace_back(urlDecode(part, true), "");
+                urlDecodeInto(part, kv.first, true);
+                kv.second.clear();
             } else {
-                qp.pairs.emplace_back(
-                    urlDecode(part.substr(0, eq), true),
-                    urlDecode(part.substr(eq + 1), true)
-                );
+                urlDecodeInto(part.substr(0, eq), kv.first, true);
+                urlDecodeInto(part.substr(eq + 1), kv.second, true);
             }
         }
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
+    qp.pairs.resize(idx);
+}
+
+QueryParams parseQueryString(std::string_view query) {
+    QueryParams qp;
+    parseQueryStringInto(query, qp);
     return qp;
 }
 
@@ -216,11 +264,22 @@ std::string escapeXml(std::string_view s) {
 std::string escapeInlineScriptJson(std::string_view json) {
     std::string out;
     out.reserve(json.size() + 8);
-    for (char c : json) {
+    for (std::size_t i = 0; i < json.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(json[i]);
         if (c == '<') {
             out += "\\u003c";
+        } else if (c == '>') {
+            out += "\\u003e";
+        } else if (c == '&') {
+            out += "\\u0026";
+        } else if (c == 0xE2 && i + 2 < json.size() &&
+                   static_cast<unsigned char>(json[i + 1]) == 0x80 &&
+                   (static_cast<unsigned char>(json[i + 2]) == 0xA8 ||
+                    static_cast<unsigned char>(json[i + 2]) == 0xA9)) {
+            out += (static_cast<unsigned char>(json[i + 2]) == 0xA8) ? "\\u2028" : "\\u2029";
+            i += 2;
         } else {
-            out.push_back(c);
+            out.push_back(static_cast<char>(c));
         }
     }
     return out;
@@ -231,12 +290,17 @@ bool isValidEmail(std::string_view email) noexcept {
     std::size_t at = email.find('@');
     if (at == std::string_view::npos || at == 0 || at + 1 >= email.size()) return false;
     if (email.find('@', at + 1) != std::string_view::npos) return false;
-    for (char c : email) {
-        if (std::isspace(static_cast<unsigned char>(c))) return false;
+    for (unsigned char c : email) {
+        if (c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' || c == '\'' ||
+            c == '\\' || c == ',' || c == ';') {
+            return false;
+        }
     }
     std::string_view domain = email.substr(at + 1);
+    if (domain.front() == '.' || domain.back() == '.') return false;
     std::size_t dot = domain.find('.');
     if (dot == std::string_view::npos || dot == 0 || dot + 1 >= domain.size()) return false;
+    if (domain.find("..") != std::string_view::npos) return false;
     return true;
 }
 
@@ -267,6 +331,18 @@ bool isValidCounterType(std::string_view type) noexcept {
     return true;
 }
 
+bool isValidPublicCounterType(std::string_view type) noexcept {
+    if (type == "time") return true;
+    if (type.starts_with("reaction") && type.size() > 8 && type.size() <= 10) {
+        std::string_view suffix = type.substr(8);
+        if (!isDigitsOnly(suffix)) return false;
+        if (suffix.size() > 1 && suffix.front() == '0') return false;
+        auto num = parseInt64(suffix);
+        return num.has_value() && *num >= 0 && *num <= 31;
+    }
+    return false;
+}
+
 bool isValidOAuthProviderName(std::string_view name) noexcept {
     if (name.empty() || name.size() > 32) return false;
     if (!(name[0] >= 'a' && name[0] <= 'z')) return false;
@@ -284,6 +360,113 @@ bool isValidSqlIdentifier(std::string_view ident) noexcept {
         }
     }
     return true;
+}
+
+bool isSafeExternalUrl(std::string_view url) noexcept {
+    auto s = trimView(url);
+    if (s.empty()) return true;
+    if (s.size() > 2048) return false;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' || c == '\'' || c == '\\') {
+            return false;
+        }
+    }
+    if (s.starts_with("//")) return false;
+    auto colon = s.find(':');
+    auto slash = s.find('/');
+    if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash)) {
+        std::string_view scheme = s.substr(0, colon);
+        if (iequals(scheme, "http") || iequals(scheme, "https")) {
+            return s.size() > colon + 3 && s[colon + 1] == '/' && s[colon + 2] == '/';
+        }
+        // Allow host:port (no scheme) only when port is digits
+        std::string_view afterColon = s.substr(colon + 1);
+        auto portEnd = afterColon.find_first_of("/?#");
+        std::string_view portPart = (portEnd == std::string_view::npos) ? afterColon : afterColon.substr(0, portEnd);
+        if (!portPart.empty() && isDigitsOnly(portPart) && scheme.find('.') != std::string_view::npos) {
+            return true;
+        }
+        return false;
+    }
+    // Reject embedded spaces in bare URLs
+    for (unsigned char c : s) {
+        if (std::isspace(c)) return false;
+    }
+    return true;
+}
+
+bool isSafeAvatarUrl(std::string_view url) noexcept {
+    auto s = trimView(url);
+    if (s.empty()) return true;
+    if (s.size() > 2048) return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' || c == '\'' || c == '\\') {
+            return false;
+        }
+    }
+    if (s.front() == '/') {
+        return s.size() == 1 || s[1] != '/';
+    }
+    auto parsed = parseHttpUrl(s);
+    return parsed.has_value() && parsed->userinfo.empty();
+}
+
+bool isValidIpAddress(std::string_view ip) noexcept {
+    if (ip.empty() || ip.size() > 45) return false;
+    char buf[64];
+    std::memcpy(buf, ip.data(), ip.size());
+    buf[ip.size()] = '\0';
+    in_addr v4{};
+    if (inet_pton(AF_INET, buf, &v4) == 1) return true;
+    in6_addr v6{};
+    return inet_pton(AF_INET6, buf, &v6) == 1;
+}
+
+bool isValidHostHeader(std::string_view host) noexcept {
+    if (host.empty() || host.size() > 255) return false;
+    std::size_t pos = 0;
+    if (host.front() == '[') {
+        auto close = host.find(']');
+        if (close == std::string_view::npos || close <= 1) return false;
+        if (!isValidIpAddress(host.substr(1, close - 1))) return false;
+        pos = close + 1;
+    } else {
+        auto colon = host.rfind(':');
+        std::string_view hostPart = (colon == std::string_view::npos) ? host : host.substr(0, colon);
+        if (hostPart.empty()) return false;
+        for (unsigned char c : hostPart) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-')) {
+                return false;
+            }
+        }
+        pos = (colon == std::string_view::npos) ? host.size() : colon;
+    }
+    if (pos < host.size()) {
+        if (host[pos] != ':') return false;
+        auto port = parsePositiveInt(host.substr(pos + 1), 65535);
+        if (!port) return false;
+    }
+    return true;
+}
+
+bool isSafeHeaderValue(std::string_view value) noexcept {
+    for (unsigned char c : value) {
+        if (c < 0x20 && c != '\t') return false;
+        if (c == 0x7F) return false;
+    }
+    return true;
+}
+
+std::string sanitizeHeaderValue(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        if ((c >= 0x20 && c != 0x7F) || c == '\t') {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 std::optional<int64_t> parseInt64(std::string_view s) noexcept {

@@ -15,10 +15,12 @@ std::string trim(std::string_view s);
 std::string toLower(std::string_view s);
 std::string toUpper(std::string_view s);
 bool iequals(std::string_view a, std::string_view b) noexcept;
+bool icontains(std::string_view hay, std::string_view needle) noexcept;
 bool isFalseString(std::string_view s) noexcept;
 
 std::vector<std::string> split(std::string_view s, char delim, bool trimItems = false, bool skipEmpty = false);
 
+void urlDecodeInto(std::string_view s, std::string& out, bool plusAsSpace = true);
 std::string urlDecode(std::string_view s, bool plusAsSpace = true);
 std::string urlEncode(std::string_view s);
 
@@ -30,6 +32,7 @@ struct QueryParams {
     bool has(std::string_view key) const noexcept;
 };
 
+void parseQueryStringInto(std::string_view query, QueryParams& out);
 QueryParams parseQueryString(std::string_view query);
 std::string buildUrlWithQuery(std::string_view baseUrl, const std::vector<std::pair<std::string, std::string>>& params);
 
@@ -41,8 +44,15 @@ std::string escapeInlineScriptJson(std::string_view json);
 bool isValidEmail(std::string_view email) noexcept;
 bool isDigitsOnly(std::string_view s) noexcept;
 bool isValidCounterType(std::string_view type) noexcept;
+bool isValidPublicCounterType(std::string_view type) noexcept;
 bool isValidOAuthProviderName(std::string_view name) noexcept;
 bool isValidSqlIdentifier(std::string_view ident) noexcept;
+bool isSafeExternalUrl(std::string_view url) noexcept;
+bool isSafeAvatarUrl(std::string_view url) noexcept;
+bool isValidIpAddress(std::string_view ip) noexcept;
+bool isValidHostHeader(std::string_view host) noexcept;
+bool isSafeHeaderValue(std::string_view value) noexcept;
+std::string sanitizeHeaderValue(std::string_view value);
 std::optional<int64_t> parseInt64(std::string_view s) noexcept;
 std::optional<int64_t> parsePositiveInt(std::string_view s, int64_t maxVal) noexcept;
 

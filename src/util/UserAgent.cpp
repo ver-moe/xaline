@@ -1,6 +1,8 @@
 #include "util/UserAgent.h"
 
+#include <array>
 #include <cctype>
+#include <functional>
 
 namespace xaline::util {
 
@@ -71,22 +73,34 @@ ParsedUserAgent parseUserAgent(std::string_view ua) {
         return false;
     };
 
-    if (!tryBrowser("Edg", "Edge") &&
-        !tryBrowser("EdgA", "Edge") &&
-        !tryBrowser("EdgiOS", "Edge") &&
-        !tryBrowser("Edge", "Edge") &&
-        !tryBrowser("OPR", "Opera") &&
-        !tryBrowser("Vivaldi", "Vivaldi") &&
-        !tryBrowser("MicroMessenger", "WeChat") &&
-        !tryBrowser("QQBrowser", "QQBrowser") &&
-        !tryBrowser("UCBrowser", "UCBrowser") &&
-        !tryBrowser("SamsungBrowser", "Samsung Internet") &&
-        !tryBrowser("Firefox", "Firefox") &&
-        !tryBrowser("FxiOS", "Firefox") &&
-        !tryBrowser("CriOS", "Chrome") &&
-        !tryBrowser("Chrome", "Chrome") &&
-        !tryBrowser("Chromium", "Chromium")) {
-        if (contains(ua, "Safari/") && !contains(ua, "Chrome")) {
+    bool hasChrome = contains(ua, "Chrome");
+    bool matched = false;
+    if (hasChrome) {
+        matched =
+            tryBrowser("Edg", "Edge") ||
+            tryBrowser("EdgA", "Edge") ||
+            tryBrowser("EdgiOS", "Edge") ||
+            tryBrowser("Edge", "Edge") ||
+            tryBrowser("OPR", "Opera") ||
+            tryBrowser("Vivaldi", "Vivaldi") ||
+            tryBrowser("MicroMessenger", "WeChat") ||
+            tryBrowser("QQBrowser", "QQBrowser") ||
+            tryBrowser("UCBrowser", "UCBrowser") ||
+            tryBrowser("SamsungBrowser", "Samsung Internet") ||
+            tryBrowser("Chrome", "Chrome") ||
+            tryBrowser("Chromium", "Chromium");
+    } else {
+        matched =
+            tryBrowser("EdgiOS", "Edge") ||
+            tryBrowser("Edg", "Edge") ||
+            tryBrowser("MicroMessenger", "WeChat") ||
+            tryBrowser("Firefox", "Firefox") ||
+            tryBrowser("FxiOS", "Firefox") ||
+            tryBrowser("CriOS", "Chrome") ||
+            tryBrowser("Chromium", "Chromium");
+    }
+    if (!matched) {
+        if (contains(ua, "Safari/") && !hasChrome) {
             res.browserName = contains(ua, "Mobile") ? "Mobile Safari" : "Safari";
             res.browserVersion = extractVersionAfter(ua, "Version");
             if (res.browserVersion.empty()) res.browserVersion = extractVersionAfter(ua, "Safari");
@@ -126,6 +140,40 @@ ParsedUserAgent parseUserAgent(std::string_view ua) {
     }
 
     return res;
+}
+
+FormattedUserAgent parseUserAgentCached(std::string_view ua) {
+    if (ua.empty()) return {{}, {}};
+    if (ua.size() > 512) {
+        thread_local std::string bigBrowser;
+        thread_local std::string bigOs;
+        auto parsed = parseUserAgent(ua);
+        bigBrowser = parsed.formatBrowser();
+        bigOs = parsed.formatOs();
+        return {bigBrowser, bigOs};
+    }
+
+    struct Slot {
+        std::size_t hash = 0;
+        std::string ua;
+        std::string browser;
+        std::string os;
+    };
+    constexpr std::size_t kSlots = 128; // Direct-mapped per-thread cache (<= ~16 KiB/thread, 0 locks)
+    thread_local std::array<Slot, kSlots> cache{};
+
+    std::size_t h = std::hash<std::string_view>{}(ua);
+    Slot& slot = cache[h & (kSlots - 1)];
+    if (slot.hash == h && slot.ua == ua) {
+        return {slot.browser, slot.os};
+    }
+
+    auto parsed = parseUserAgent(ua);
+    slot.hash = h;
+    slot.ua.assign(ua.data(), ua.size());
+    slot.browser = parsed.formatBrowser();
+    slot.os = parsed.formatOs();
+    return {slot.browser, slot.os};
 }
 
 } // namespace xaline::util

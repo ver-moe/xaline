@@ -2,10 +2,11 @@
 
 #include <atomic>
 #include <chrono>
-#include <list>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,16 +34,21 @@ struct RequestCtx {
     std::string serverUrl;
     std::optional<db::UserRow> user;
     std::string token;
+    std::string tokenPurpose; // "" for normal session, "reset" for password reset link
 
     explicit RequestCtx(const http::Request& r) : req(r) {}
 
     bool isLoggedIn() const noexcept { return user.has_value(); }
     bool isAdmin() const noexcept { return user.has_value() && user->type == "administrator"; }
+    bool isResetToken() const noexcept { return tokenPurpose == "reset"; }
     std::string_view userId() const noexcept { return user ? std::string_view(user->objectId) : std::string_view{}; }
 };
 
 class WalineService {
     Config mCfg;
+    CompiledSecurityRules mSecurityRules;
+    AuthRateLimiter mAuthLimiter;
+    TotpReplayGuard mTotpReplay;
     db::SqliteStore mStore;
     MarkdownRenderer mMarkdown;
     PowService mPow;
@@ -56,75 +62,92 @@ class WalineService {
     mutable std::vector<OAuthServiceInfo> mOAuthServicesCache;
     mutable int64_t mOAuthCacheExpireSec = 0;
 
-    // Strongly-consistent bounded LRU cache for anonymous public GET responses
-    // Automatically invalidated whenever SQLite write generation bumps (zero stale reads).
+    // Strongly-consistent, zero-copy bounded cache for anonymous public GET responses.
+    // Shared-lock reads + heterogeneous string_view lookup + shared_ptr<const string> body =
+    // zero key alloc, zero body memcpy, zero writer-lock contention on cache hits!
     struct PublicReadCache {
+        struct SvHash {
+            using is_transparent = void;
+            std::size_t operator()(std::string_view sv) const noexcept {
+                return std::hash<std::string_view>{}(sv);
+            }
+            std::size_t operator()(const std::string& s) const noexcept {
+                return std::hash<std::string_view>{}(s);
+            }
+        };
         struct Entry {
-            std::string key;
-            std::string body;
+            std::shared_ptr<const std::string> body;
             bool deprecated = false;
         };
-        mutable std::mutex mutex;
-        uint64_t generation = 0;
+        mutable std::shared_mutex mutex;
+        std::atomic<uint64_t> generation{0};
         std::size_t maxBytes = 0;
         std::size_t totalBytes = 0;
-        std::list<Entry> lru;
-        std::unordered_map<std::string, std::list<Entry>::iterator> index;
+        std::deque<std::string> evictQueue;
+        std::unordered_map<std::string, Entry, SvHash, std::equal_to<>> map;
 
         void setMaxBytes(std::size_t bytes) {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             maxBytes = bytes;
         }
 
-        std::optional<http::Response> get(const std::string& key, uint64_t currentGen) {
-            if (maxBytes == 0) return std::nullopt;
-            std::lock_guard lock(mutex);
-            if (generation != currentGen) {
-                lru.clear();
-                index.clear();
-                totalBytes = 0;
-                generation = currentGen;
+        std::optional<http::Response> get(std::string_view key, uint64_t currentGen) const {
+            if (maxBytes == 0 || generation.load(std::memory_order_acquire) != currentGen) {
                 return std::nullopt;
             }
-            auto it = index.find(key);
-            if (it == index.end()) return std::nullopt;
-            lru.splice(lru.begin(), lru, it->second);
-            http::Response r = http::Response::json(it->second->body, 200);
-            if (it->second->deprecated) r.setHeader("Deprecation", "true");
+            std::shared_lock lock(mutex);
+            if (generation.load(std::memory_order_relaxed) != currentGen) {
+                return std::nullopt;
+            }
+            auto it = map.find(key);
+            if (it == map.end()) return std::nullopt;
+            http::Response r = http::Response::jsonShared(it->second.body, 200);
+            if (it->second.deprecated) r.addHeader("Deprecation", "true");
             return r;
         }
 
         void put(const std::string& key, uint64_t snapGen, uint64_t nowGen, const http::Response& resp, bool deprecated) {
             if (maxBytes == 0 || snapGen != nowGen || resp.status != 200) return;
-            std::size_t entrySize = key.size() + resp.body.size();
+            std::string_view bv = resp.bodyView();
+            if (!deprecated && !bv.starts_with("{\"errno\":0,")) return;
+            std::size_t entrySize = key.size() + bv.size();
             if (entrySize == 0 || entrySize > maxBytes / 2) return;
-            std::lock_guard lock(mutex);
-            if (generation != snapGen) {
-                lru.clear();
-                index.clear();
+
+            auto sharedBody = resp.sharedBody
+                ? resp.sharedBody
+                : std::make_shared<const std::string>(bv.data(), bv.size());
+
+            std::unique_lock lock(mutex);
+            if (generation.load(std::memory_order_relaxed) != snapGen) {
+                map.clear();
+                evictQueue.clear();
                 totalBytes = 0;
-                generation = snapGen;
+                generation.store(snapGen, std::memory_order_release);
             }
-            if (auto it = index.find(key); it != index.end()) {
-                totalBytes -= (it->second->key.size() + it->second->body.size());
-                lru.erase(it->second);
-                index.erase(it);
+            if (auto it = map.find(key); it != map.end()) {
+                totalBytes -= (it->first.size() + it->second.body->size());
+                it->second.body = std::move(sharedBody);
+                it->second.deprecated = deprecated;
+                totalBytes += entrySize;
+                return;
             }
-            while (!lru.empty() && (totalBytes + entrySize > maxBytes || lru.size() >= 64)) {
-                auto& back = lru.back();
-                totalBytes -= (back.key.size() + back.body.size());
-                index.erase(back.key);
-                lru.pop_back();
+            while (!evictQueue.empty() && (totalBytes + entrySize > maxBytes || map.size() >= 64)) {
+                auto it = map.find(evictQueue.front());
+                if (it != map.end()) {
+                    totalBytes -= (it->first.size() + it->second.body->size());
+                    map.erase(it);
+                }
+                evictQueue.pop_front();
             }
-            lru.push_front(Entry{key, resp.body, deprecated});
-            index[lru.front().key] = lru.begin();
+            evictQueue.push_back(key);
+            map.emplace(key, Entry{std::move(sharedBody), deprecated});
             totalBytes += entrySize;
         }
 
         void clear() {
-            std::lock_guard lock(mutex);
-            lru.clear();
-            index.clear();
+            std::unique_lock lock(mutex);
+            map.clear();
+            evictQueue.clear();
             totalBytes = 0;
         }
     };
@@ -132,8 +155,8 @@ class WalineService {
     PublicReadCache mCounterCache;
 
     // Idle tracking for periodic low-RAM memory reclamation
-    std::atomic<int64_t> mLastActivityMs{0};
-    std::atomic<bool> mIdleReclaimed{true};
+    mutable std::atomic<int64_t> mLastActivityMs{0};
+    mutable std::atomic<bool> mIdleReclaimed{true};
 
     // Adaptive coroutine Group Commit queues (coalesce concurrent writes into 1 SQLite WAL txn)
     struct PendingArticleOp {
@@ -168,6 +191,9 @@ class WalineService {
 
 public:
     WalineService(Config cfg, runtime::ThreadPool& pool, runtime::IoContext& io);
+
+    // Zero-coro-alloc synchronous public GET cache fast path (safe on I/O thread)
+    std::optional<http::Response> tryFastPublicCacheHit(const http::Request& req) const;
 
     // Main async HTTP entry point called by HttpServer on IOCP/epoll thread
     coro::Task<http::Response> handleRequest(const http::Request& req);
@@ -218,15 +244,19 @@ public:
         std::string* outRenderedHtml = nullptr
     ) const;
 
-    // User formatting helper (omits password or sets null when requested)
+    // User formatting helper (omits password & raw 2FA secret; emits boolean 2fa only for self)
     yyjson_mut_val* formatUserJson(
         const db::UserRow& u,
         json::WriteDoc& doc,
         bool includeToken = false,
         std::string_view token = "",
         bool passwordAsNull = false,
-        bool includeStorage = false
+        bool includeStorage = false,
+        bool isSelf = false
     ) const;
+
+    std::string issueSessionToken(const db::UserRow& u) const;
+    std::string issuePasswordResetToken(const db::UserRow& u) const;
 
 private:
     // Route handlers implemented across modular .cpp files
@@ -271,7 +301,7 @@ private:
     http::Response handleDbPut(const RequestCtx& ctx);
     http::Response handleDbDelete(const RequestCtx& ctx);
 
-    void resolveSession(RequestCtx& ctx);
+    void resolveSession(RequestCtx& ctx, bool allowStateParam = false);
 };
 
 } // namespace xaline::waline

@@ -234,6 +234,9 @@ int main() {
     http::HttpServer server(io, srvOpts, [&](const http::Request& req) {
         return service.handleRequest(req);
     });
+    server.setFastSyncHandler([&](const http::Request& req) {
+        return service.tryFastPublicCacheHit(req);
+    });
     server.start();
     uint16_t port = server.boundPort();
     std::thread ioThread([&] { io.run(); });

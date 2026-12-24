@@ -44,6 +44,14 @@ struct IoOperation : public OVERLAPPED {
 };
 #endif
 
+struct IoTimerNode {
+    static constexpr std::size_t kNotInHeap = static_cast<std::size_t>(-1);
+    std::chrono::steady_clock::time_point deadline{};
+    void (*callback)(void*) noexcept = nullptr;
+    void* user = nullptr;
+    std::size_t heapIndex = kNotInHeap;
+};
+
 struct TimerHandle {
     struct State {
         std::chrono::steady_clock::time_point deadline;
@@ -96,12 +104,17 @@ class IoContext {
 #endif
 
     std::mutex mTimerMutex;
+    std::vector<IoTimerNode*> mFastHeap;
     std::priority_queue<
         std::shared_ptr<TimerHandle::State>,
         std::vector<std::shared_ptr<TimerHandle::State>>,
         TimerPred>
         mTimers;
     std::atomic<bool> mStopRequested{false};
+
+    void fastHeapSiftUpLocked(std::size_t idx) noexcept;
+    void fastHeapSiftDownLocked(std::size_t idx) noexcept;
+    void fastHeapRemoveLocked(std::size_t idx) noexcept;
 
 public:
     IoContext();
@@ -124,6 +137,8 @@ public:
 
     void post(std::coroutine_handle<> h) noexcept;
     TimerHandle addTimer(std::chrono::milliseconds delay, std::function<void()> cb);
+    void armIoTimer(IoTimerNode& node, std::chrono::milliseconds delay, void (*cb)(void*) noexcept, void* user);
+    void cancelIoTimer(IoTimerNode& node) noexcept;
 
     void run();
     void stop() noexcept;
