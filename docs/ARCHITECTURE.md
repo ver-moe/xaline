@@ -20,7 +20,7 @@ xaline/
 │   └── picohttpparser/              # Submodule: zero-copy HTTP/1.1 parser (static)
 ├── packaging/
 │   ├── docker/
-│   │   └── Dockerfile               # Multi-stage Alpine musl -> FROM scratch micro-container (< 6 MiB, non-root)
+│   │   └── Dockerfile               # Multi-stage Alpine musl -> FROM scratch micro-container (~8.5 MiB, non-root)
 │   ├── linux/
 │   │   └── build_musl_static.sh     # Zero-dep Alpine musl 100% static single-binary builder (amd64/arm64)
 │   ├── ubuntu/
@@ -120,7 +120,10 @@ xaline/
 ## 3. Verified Performance, Compression & Footprint Baselines
 
 ### `v0.2.0` Physical-Limit Measurements (Linux 6.6 x86_64 GCC 15.2 Release + Full LTO + `io_uring`)
-- **Stripped binary size (`xaline`, GCC 15.2 LTO + `--gc-sections`)**: **1.7 MiB** (dynamic); static Alpine `musl` single binary + `FROM scratch` Docker image built & verified in CI.
+- **Stripped binary size**:
+  - Dynamic Linux Release (GCC 15.2 LTO + `--gc-sections`): **1.7 MiB**
+  - **100% Static Alpine `musl` Single Binary** (zero shared libs, embedded OpenSSL 3.3 + SQLite 3.48 + libstdc++): **8.3 MiB** (**3.7 MiB** `.tar.gz`, `~8.5 MiB` `FROM scratch` Docker image)
+  - **Static `musl` Live Eco Idle (`--profile eco --unix ...`, `io_uring` + `landlock-v3`)**: **`VmRSS = 6.55 MiB` (`6,708 KiB`) | `RssAnon = 0.71 MiB` (`724 KiB`)** | `Threads = 2` | `0-Hz` idle (`voluntary_ctxt_switches` delta = `0`)
 - **Eco Profile (`--profile eco --unix ...`) Live Memory, Sandbox, Tickless Idle & Gzip Interop**:
   - Active stack: `profile=eco | io=io_uring | workers=1 | readers=1 | cache=512KiB | readCache=256KiB | gzip=on | sandbox=landlock-v3`
   - Startup Idle: `VmRSS = 12.38 MiB` | **`RssAnon = 2.03 MiB` (`2,076 KiB`)** | `VmStk = 132 KiB` | `Threads = 2`

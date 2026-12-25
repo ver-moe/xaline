@@ -1,0 +1,9 @@
+.git/
+build/
+dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.vs/
+.vscode/

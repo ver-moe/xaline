@@ -96,5 +96,5 @@ tr -d '\r' < "$ROOT_DIR/.env.example" > "$TAR_ROOT/.env.example"
 tr -d '\r' < "$ROOT_DIR/docs/GUIDE.md" > "$TAR_ROOT/GUIDE.md"
 
 TAR_OUT="$DIST_DIR/${TAR_NAME}.tar.gz"
-tar -C "$STAGE_BASE" --owner=0 --group=0 -czf "$TAR_OUT" "$TAR_NAME"
+tar -C "$STAGE_BASE" --numeric-owner -czf "$TAR_OUT" "$TAR_NAME"
 ls -lh "$TAR_OUT"

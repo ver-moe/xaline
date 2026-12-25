@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 
 #include "util/StringUtil.h"
 
@@ -352,12 +353,16 @@ std::optional<std::string> gzipCompress(std::string_view input, bool onlyIfSmall
     };
     out.append(reinterpret_cast<const char*>(kGzipHeader), 10);
 
-    // 2-way 4096-bucket L1-resident hash table (32 KiB per thread, never needs memset!)
+    // 2-way 4096-bucket L1-resident hash table (32 KiB per active thread, lazily heap-allocated to keep static TLS near 0 on musl)
     struct Bucket {
         uint32_t p0 = 0;
         uint32_t p1 = 0;
     };
-    thread_local std::array<Bucket, 4096> table{};
+    thread_local std::unique_ptr<std::array<Bucket, 4096>> tablePtr;
+    if (!tablePtr) {
+        tablePtr = std::make_unique<std::array<Bucket, 4096>>();
+    }
+    auto& table = *tablePtr;
 
     BitWriter bw(out);
     // BFINAL=1 (bit 0), BTYPE=01 fixed Huffman (bits 1..2 = 01) -> 0b011 = 3

@@ -42,7 +42,7 @@ curl -i -H "Accept-Encoding: gzip" --compressed http://127.0.0.1:8360/api/articl
 
 Visit `/ui/register` (via your reverse proxy or exposed port) to register the **first user**, who automatically becomes the `administrator`.
 
-### Option C: Ultra-Micro `FROM scratch` Docker Container (`< 6 MiB`)
+### Option C: Ultra-Micro `FROM scratch` Docker Container (`~8.5 MiB`, `6.55 MiB` idle RSS)
 
 ```bash
 # Build minimal non-root FROM scratch container (static musl + LTO + CA certs)

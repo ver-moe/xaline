@@ -836,7 +836,8 @@ int main() {
                     "Deprecated reply missing [@Alice](#" + rid + "): " + depHtml);
 
         auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1959");
-        yyjson_val* root0 = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        auto listDoc = json::ReadDoc::parse(rList.body);
+        yyjson_val* root0 = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(listDoc.root(), "data"), "data"));
         yyjson_val* child0 = yyjson_arr_get_first(yyjson_obj_get(root0, "children"));
         EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_obj_get(child0, "reply_user"), "nick")) == "Alice",
                     "Modern reply missing reply_user.nick=Alice");
@@ -859,7 +860,8 @@ int main() {
                                  {{"Authorization", "Bearer " + adminTok}});
         EXPECT_TRUE(rPin.status == 200, "Pin PUT failed");
         auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1898&sortBy=insertedAt_desc");
-        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        auto listDoc = json::ReadDoc::parse(rList.body);
+        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(listDoc.root(), "data"), "data"));
         EXPECT_TRUE(*json::asString(yyjson_obj_get(first, "objectId")) == oldId, "Pinned comment is not first");
         EXPECT_TRUE(yyjson_is_bool(yyjson_obj_get(first, "sticky")) && yyjson_get_bool(yyjson_obj_get(first, "sticky")),
                     "sticky field is not boolean true");
@@ -927,11 +929,13 @@ int main() {
         std::string id2(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r2.body).root(), "data"), "objectId")));
 
         auto rDesc = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1425");
-        yyjson_val* arrD = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rDesc.body).root(), "data"), "data");
+        auto descDoc = json::ReadDoc::parse(rDesc.body);
+        yyjson_val* arrD = yyjson_obj_get(yyjson_obj_get(descDoc.root(), "data"), "data");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_arr_get(arrD, 0), "objectId")) == id2, "Default sort not newest-first");
 
         auto rAsc = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1425&sortBy=insertedAt_asc");
-        yyjson_val* arrA = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rAsc.body).root(), "data"), "data");
+        auto ascDoc = json::ReadDoc::parse(rAsc.body);
+        yyjson_val* arrA = yyjson_obj_get(yyjson_obj_get(ascDoc.root(), "data"), "data");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_arr_get(arrA, 0), "objectId")) == id1, "insertedAt_asc not oldest-first");
     });
 
@@ -986,7 +990,8 @@ int main() {
             runtime::HttpClient::postJson(srv.base + "/api/comment", payload);
         }
         auto r = runtime::HttpClient::get(srv.base + "/api/comment?type=recent&count=2");
-        yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(doc.root(), "data");
         EXPECT_TRUE(yyjson_arr_size(arr) == 2, "Expected strictly 2 recent comments, got " + std::to_string(yyjson_arr_size(arr)));
     });
 
@@ -1019,7 +1024,8 @@ int main() {
         std::string id2(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(c2.body).root(), "data"), "objectId")));
 
         auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F163&sortBy=insertedAt_desc");
-        yyjson_val* kids = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data")), "children");
+        auto listDoc = json::ReadDoc::parse(rList.body);
+        yyjson_val* kids = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(listDoc.root(), "data"), "data")), "children");
         EXPECT_TRUE(yyjson_arr_size(kids) == 2, "Expected 2 replies");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(yyjson_arr_get(kids, 0), "objectId")) == id1 &&
                     *json::asString(yyjson_obj_get(yyjson_arr_get(kids, 1), "objectId")) == id2,
@@ -1035,7 +1041,8 @@ int main() {
             {{"Authorization", "Bearer " + adminTok}}
         );
         auto r = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F67");
-        yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* d = yyjson_obj_get(doc.root(), "data");
         EXPECT_TRUE(*json::asInt(yyjson_obj_get(d, "count")) == 1, "Legacy empty-status comment was hidden!");
     });
 
@@ -1051,7 +1058,8 @@ int main() {
         auto rEdit = srv.sendJson("PUT", "/api/comment/" + cid, R"({"comment":"Fixed text"})",
                                   {{"Authorization", "Bearer " + adminTok}});
         EXPECT_TRUE(rEdit.status == 200, "Admin edit failed");
-        yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(rEdit.body).root(), "data");
+        auto editDoc = json::ReadDoc::parse(rEdit.body);
+        yyjson_val* d = yyjson_obj_get(editDoc.root(), "data");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(d, "nick")) == "OriginalUser", "nick overwritten!");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(d, "link")) == "https://orig.dev", "link overwritten!");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(d, "mail")) == "orig@user.com", "mail overwritten!");
@@ -1129,7 +1137,8 @@ int main() {
         auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F3645",
                                               {{"Authorization", "Bearer " + adminTok}});
         EXPECT_TRUE(rList.status == 200, "GET failed");
-        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        auto listDoc = json::ReadDoc::parse(rList.body);
+        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(listDoc.root(), "data"), "data"));
         std::string orig(*json::asString(yyjson_obj_get(first, "orig")));
         EXPECT_TRUE(orig.find("\\frac{1}{2}") != std::string::npos && orig.find('\x0C') == std::string::npos,
                     "\\frac was corrupted: " + orig);
@@ -1165,7 +1174,8 @@ int main() {
         auto r = runtime::HttpClient::get(
             srv.base + "/api/article?path=%2F2547%2Fp1,%2F2547%2Fp2,%2F2547%2Fp1,%2F2547%2Fp3,%2F2547%2Fp2&type=time"
         );
-        yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(doc.root(), "data");
         EXPECT_TRUE(yyjson_arr_size(arr) == 5, "Expected 5 entries, got " + std::to_string(yyjson_arr_size(arr)));
         EXPECT_TRUE(*json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 0), "time")) == 1 &&
                     *json::asInt(yyjson_obj_get(yyjson_arr_get(arr, 1), "time")) == 2 &&
@@ -1181,7 +1191,8 @@ int main() {
         auto r = runtime::HttpClient::get(
             srv.base + "/api/article?path=%2F2466%2Fa,%2F2466%2Fb&type=reaction0,reaction1"
         );
-        yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(doc.root(), "data");
         EXPECT_TRUE(yyjson_is_arr(arr) && yyjson_arr_size(arr) == 2, "Expected array of 2 objects: " + r.body);
         for (std::size_t i = 0; i < 2; ++i) {
             yyjson_val* obj = yyjson_arr_get(arr, i);
@@ -1315,7 +1326,8 @@ int main() {
         auto r = runtime::HttpClient::get(srv.base + "/api/user?page=1&pageSize=50",
                                           {{"Authorization", "Bearer " + adminTok}});
         EXPECT_TRUE(r.status == 200, "Admin GET /api/user failed: " + r.body);
-        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data"), "data");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(doc.root(), "data"), "data");
         std::string expectedHash = crypto::md5Hex("uppercase@example.com");
         bool found = false;
         std::size_t idx = 0, max = 0;
@@ -1374,7 +1386,8 @@ int main() {
             oauthSrv.base + "/api/token",
             R"({"email":"attacker@evil.com","password":"Attacker123"})"
         );
-        yyjson_val* attData = yyjson_obj_get(json::ReadDoc::parse(rLogin.body).root(), "data");
+        auto loginDoc = json::ReadDoc::parse(rLogin.body);
+        yyjson_val* attData = yyjson_obj_get(loginDoc.root(), "data");
         EXPECT_TRUE(*json::asString(yyjson_obj_get(attData, "type")) == "guest", "Attacker escalated to admin!");
         EXPECT_TRUE(yyjson_obj_get(attData, "github") == nullptr, "Attacker planted github OAuth ID via POST /api/user!");
 
@@ -1814,7 +1827,8 @@ int main() {
         EXPECT_TRUE(r.status == 200,
                     "Import with like:true failed: status=" + std::to_string(r.status) +
                     " err=" + r.error + " body=" + r.body);
-        yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
+        auto doc = json::ReadDoc::parse(r.body);
+        yyjson_val* d = yyjson_obj_get(doc.root(), "data");
         EXPECT_TRUE(*json::asInt(yyjson_obj_get(d, "like")) == 1, "Expected like=1, got: " + r.body);
     });
 
@@ -1828,7 +1842,8 @@ int main() {
         );
         EXPECT_TRUE(r.status == 200, "Import failed: " + r.body);
         auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Fissue%2F1958");
-        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rList.body).root(), "data"), "data"));
+        auto listDoc = json::ReadDoc::parse(rList.body);
+        yyjson_val* first = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(listDoc.root(), "data"), "data"));
         int64_t gotMs = *json::asInt(yyjson_obj_get(first, "time"));
         int64_t wantMs = util::parseTimestampMs("2020-05-01T12:34:56.000Z");
         EXPECT_TRUE(gotMs == wantMs, "Expected time=" + std::to_string(wantMs) + ", got " + std::to_string(gotMs));
@@ -1961,7 +1976,8 @@ int main() {
 
         // 6. Verify merged counter, imported admin login, and nested comment tree
         auto rGetCnt = runtime::HttpClient::get(mSrv.base + "/api/article?path=%2Fpost%2Fdup&type=time,reaction0,reaction9");
-        yyjson_val* cntObj = yyjson_arr_get_first(yyjson_obj_get(json::ReadDoc::parse(rGetCnt.body).root(), "data"));
+        auto cntDoc = json::ReadDoc::parse(rGetCnt.body);
+        yyjson_val* cntObj = yyjson_arr_get_first(yyjson_obj_get(cntDoc.root(), "data"));
         EXPECT_TRUE(*json::asInt(yyjson_obj_get(cntObj, "time")) == 15 &&
                     *json::asInt(yyjson_obj_get(cntObj, "reaction0")) == 2 &&
                     *json::asInt(yyjson_obj_get(cntObj, "reaction9")) == 3,
@@ -1973,7 +1989,8 @@ int main() {
                     "Imported admin login failed: " + rOldLogin.body);
 
         auto rTree = runtime::HttpClient::get(mSrv.base + "/api/comment?path=%2Fmigrated");
-        yyjson_val* root0 = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rTree.body).root(), "data"), "data"));
+        auto treeDoc = json::ReadDoc::parse(rTree.body);
+        yyjson_val* root0 = yyjson_arr_get_first(yyjson_obj_get(yyjson_obj_get(treeDoc.root(), "data"), "data"));
         EXPECT_TRUE(yyjson_arr_size(yyjson_obj_get(root0, "children")) == 1,
                     "Restored reply relationship missing: " + rTree.body);
     });
@@ -2391,7 +2408,8 @@ int main() {
                                     R"({"display_name":"GuestOk","label":"OfficialAdmin","type":"administrator"})",
                                     {{"Authorization", "Bearer " + gTok}});
         EXPECT_TRUE(rLabel.status == 200, "Guest profile update failed: " + rLabel.body);
-        yyjson_val* gd = yyjson_obj_get(json::ReadDoc::parse(rLabel.body).root(), "data");
+        auto labelDoc = json::ReadDoc::parse(rLabel.body);
+        yyjson_val* gd = yyjson_obj_get(labelDoc.root(), "data");
         EXPECT_TRUE(yyjson_obj_get(gd, "label") == nullptr && *json::asString(yyjson_obj_get(gd, "type")) == "guest",
                     "Guest forged label or type: " + rLabel.body);
 
@@ -2431,7 +2449,8 @@ int main() {
         // Verify victim's comment is 100% untouched!
         auto rCheck = runtime::HttpClient::get(sSrv.base + "/api/comment?type=list&owner=all",
                                                {{"Authorization", "Bearer " + admTok}});
-        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rCheck.body).root(), "data"), "data");
+        auto checkDoc = json::ReadDoc::parse(rCheck.body);
+        yyjson_val* arr = yyjson_obj_get(yyjson_obj_get(checkDoc.root(), "data"), "data");
         yyjson_val* row0 = yyjson_arr_get_first(arr);
         EXPECT_TRUE(*json::asString(yyjson_obj_get(row0, "objectId")) == vicCid &&
                     *json::asString(yyjson_obj_get(row0, "mail")) == "victim-anon@blog.com" &&
@@ -2482,7 +2501,8 @@ int main() {
                                      {{"Authorization", "Bearer " + oaTok}});
         std::string oaCid(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rOaPost.body).root(), "data"), "objectId")));
         auto rDb = runtime::HttpClient::get(sSrv.base + "/api/db", {{"Authorization", "Bearer " + admTok}});
-        yyjson_val* cmts = yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rDb.body).root(), "data"), "data"), "Comment");
+        auto dbDoc = json::ReadDoc::parse(rDb.body);
+        yyjson_val* cmts = yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(dbDoc.root(), "data"), "data"), "Comment");
         std::size_t idx = 0, max = 0; yyjson_val* it = nullptr;
         bool checkedOa = false;
         yyjson_arr_foreach(cmts, idx, max, it) {

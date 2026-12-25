@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ultra-micro FROM scratch container for xaline (~4-6 MiB total image, non-root, static musl + LTO)
+# Ultra-micro FROM scratch container for xaline (~8.5 MiB total image, ~3.7 MiB compressed, non-root, static musl + LTO)
 # Build from repository root:
 #   docker build -f packaging/docker/Dockerfile -t xaline:latest .
 

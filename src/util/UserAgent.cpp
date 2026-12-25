@@ -3,6 +3,7 @@
 #include <array>
 #include <cctype>
 #include <functional>
+#include <memory>
 
 namespace xaline::util {
 
@@ -159,8 +160,12 @@ FormattedUserAgent parseUserAgentCached(std::string_view ua) {
         std::string browser;
         std::string os;
     };
-    constexpr std::size_t kSlots = 128; // Direct-mapped per-thread cache (<= ~16 KiB/thread, 0 locks)
-    thread_local std::array<Slot, kSlots> cache{};
+    constexpr std::size_t kSlots = 128; // Direct-mapped per-thread cache (<= ~16 KiB/active thread, lazy heap to keep static TLS minimal on musl)
+    thread_local std::unique_ptr<std::array<Slot, kSlots>> cachePtr;
+    if (!cachePtr) {
+        cachePtr = std::make_unique<std::array<Slot, kSlots>>();
+    }
+    auto& cache = *cachePtr;
 
     std::size_t h = std::hash<std::string_view>{}(ua);
     Slot& slot = cache[h & (kSlots - 1)];
