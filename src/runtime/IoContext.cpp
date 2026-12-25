@@ -185,6 +185,19 @@ bool IoContext::initIoUring() noexcept {
     mUring.cqTail = reinterpret_cast<uint32_t*>(cqBase + params.cq_off.tail);
     mUring.cqMask = reinterpret_cast<uint32_t*>(cqBase + params.cq_off.ring_mask);
     mUring.cqesPtr = cqBase + params.cq_off.cqes;
+
+    // Probe io_uring_enter with IORING_ENTER_EXT_ARG once so restricted kernels/seccomp fall back to epoll cleanly
+    struct __kernel_timespec probeTs{};
+    struct io_uring_getevents_arg probeArg{};
+    probeArg.ts = reinterpret_cast<uint64_t>(&probeTs);
+    long probeRc = ::syscall(
+        __NR_io_uring_enter, mUring.fd, 0u, 0u,
+        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &probeArg, sizeof(probeArg)
+    );
+    if (probeRc < 0 && errno != ETIME && errno != EINTR) {
+        destroyIoUring();
+        return false;
+    }
     return true;
 #else
     return false;
@@ -764,10 +777,10 @@ void IoContext::runIoUring() {
 
             if (ud == kUringTagCancel) continue;
             if (ud == kUringTagWake) {
+                mWakePending.store(false, std::memory_order_seq_cst);
                 uint64_t val = 0;
                 ssize_t ignored = ::read(mWakeFd, &val, sizeof(val));
                 (void)ignored;
-                mWakePending.store(false, std::memory_order_seq_cst);
                 mUring.wakeArmed = false;
                 continue;
             }
@@ -899,10 +912,10 @@ void IoContext::run() {
             uint32_t evMask = events[static_cast<std::size_t>(i)].events;
 
             if (fd == mWakeFd) {
+                mWakePending.store(false, std::memory_order_seq_cst);
                 uint64_t val = 0;
                 ssize_t ignored = ::read(mWakeFd, &val, sizeof(val));
                 (void)ignored;
-                mWakePending.store(false, std::memory_order_seq_cst);
                 continue;
             }
 

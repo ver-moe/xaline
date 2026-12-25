@@ -506,7 +506,10 @@ struct TestServer {
                               ",\"password\":" + json::quoteString(pw) +
                               ",\"display_name\":" + json::quoteString(displayName) + "}";
         auto r1 = runtime::HttpClient::postJson(base + "/api/user", regBody);
-        if (r1.status != 200) throw std::runtime_error("register failed: " + r1.body);
+        if (r1.status != 200) {
+            throw std::runtime_error("register failed: status=" + std::to_string(r1.status) +
+                                     " err=" + r1.error + " body=" + r1.body);
+        }
         std::string loginBody = "{\"email\":" + json::quoteString(email) +
                                 ",\"password\":" + json::quoteString(pw) + "}";
         auto r2 = runtime::HttpClient::postJson(base + "/api/token", loginBody);
@@ -1435,7 +1438,9 @@ int main() {
             secSrv.base + "/api/oauth?type=github&code=cb123&redirect=%2Fui%2Fprofile",
             {{"Referer", "https://external-idp.example.org/authorize"}}
         );
-        EXPECT_TRUE(rCb.status == 302, "OAuth callback blocked by SECURE_DOMAINS: status=" + std::to_string(rCb.status) + " " + rCb.body);
+        EXPECT_TRUE(rCb.status == 302,
+                    "OAuth callback blocked by SECURE_DOMAINS: status=" + std::to_string(rCb.status) +
+                    " err=" + rCb.error + " " + rCb.body);
     });
 
     // #3232 [closed] https://github.com/walinejs/waline/issues/3232
@@ -1779,7 +1784,9 @@ int main() {
             R"({"url":"/issue/3439","nick":"Migrated","comment":"bool like","status":"approved","like":true})",
             {{"Authorization", "Bearer " + adminTok}}
         );
-        EXPECT_TRUE(r.status == 200, "Import with like:true failed: " + r.body);
+        EXPECT_TRUE(r.status == 200,
+                    "Import with like:true failed: status=" + std::to_string(r.status) +
+                    " err=" + r.error + " body=" + r.body);
         yyjson_val* d = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
         EXPECT_TRUE(*json::asInt(yyjson_obj_get(d, "like")) == 1, "Expected like=1, got: " + r.body);
     });
@@ -2974,7 +2981,7 @@ int main() {
     }
 
     std::cout << "\n============================================================\n";
-    std::cout << "Waline Real-Issue Reproduction Summary: "
+    std::cout << "Waline Real-Issue Reproduction Summary (io=" << srv.io.engineName() << "): "
               << results.size() << " tested | "
               << passed << " PASS (immune) | "
               << reproduced << " REPRODUCED\n";

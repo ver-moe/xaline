@@ -406,6 +406,9 @@ bool isCompressibleContentType(const Response& resp) noexcept {
 coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
     PooledReadBuf readBuf;
     std::size_t dataLen = 0;
+#ifndef _WIN32
+    std::size_t handledCount = 0;
+#endif
     Request req;
     PooledHdrWire hdrWire;
 
@@ -450,10 +453,10 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             }
             rr = co_await sock.recvDirect(readBuf.buf.data() + dataLen, readBuf.buf.size() - dataLen, timeoutMs);
 #else
-            if (dataLen == 0) {
+            if (dataLen == 0 && handledCount > 0) {
                 readBuf.ensure();
                 if (!sock.tryRecvNow(readBuf.buf.data(), readBuf.buf.size(), rr)) {
-                    // Connection is idle: release 2 KiB read buffer back to pool before suspending!
+                    // Keep-alive connection went idle: release 2 KiB read buffer back to pool before suspending!
                     readBuf.release();
                     int waitErr = co_await sock.waitReadable(timeoutMs);
                     if (waitErr != 0) co_return;
@@ -639,6 +642,9 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
         }
 #endif
         hdrWire.release();
+#ifndef _WIN32
+        ++handledCount;
+#endif
         if (sendErr != 0 || !req.keepAlive) {
             co_return;
         }

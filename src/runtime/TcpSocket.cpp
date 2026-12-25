@@ -217,10 +217,6 @@ int TcpSocket::listen(std::string_view bindHost, uint16_t port, int backlog) {
     int tfoQlen = 128;
     setsockopt(mFd, IPPROTO_TCP, TCP_FASTOPEN, &tfoQlen, sizeof(tfoQlen));
 #endif
-#ifdef TCP_DEFER_ACCEPT
-    int deferSec = 5;
-    setsockopt(mFd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &deferSec, sizeof(deferSec));
-#endif
     return 0;
 #endif
 }

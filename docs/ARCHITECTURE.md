@@ -39,7 +39,7 @@ xaline/
 │   ├── runtime/
 │   │   ├── Task.h                   # C++20 coroutine Task<T> + FireAndForget + offload()
 │   │   ├── IoContext.{h,cpp}        # Windows IOCP / Linux io_uring (UAPI) -> epoll fallback + 0-Hz tickless timers
-│   │   ├── TcpSocket.{h,cpp}        # Async TCP (TFO/DEFER_ACCEPT/NODELAY) & AF_UNIX stream sockets, zero-buffer idle wait
+│   │   ├── TcpSocket.{h,cpp}        # Async TCP (TFO/NODELAY) & AF_UNIX stream sockets, zero-buffer keep-alive idle wait
 │   │   ├── ThreadPool.h             # Bounded worker pool (512 KiB POSIX pthread stack vs 8 MiB glibc default)
 │   │   └── HttpClient.{h,cpp}       # Sync HTTP/HTTPS client (OpenSSL TLS peer+host verification)
 │   ├── http/
@@ -88,7 +88,7 @@ xaline/
 - **Windows**: `IOCP` (`CreateIoCompletionPort`, `AcceptEx`, `WSARecv`/`WSASend`) with direct zero-coroutine-allocation `DirectRecvAwaiter` / `DirectSendvAwaiter`, intrusive indexed min-heap `IoTimerNode` timers, and `INFINITE` wait when idle.
 - **Linux**: Zero-dependency raw UAPI **`io_uring`** backend (`<linux/io_uring.h>`, `IORING_OP_POLL_ADD`/`IORING_OP_POLL_REMOVE` + `IORING_ENTER_EXT_ARG`, generation-tagged `user_data`, 256-entry ring fitting inside default 64 KiB `RLIMIT_MEMLOCK`) with automatic runtime fallback to edge-triggered **`epoll` (`EPOLLET`)** on restricted OpenVZ/LXC/Docker seccomp kernels (`XALINE_IO_ENGINE=auto|io_uring|epoll`).
 - **0-Hz Tickless Idle**: When no timers are armed, `IoContext::processTimersAndNextTimeoutMs()` returns `kInfiniteTimeout` (`INFINITE` / `-1` / blocking `io_uring_enter`). `WalineService` arms a single intrusive `IoTimerNode` only when traffic arrives; once idle memory is reclaimed after 1.5s of quiet, the timer is disarmed completely (**0 wakeups/day, 0.00% CPU when idle**).
-- **UNIX Domain Socket (`AF_UNIX`) & TCP Fast Path**: Supports `UNIX_SOCKET=/run/xaline/xaline.sock` (or `HOST=unix:/path`, safe `S_ISSOCK` stale-file cleanup, `chmod`, automatic `unlink` on shutdown) for zero-TCP-overhead local Nginx/Caddy proxying, plus `TCP_FASTOPEN` and `TCP_DEFER_ACCEPT` on Linux TCP listeners.
+- **UNIX Domain Socket (`AF_UNIX`) & TCP Fast Path**: Supports `UNIX_SOCKET=/run/xaline/xaline.sock` (or `HOST=unix:/path`, safe `S_ISSOCK` stale-file cleanup, `chmod`, automatic `unlink` on shutdown) for zero-TCP-overhead local Nginx/Caddy proxying, plus `TCP_FASTOPEN` and `TCP_NODELAY` on Linux TCP listeners.
 - **Slim Connection Coroutine Frames & Buffer Pooling**:
   - `phr_header rawHeaders[100]` (`3.2 KiB`) lives in a non-coroutine stack helper (`parseHttpHeadSync`), and chunked decoding (`4 KiB` scratch + `phr_chunked_decoder`) lives in a separate sub-coroutine (`readChunkedBody`) — removing **7.2+ KiB** from every normal keep-alive connection's coroutine frame.
   - Thread-local 16-slot read buffer (`2 KiB`) and header-wire (`512 B`) pools eliminate per-request heap allocations while releasing `hdrWire` after every send and releasing `readBuf` before suspending on idle Linux keep-alive sockets (`TcpSocket::waitReadable`).
