@@ -96,6 +96,15 @@ public:
     uint64_t counterGeneration() const noexcept { return mCounterGen.load(std::memory_order_acquire); }
     void releaseMemory();
 
+    struct DbHealthInfo {
+        bool quickCheckOk = false;
+        std::string quickCheckMsg;
+        int64_t comments = 0;
+        int64_t counters = 0;
+        int64_t users = 0;
+    };
+    DbHealthInfo inspectHealth();
+
     // --- Comments ---
     struct CommentThreadBundle {
         CommentPageResult page;

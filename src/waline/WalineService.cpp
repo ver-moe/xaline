@@ -705,6 +705,13 @@ void WalineService::resolveSession(RequestCtx& ctx, bool allowStateParam) {
 }
 
 std::optional<http::Response> WalineService::tryFastPublicCacheHit(const http::Request& req) const {
+    if (req.method == "GET" && req.path == "/healthz") {
+        http::Response r = http::Response::json(
+            "{\"ok\":true,\"version\":\"" XALINE_VERSION "\",\"protocol\":\"1.45.0\"}", 200
+        );
+        r.setHeader("Cache-Control", "no-store");
+        return r;
+    }
     if (req.method != "GET" || mCfg.readCacheMaxBytes == 0) return std::nullopt;
     // Skip fast path if SECURE_DOMAINS requires OAuth discovery or request carries auth
     if (!mCfg.secureDomains.empty()) {
@@ -820,6 +827,13 @@ http::Response WalineService::dispatchSync(const http::Request& req) {
             http::Response resp = http::Response::html(renderDashboardHtml(mCfg, svcs, req.serverOrigin));
             resp.setHeader("X-Frame-Options", "SAMEORIGIN");
             return resp;
+        }
+        if (req.path == "/healthz") {
+            http::Response r = http::Response::json(
+                "{\"ok\":true,\"version\":\"" XALINE_VERSION "\",\"protocol\":\"1.45.0\"}", 200
+            );
+            r.setHeader("Cache-Control", "no-store");
+            return r;
         }
         if (req.path == "/favicon.ico") {
             return http::Response::noContent();

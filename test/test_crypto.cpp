@@ -1,11 +1,13 @@
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 
 #include "util/Crypto.h"
 #include "util/Gzip.h"
 #include "util/Json.h"
+#include "util/SelfManage.h"
 #include "util/StringUtil.h"
 #include "waline/PowService.h"
 
@@ -210,6 +212,97 @@ int main() {
         CHECK(util::ifNoneMatchMatches("\"other\", " + std::string(etag), etag));
         CHECK(util::ifNoneMatchMatches("*", etag));
         CHECK(!util::ifNoneMatchMatches("W/\"2b-000000000000\"", etag));
+    }
+
+    // 7. SelfManage SemVer 2.0, HTTPS mirror validator, SHA256SUMS parser & Tar Slip-safe ustar extractor
+    {
+        auto v010 = util::parseSemVer("v0.1.0");
+        auto vp1 = util::parseSemVer("v0.2.0-preview.1");
+        auto vp2 = util::parseSemVer("0.2.0-preview.2");
+        auto vp10 = util::parseSemVer("0.2.0-preview.10");
+        auto v020 = util::parseSemVer("0.2.0");
+        auto v021 = util::parseSemVer("v0.2.1");
+        CHECK(v010.valid && vp1.valid && vp2.valid && vp10.valid && v020.valid && v021.valid);
+        CHECK(util::compareSemVer(v010, vp1) < 0);
+        CHECK(util::compareSemVer(vp1, vp2) < 0);
+        CHECK(util::compareSemVer(vp2, vp10) < 0);
+        CHECK(util::compareSemVer(vp10, v020) < 0);
+        CHECK(util::compareSemVer(v020, v021) < 0);
+        CHECK(util::compareSemVer(vp2, util::parseSemVer("v0.2.0-preview.2")) == 0);
+
+        // Reject malformed / injection SemVer strings
+        CHECK(!util::parseSemVer("").valid);
+        CHECK(!util::parseSemVer("0.2").valid);
+        CHECK(!util::parseSemVer("01.2.0").valid);
+        CHECK(!util::parseSemVer("v0.2.0-").valid);
+        CHECK(!util::parseSemVer("v0.2.0;id").valid);
+        CHECK(!util::parseSemVer("../0.2.0").valid);
+        CHECK(!util::parseSemVer("v0.2.0-preview..1").valid);
+
+        // HTTPS mirror validation
+        CHECK(util::isSafeHttpsMirrorUrl("https://gh-proxy.example.com"));
+        CHECK(util::isSafeHttpsMirrorUrl("https://mirror.example.com:8443/prefix"));
+        CHECK(!util::isSafeHttpsMirrorUrl("http://insecure.example.com"));
+        CHECK(!util::isSafeHttpsMirrorUrl("https://evil.com;id"));
+        CHECK(!util::isSafeHttpsMirrorUrl("https://user:pass@evil.com"));
+        CHECK(!util::isSafeHttpsMirrorUrl("https://evil.com/$(id)"));
+
+        // SHA256SUMS.txt exact filename parsing
+        std::string hA(64, 'a');
+        std::string hB = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::string sums = hA + "  xaline-0.2.0-linux-amd64-musl.tar.gz\n" +
+                           hB + " *./xaline_0.2.0_amd64.deb\n";
+        auto mA = util::parseSha256SumsForFile(sums, "xaline-0.2.0-linux-amd64-musl.tar.gz");
+        auto mB = util::parseSha256SumsForFile(sums, "xaline_0.2.0_amd64.deb");
+        CHECK(mA.has_value() && *mA == hA);
+        CHECK(mB.has_value() && *mB == util::toLower(hB));
+        CHECK(!util::parseSha256SumsForFile(sums, "musl.tar.gz").has_value());
+        CHECK(!util::parseSha256SumsForFile("not-a-hash  xaline.tar.gz\n", "xaline.tar.gz").has_value());
+
+        // Helper to craft a valid POSIX ustar archive entry in memory
+        auto makeTarEntry = [](std::string_view name, std::string_view content, char typeFlag = '0') {
+            std::string blk(512, '\0');
+            std::memcpy(blk.data(), name.data(), std::min<std::size_t>(name.size(), 99));
+            std::snprintf(blk.data() + 100, 8, "%07o", 0755u);
+            std::snprintf(blk.data() + 108, 8, "%07o", 0u);
+            std::snprintf(blk.data() + 116, 8, "%07o", 0u);
+            std::snprintf(blk.data() + 124, 12, "%011llo", static_cast<unsigned long long>(content.size()));
+            std::snprintf(blk.data() + 136, 12, "%011llo", 0ULL);
+            std::memset(blk.data() + 148, ' ', 8);
+            blk[156] = typeFlag;
+            std::memcpy(blk.data() + 257, "ustar", 6);
+            blk[263] = '0'; blk[264] = '0';
+            unsigned sum = 0;
+            for (unsigned char c : blk) sum += c;
+            std::snprintf(blk.data() + 148, 8, "%06o", sum);
+            blk[154] = '\0';
+            blk[155] = ' ';
+
+            std::string out = blk;
+            out.append(content.data(), content.size());
+            std::size_t rem = content.size() % 512;
+            if (rem != 0) out.append(512 - rem, '\0');
+            return out;
+        };
+
+        std::string payload = "ELF_FAKE_BINARY_CONTENT_1234567890";
+        std::string goodTar = makeTarEntry("xaline-0.2.0-linux-amd64-musl/xaline", payload) + std::string(1024, '\0');
+        auto extGood = util::extractSingleFileFromTar(goodTar, "xaline");
+        CHECK(extGood.has_value() && *extGood == payload);
+
+        // Tar Slip (..), absolute path, symlink, and corrupted checksum MUST ALL be rejected!
+        std::string slipTar = makeTarEntry("../xaline", payload) + std::string(1024, '\0');
+        CHECK(!util::extractSingleFileFromTar(slipTar, "xaline").has_value());
+
+        std::string absTar = makeTarEntry("/usr/local/bin/xaline", payload) + std::string(1024, '\0');
+        CHECK(!util::extractSingleFileFromTar(absTar, "xaline").has_value());
+
+        std::string symTar = makeTarEntry("xaline-0.2.0/xaline", payload, '2') + std::string(1024, '\0');
+        CHECK(!util::extractSingleFileFromTar(symTar, "xaline").has_value());
+
+        std::string badSumTar = goodTar;
+        badSumTar[10] ^= 0x01;
+        CHECK(!util::extractSingleFileFromTar(badSumTar, "xaline").has_value());
     }
 
     std::cout << "test_crypto: ALL PASSED\n";

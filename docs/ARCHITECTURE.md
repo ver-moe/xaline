@@ -24,12 +24,14 @@ xaline/
 │   ├── linux/
 │   │   └── build_musl_static.sh     # Zero-dep Alpine musl 100% static single-binary builder (amd64/arm64)
 │   ├── ubuntu/
-│   │   ├── build_ubuntu.sh          # Generic amd64/arm64 .deb + .tar.gz builder (ldd lib bundling)
+│   │   ├── build_ubuntu.sh          # Generic amd64/arm64 .deb + .tar.gz builder (ldd lib bundling, ~ pre-release sort)
 │   │   ├── build_ubuntu_amd64.sh    # Wrapper calling build_ubuntu.sh <ver> amd64
 │   │   ├── xaline.env               # Default /etc/xaline/xaline.env
-│   │   └── xaline.service           # Hardened systemd service unit
+│   │   └── xaline.service           # Hardened systemd service unit (with RuntimeDirectory=xaline for UDS)
 │   └── windows/
 │       └── vcpkg.json               # Pinned CI vcpkg manifest (openssl, sqlite3, yyjson, mimalloc)
+├── scripts/
+│   └── install.sh                   # Hardened POSIX sh universal Linux installer / upgrader / safe uninstaller
 ├── docs/
 │   ├── GUIDE.md                     # Deployment (musl static, .deb, FROM scratch Docker, UDS Nginx) & VPS tuning
 │   └── ARCHITECTURE.md              # This file
@@ -53,6 +55,7 @@ xaline/
 │   │   ├── Crypto.{h,cpp}           # OpenSSL SHA256/MD5/HMAC, HS256 JWT, bcrypt/phpass/PBKDF2, TOTP 2FA
 │   │   ├── Gzip.{h,cpp}             # Zero-dep RFC 1951/1952 Gzip compressor/decompressor, Accept-Encoding & ETag helpers
 │   │   ├── Sandbox.{h,cpp}          # Zero-cost Linux Landlock (ABI v1..v3) + PR_SET_NO_NEW_PRIVS self-sandbox
+│   │   ├── SelfManage.{h,cpp}       # CLI upgrade/rollback/doctor/backup/import, SemVer 2.0, SHA-256 & Tar Slip-safe ustar
 │   │   ├── Ip2Region.{h,cpp}        # Native ip2region v2/v3 .xdb reader (IPv4 & IPv6)
 │   │   ├── Json.h                   # RAII yyjson read/write wrappers
 │   │   ├── Locale.{h,cpp}           # All 14 official Waline locales + mail templates
@@ -166,9 +169,9 @@ xaline/
 
 ---
 
-## 4. Test & Regression Coverage (5/5 CTest, 71 Real-World Issue, Security & v0.2.0 E2E Checks)
+## 4. Test & Regression Coverage (5/5 CTest, 72 Real-World Issue, Security & v0.2.0 E2E Checks)
 
-`test/test_waline_issues.cpp` covers 71 historical Waline bugs, GHSAs, migration/profile regressions, security suites, and v0.2.0 physical-limit suites:
+`test/test_waline_issues.cpp` covers 72 historical Waline bugs, GHSAs, migration/profile regressions, security suites, and v0.2.0 physical-limit + lifecycle suites:
 - **Official Waline history (`e749b33`)**: `#4189` emoji `<img>` allowlist, `#4044` anonymous duplicate-check IP scoping, `#3006` DB import `status:null`, `#1313` audit approval reply notification user lookup, `#4091` `sticky=""` SQL sort normalization, `#1493` unpin `sticky=""/null`, `#3023` `self.rawComment` mail template var, `#2144` `postUrl` missing `/`, `#249` display math `<span class="wl-tex wl-tex-display">`, `#1649` deprecated `/comment` reply starting with code fence.
 - **Migration import & Profile Email Sync (`MIGRATION-E2E`, `BULK-IMPORT-E2E`, `PROFILE-EMAIL-SYNC`)**: Duplicate `Counter.url` additive upsert, PG lowercase columns, LeanCloud Date unwrapping + metadata stripping, different first-admin vs imported admin, empty-email OAuth lookup, `restoreCommentRelationships`, atomic single-transaction 250-row bulk import (`POST /api/db?mode=bulk`) + UTF-8 BOM + out-of-order reply reconstruction + table array batch + `/ui/migration` accelerator hook, complete own-comment email sync, `owner=mine` preservation, and cache invalidation.
 - **Security & concurrent stress (`SEC-ACCT-01..05`, `SEC-CMT-01`, `SEC-PRIV-01`, `SEC-HTTP-01`)**: `?state=` `/oauth`-only auth, password-change `pv` JWT revocation, scoped 1h password-reset tokens, guest `label`/`2fa` blocks, admin `type` whitelist & self-demotion guard, `banned`/`verify:*` blocking, single-use TOTP replay guard, brute-force `429`, non-admin numeric `like` & spam-edit blocks, `pid`/`rid` validation, `DELETE /api/comment/0` guard, anti-impersonation, `@qq.com` privacy default, raw 2FA secret omission, `orig` author/admin-only visibility, HTTP smuggling (`TE`+`CL`, dup `CL`) rejection, `LIKE` wildcard escaping, and 8-thread concurrent stress.

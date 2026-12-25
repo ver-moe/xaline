@@ -23,6 +23,7 @@
 #include "runtime/ThreadPool.h"
 #include "util/Log.h"
 #include "util/Sandbox.h"
+#include "util/SelfManage.h"
 #include "util/StringUtil.h"
 #include "waline/WalineService.h"
 
@@ -53,7 +54,17 @@ void posixSignalHandler(int) {
 void printUsage() {
     std::printf(
         "xaline " XALINE_VERSION " - Ultra-fast, ultra-low-footprint C++20 Waline server (protocol v1.45.0)\n\n"
-        "Usage: xaline [options]\n"
+        "Usage:\n"
+        "  xaline [server options]\n"
+        "  xaline <command> [options]\n\n"
+        "Management commands:\n"
+        "  upgrade [--check] [--pre] [--version <tag>] [--mirror <https://...>]\n"
+        "                          Self-upgrade via GitHub Releases with SHA-256 verification & auto-rollback\n"
+        "  rollback [--no-restart] Restore previous binary (.bak) and restart systemd service\n"
+        "  doctor [--env <file>]   Diagnose config, kernel io_uring/Landlock, SQLite DB & /healthz\n"
+        "  backup <file.json>      Export full Waline JSON backup atomically from SQLite\n"
+        "  import <file.json>      Import full Waline JSON backup atomically in one transaction\n\n"
+        "Server options:\n"
         "  --host <addr>           Bind address or unix:/path (default: 0.0.0.0, env: HOST)\n"
         "  --port <port>           Listen port (default: 8360, env: PORT)\n"
         "  --unix <path>           Listen on POSIX UNIX domain socket (env: UNIX_SOCKET)\n"
@@ -82,6 +93,10 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+
+    if (auto subRc = xaline::util::tryRunCliSubcommand(argc, argv)) {
+        return *subRc;
+    }
 
     std::string envPath = ".env";
     std::string profileOverride;

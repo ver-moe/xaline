@@ -1,6 +1,7 @@
 #include "runtime/HttpClient.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -17,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -65,6 +67,23 @@ SSL_CTX* getSharedSslCtx() {
                 }
             }
             CertCloseStore(hStore, 0);
+        }
+#else
+        // Static musl binaries compiled on Alpine default to /etc/ssl; also probe RHEL/CentOS/SUSE CA paths
+        if (!std::getenv("SSL_CERT_FILE")) {
+            static constexpr const char* kCaBundles[] = {
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/ssl/cert.pem"
+            };
+            for (const char* path : kCaBundles) {
+                if (::access(path, R_OK) == 0) {
+                    if (SSL_CTX_load_verify_locations(ctx, path, nullptr) == 1) {
+                        break;
+                    }
+                }
+            }
         }
 #endif
     });
@@ -174,7 +193,7 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
 
 } // namespace
 
-ClientResponse HttpClient::send(const ClientRequest& req) {
+static ClientResponse sendOnce(const ClientRequest& req) {
     ClientResponse resp;
     auto parsed = util::parseHttpUrl(req.url);
     if (!parsed) {
@@ -299,17 +318,27 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
         return resp;
     }
 
-    // Read response (capped at 2 MiB to keep VPS RAM safe)
-    constexpr std::size_t kMaxRespBytes = 2 * 1024 * 1024;
+    // Read response (bounded by req.maxResponseBytes to keep VPS RAM safe)
+    const std::size_t maxRespBytes = std::max<std::size_t>(4096, req.maxResponseBytes);
     std::string raw;
-    raw.reserve(4096);
-    char chunk[4096];
-    while (raw.size() < kMaxRespBytes) {
+    raw.reserve(std::min<std::size_t>(maxRespBytes, 65536));
+    char chunk[8192];
+    bool truncated = false;
+    while (true) {
         int n = readSome(chunk, sizeof(chunk));
         if (n <= 0) break;
+        if (raw.size() + static_cast<std::size_t>(n) > maxRespBytes) {
+            truncated = true;
+            break;
+        }
         raw.append(chunk, static_cast<std::size_t>(n));
     }
     cleanup();
+
+    if (truncated) {
+        resp.error = "HTTP response exceeded maxResponseBytes limit";
+        return resp;
+    }
 
     if (raw.empty()) {
         resp.error = "Empty HTTP response";
@@ -352,6 +381,168 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
     }
     resp.body = std::move(body);
     return resp;
+}
+
+ClientResponse HttpClient::send(const ClientRequest& req) {
+    if (req.maxRedirects <= 0) {
+        return sendOnce(req);
+    }
+
+    ClientRequest cur = req;
+    const int limit = std::min(req.maxRedirects, 10);
+    for (int hop = 0; hop <= limit; ++hop) {
+        ClientResponse resp = sendOnce(cur);
+        bool isRedir = (resp.status == 301 || resp.status == 302 ||
+                        resp.status == 303 || resp.status == 307 || resp.status == 308);
+        if (!isRedir || hop == limit) {
+            return resp;
+        }
+
+        std::string location;
+        for (const auto& [k, v] : resp.headers) {
+            if (util::iequals(k, "location")) {
+                location = v;
+                break;
+            }
+        }
+        if (location.empty()) return resp;
+
+        auto prevUrl = util::parseHttpUrl(cur.url);
+        std::string nextUrl;
+        if (location.starts_with("http://") || location.starts_with("https://")) {
+            nextUrl = location;
+        } else if (location.starts_with("//") && prevUrl) {
+            nextUrl = prevUrl->scheme + ":" + location;
+        } else if (location.starts_with("/") && prevUrl) {
+            nextUrl = prevUrl->origin() + location;
+        } else {
+            return resp;
+        }
+
+        auto parsedNext = util::parseHttpUrl(nextUrl);
+        if (!parsedNext) {
+            resp.status = 0;
+            resp.body.clear();
+            resp.error = "Invalid redirect URL";
+            return resp;
+        }
+        if (cur.httpsOnlyRedirects && parsedNext->scheme != "https") {
+            resp.status = 0;
+            resp.body.clear();
+            resp.error = "Refused non-HTTPS redirect";
+            return resp;
+        }
+
+        // Strip Authorization header across origins
+        if (!prevUrl || prevUrl->origin() != parsedNext->origin()) {
+            std::erase_if(cur.headers, [](const auto& kv) {
+                return util::iequals(kv.first, "authorization");
+            });
+        }
+        if (resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur.method == "POST")) {
+            cur.method = "GET";
+            cur.body.clear();
+        }
+        cur.url = std::move(nextUrl);
+    }
+    ClientResponse fail;
+    fail.error = "Too many redirects";
+    return fail;
+}
+
+ClientResponse HttpClient::getUnix(
+    std::string_view unixSocketPath,
+    std::string_view targetPath,
+    int timeoutMs
+) {
+    ClientResponse resp;
+#ifdef _WIN32
+    (void)unixSocketPath;
+    (void)targetPath;
+    (void)timeoutMs;
+    resp.error = "AF_UNIX is not supported on Windows";
+    return resp;
+#else
+    sockaddr_un addr{};
+    if (unixSocketPath.empty() || unixSocketPath.size() >= sizeof(addr.sun_path)) {
+        resp.error = "Invalid UNIX socket path";
+        return resp;
+    }
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        resp.error = "socket(AF_UNIX) failed";
+        return resp;
+    }
+    int ms = std::max(500, timeoutMs);
+    timeval tv{ms / 1000, (ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, unixSocketPath.data(), unixSocketPath.size());
+    addr.sun_path[unixSocketPath.size()] = '\0';
+    socklen_t addrLen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + unixSocketPath.size() + 1);
+
+    int rc = -1;
+    do {
+        rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), addrLen);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        ::close(fd);
+        resp.error = "AF_UNIX connect failed";
+        return resp;
+    }
+
+    std::string wire = "GET ";
+    wire += targetPath.empty() ? std::string_view("/healthz") : targetPath;
+    wire += " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    std::size_t off = 0;
+    while (off < wire.size()) {
+        ssize_t n = 0;
+        do {
+            n = ::send(fd, wire.data() + off, wire.size() - off, MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            ::close(fd);
+            resp.error = "AF_UNIX send failed";
+            return resp;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+
+    std::string raw;
+    char buf[4096];
+    while (raw.size() < 65536) {
+        ssize_t n = 0;
+        do {
+            n = ::recv(fd, buf, sizeof(buf), 0);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+
+    int minorVer = 0, status = 0;
+    const char* msg = nullptr;
+    std::size_t msgLen = 0;
+    phr_header hdrs[64];
+    std::size_t numHdrs = 64;
+    int pret = phr_parse_response(raw.data(), raw.size(), &minorVer, &status, &msg, &msgLen, hdrs, &numHdrs, 0);
+    if (pret <= 0) {
+        resp.error = "Invalid HTTP response";
+        return resp;
+    }
+    resp.status = status;
+    for (std::size_t i = 0; i < numHdrs; ++i) {
+        resp.headers.emplace_back(
+            std::string(hdrs[i].name, hdrs[i].name_len),
+            std::string(hdrs[i].value, hdrs[i].value_len)
+        );
+    }
+    resp.body = raw.substr(static_cast<std::size_t>(pret));
+    return resp;
+#endif
 }
 
 ClientResponse HttpClient::get(

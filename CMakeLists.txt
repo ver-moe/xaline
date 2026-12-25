@@ -118,8 +118,17 @@ endif()
 
 set(XALINE_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "Full SemVer version string embedded in binary (e.g. 0.2.0-preview.1)")
 
+if(WIN32)
+    set(XALINE_BUILD_FLAVOR "windows")
+elseif(XALINE_STATIC_LINUX)
+    set(XALINE_BUILD_FLAVOR "linux-musl")
+else()
+    set(XALINE_BUILD_FLAVOR "ubuntu")
+endif()
+
 target_compile_definitions(xaline-common INTERFACE
     XALINE_VERSION="${XALINE_VERSION_STRING}"
+    XALINE_BUILD_FLAVOR="${XALINE_BUILD_FLAVOR}"
 )
 
 target_link_libraries(xaline-common INTERFACE
@@ -143,6 +152,7 @@ set(XALINE_CORE_SOURCES
     src/util/Crypto.cpp
     src/util/Gzip.cpp
     src/util/Sandbox.cpp
+    src/util/SelfManage.cpp
     src/util/UserAgent.cpp
     src/util/Ip2Region.cpp
     src/util/Locale.cpp

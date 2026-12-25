@@ -8,7 +8,51 @@ Designed for **cramped multi-service VPS hosts** (e.g., 1 vCPU / 32–512 MiB RA
 
 ## Quick Deploy on Linux
 
-### Option A: Universal Static `musl` Single Binary (Recommended for Any Linux / Old Distros / Routers)
+### Option A: One-Line Universal Linux Install / Upgrade / Uninstall (Recommended)
+
+Installs the **100% static `musl` single binary** by default (zero glibc/OpenSSL/SQLite mismatches; runs on Debian, Ubuntu, Alpine, CentOS/Rocky, Arch; **`6.55 MiB` idle RSS**), verifies `SHA256SUMS.txt`, creates an unprivileged `xaline` user + random 256-bit `JWT_TOKEN`, installs a hardened `systemd` (or Alpine OpenRC) unit, and probes `/healthz`:
+
+```bash
+# Install latest stable release
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/ver-moe/xaline/master/scripts/install.sh | sudo sh
+
+# Install preview release (e.g. v0.2.0-preview.2), optionally with UNIX Domain Socket or HTTPS mirror
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/ver-moe/xaline/master/scripts/install.sh | sudo sh -s -- --pre --uds
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/ver-moe/xaline/master/scripts/install.sh | sudo sh -s -- --mirror https://your-gh-proxy.example.com
+
+# Prefer Ubuntu/Debian .deb package tracking?
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/ver-moe/xaline/master/scripts/install.sh | sudo sh -s -- --deb
+```
+
+### Day-2 Lifecycle: Upgrade, Rollback, Diagnose, Backup & Uninstall
+
+Once installed, **you never need to touch install scripts again for upgrades**:
+
+```bash
+# 1. One-command self-upgrade (verifies SHA-256, smoke-tests binary, swaps atomically, restarts & auto-rolls back on /healthz failure!)
+sudo xaline upgrade              # Stable follows stable; preview builds follow newer previews & stable
+sudo xaline upgrade --check      # Check for updates without modifying anything
+sudo xaline upgrade --pre        # Opt into preview releases from stable
+sudo xaline upgrade --mirror https://your-gh-proxy.example.com
+
+# 2. Instant rollback to previous binary (.bak)
+sudo xaline rollback
+
+# 3. Built-in health & config diagnostics (kernel io_uring/Landlock, JWT check, SQLite quick_check, /healthz)
+sudo xaline doctor
+
+# 4. Atomic offline SQLite JSON backup & import (same ~4.5 ms single-transaction engine)
+sudo xaline backup /tmp/waline-backup.json
+sudo xaline import /tmp/waline-backup.json
+
+# 5. Safe uninstall (removes binary & service, PRESERVES /etc/xaline & /var/lib/xaline/waline.sqlite!)
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/ver-moe/xaline/master/scripts/install.sh | sudo sh -s -- --uninstall
+
+# 6. Complete purge (permanently deletes config, SQLite database & xaline user — requires --yes when piped)
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/ver-moe/xaline/master/scripts/install.sh | sudo sh -s -- --uninstall --purge --yes
+```
+
+### Option B: Manual Static `musl` Single Binary / Windows `.zip`
 
 Zero glibc or shared-library dependencies (`statically linked`, runs on Debian 10+, Ubuntu 18.04–26.04, CentOS 7, Alpine, Arch, OpenWrt):
 
@@ -20,7 +64,9 @@ cp xaline.env .env
 ./xaline --env .env
 ```
 
-### Option B: Ubuntu / Debian `.deb` Package (Includes Hardened `systemd` Unit)
+On **Windows**, simply download and extract `xaline-<ver>-windows-x64.zip` from GitHub Releases and run `xaline.exe` (you can also run `xaline.exe doctor`, `xaline.exe upgrade --check`, `xaline.exe backup`, and `xaline.exe import`).
+
+### Option C: Manual Ubuntu / Debian `.deb` Package (Includes Hardened `systemd` Unit)
 
 ```bash
 # 1. Install package (auto-creates 'xaline' user, /var/lib/xaline, /etc/xaline/xaline.env, and random JWT_TOKEN)
@@ -37,12 +83,13 @@ sudo systemctl status xaline
 
 Verify locally:
 ```bash
+curl -s http://127.0.0.1:8360/healthz
 curl -i -H "Accept-Encoding: gzip" --compressed http://127.0.0.1:8360/api/article?path=/
 ```
 
 Visit `/ui/register` (via your reverse proxy or exposed port) to register the **first user**, who automatically becomes the `administrator`.
 
-### Option C: Ultra-Micro `FROM scratch` Docker Container (`~8.5 MiB`, `6.55 MiB` idle RSS)
+### Option D: Ultra-Micro `FROM scratch` Docker Container (`~8.5 MiB`, `6.55 MiB` idle RSS)
 
 ```bash
 # Build minimal non-root FROM scratch container (static musl + LTO + CA certs)

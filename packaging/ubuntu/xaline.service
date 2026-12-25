@@ -1,6 +1,6 @@
 [Unit]
 Description=xaline - Ultra-fast C++20 Waline Comment Server
-Documentation=https://waline.js.org
+Documentation=https://github.com/ver-moe/xaline
 After=network-online.target
 Wants=network-online.target
 
@@ -9,6 +9,8 @@ Type=simple
 User=xaline
 Group=xaline
 WorkingDirectory=/var/lib/xaline
+RuntimeDirectory=xaline
+RuntimeDirectoryMode=0755
 EnvironmentFile=-/etc/xaline/xaline.env
 ExecStart=/usr/bin/xaline --env /etc/xaline/xaline.env
 Restart=on-failure

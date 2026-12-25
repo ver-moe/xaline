@@ -65,6 +65,15 @@ jobs:
           fi
           sudo cp -a "${RUNNER_TEMP}/yyjson-install/." /usr/local/
 
+      - name: Audit POSIX scripts/install.sh (shellcheck + dash)
+        if: matrix.arch == 'amd64'
+        run: |
+          sh -n scripts/install.sh
+          bash --posix -n scripts/install.sh
+          ! grep -Pn '\r' scripts/install.sh
+          ! grep -Eq '(^|[[:space:];|&])eval[[:space:]]' scripts/install.sh
+          shellcheck -s sh scripts/install.sh
+
       - name: Configure & build
         run: |
           cmake -S . -B build/release -G Ninja \

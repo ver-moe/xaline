@@ -35,6 +35,7 @@ struct Config {
 
     // Auth & Security
     std::string jwtSecret;
+    bool jwtSecretEphemeral = false;
     int64_t jwtTtlSec = 30 * 86400; // 30 days default session TTL (0 = no exp)
     bool authRateLimit = true;
     std::string serverUrl;

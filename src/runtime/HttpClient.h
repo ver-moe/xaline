@@ -22,6 +22,9 @@ struct ClientRequest {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     int timeoutMs = 5000;
+    std::size_t maxResponseBytes = 2 * 1024 * 1024;
+    int maxRedirects = 0;
+    bool httpsOnlyRedirects = true;
 };
 
 class HttpClient {
@@ -32,6 +35,12 @@ public:
         std::string_view url,
         std::vector<std::pair<std::string, std::string>> headers = {},
         int timeoutMs = 5000
+    );
+
+    static ClientResponse getUnix(
+        std::string_view unixSocketPath,
+        std::string_view targetPath = "/healthz",
+        int timeoutMs = 3000
     );
 
     static ClientResponse postJson(

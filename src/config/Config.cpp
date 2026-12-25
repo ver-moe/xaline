@@ -268,6 +268,7 @@ Config Config::loadFromEnvironment(const std::string& envFilePath, std::string_v
     cfg.jwtSecret = env.getStr("JWT_TOKEN", "");
     if (cfg.jwtSecret.empty()) {
         cfg.jwtSecret = crypto::randomHex(32);
+        cfg.jwtSecretEphemeral = true;
         log::warn("JWT_TOKEN is not set; generated an ephemeral secret (tokens reset on restart).");
     }
     cfg.jwtTtlSec = std::max<int64_t>(0, env.getInt("XALINE_JWT_TTL", 30 * 86400));

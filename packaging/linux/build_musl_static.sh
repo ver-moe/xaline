@@ -92,7 +92,10 @@ cp "$BIN_STRIPPED" "$TAR_ROOT/xaline"
 chmod 0755 "$TAR_ROOT/xaline"
 tr -d '\r' < "$ROOT_DIR/packaging/ubuntu/xaline.env" | \
     sed 's|^SQLITE_PATH=/var/lib/xaline/waline.sqlite$|SQLITE_PATH=./waline.sqlite|' > "$TAR_ROOT/xaline.env"
-tr -d '\r' < "$ROOT_DIR/packaging/ubuntu/xaline.service" > "$TAR_ROOT/xaline.service"
+tr -d '\r' < "$ROOT_DIR/packaging/ubuntu/xaline.service" | \
+    sed 's|^ExecStart=/usr/bin/xaline|ExecStart=/usr/local/bin/xaline|' > "$TAR_ROOT/xaline.service"
+tr -d '\r' < "$ROOT_DIR/scripts/install.sh" > "$TAR_ROOT/install.sh"
+chmod 0755 "$TAR_ROOT/install.sh"
 tr -d '\r' < "$ROOT_DIR/.env.example" > "$TAR_ROOT/.env.example"
 tr -d '\r' < "$ROOT_DIR/docs/GUIDE.md" > "$TAR_ROOT/GUIDE.md"
 

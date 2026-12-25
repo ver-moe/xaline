@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -41,6 +42,7 @@
 #include "util/Gzip.h"
 #include "util/Json.h"
 #include "util/Log.h"
+#include "util/SelfManage.h"
 #include "util/StringUtil.h"
 #include "waline/Security.h"
 #include "waline/WalineService.h"
@@ -3222,6 +3224,170 @@ int main() {
         auto rUi = runtime::HttpClient::get(bSrv.base + "/ui/migration");
         EXPECT_TRUE(rUi.status == 200 && rUi.body.find("db?mode=bulk") != std::string::npos,
                     "/ui/migration missing bulk import accelerator");
+    });
+
+    runIssue("SELF-MANAGE-E2E", "fixed", "/healthz probe, CLI backup/import/doctor & atomic self-upgrade + rollback with SHA-256", [&] {
+        // 1. /healthz returns 200 OK even when SECURE_DOMAINS is configured, with Cache-Control: no-store
+        Config hCfg;
+        hCfg.disableOAuthDiscovery = true;
+        hCfg.secureDomains = {"only-allowed.example.com"};
+        TestServer hSrv(hCfg);
+
+        auto rHz = runtime::HttpClient::get(hSrv.base + "/healthz");
+        EXPECT_TRUE(rHz.status == 200 &&
+                    rHz.body.find("\"ok\":true") != std::string::npos &&
+                    rHz.body.find(XALINE_VERSION) != std::string::npos,
+                    "GET /healthz failed: status=" + std::to_string(rHz.status) + " body=" + rHz.body);
+        EXPECT_TRUE(util::icontains(getRespHeader(rHz, "Cache-Control"), "no-store"),
+                    "/healthz missing Cache-Control: no-store");
+
+        // 2. CLI backup -> import -> doctor round-trip on standalone SQLite DBs
+        std::string tmpDir = (std::filesystem::temp_directory_path() / ("xaline_cli_" + crypto::randomHex(6))).string();
+        std::filesystem::create_directories(tmpDir);
+        std::string srcDb = tmpDir + "/src.sqlite";
+        std::string dstDb = tmpDir + "/dst.sqlite";
+        std::string bkFile = tmpDir + "/backup.json";
+
+        {
+            db::SqliteStore s(srcDb);
+            db::CommentRow c;
+            c.url = "/cli-test";
+            c.nick = "CliTester";
+            c.comment = "Backup me";
+            c.status = "approved";
+            s.addComment(c);
+        }
+        EXPECT_TRUE(util::runBackupCli(bkFile, tmpDir + "/none.env", srcDb) == 0, "runBackupCli failed");
+        EXPECT_TRUE(util::runImportCli(bkFile, tmpDir + "/none.env", dstDb) == 0, "runImportCli failed");
+        EXPECT_TRUE(util::runDoctor(tmpDir + "/none.env", dstDb) == 0, "runDoctor failed");
+        {
+            db::SqliteStore d(dstDb);
+            auto health = d.inspectHealth();
+            EXPECT_TRUE(health.quickCheckOk && health.comments == 1,
+                        "Imported CLI DB missing comment row: count=" + std::to_string(health.comments));
+        }
+
+#ifndef _WIN32
+        // 3. Full Linux atomic self-upgrade + 302 redirect + SHA-256 verification + rollback E2E
+        auto makeTar = [](std::string_view member, std::string_view data) {
+            std::string blk(512, '\0');
+            std::memcpy(blk.data(), member.data(), std::min<std::size_t>(member.size(), 99));
+            std::snprintf(blk.data() + 100, 8, "%07o", 0755u);
+            std::snprintf(blk.data() + 108, 8, "%07o", 0u);
+            std::snprintf(blk.data() + 116, 8, "%07o", 0u);
+            std::snprintf(blk.data() + 124, 12, "%011llo", static_cast<unsigned long long>(data.size()));
+            std::snprintf(blk.data() + 136, 12, "%011llo", 0ULL);
+            std::memset(blk.data() + 148, ' ', 8);
+            blk[156] = '0';
+            std::memcpy(blk.data() + 257, "ustar", 6);
+            blk[263] = '0'; blk[264] = '0';
+            unsigned sum = 0;
+            for (unsigned char ch : blk) sum += ch;
+            std::snprintf(blk.data() + 148, 8, "%06o", sum);
+            blk[154] = '\0';
+            blk[155] = ' ';
+            std::string out = blk;
+            out.append(data.data(), data.size());
+            if (std::size_t rem = data.size() % 512; rem != 0) out.append(512 - rem, '\0');
+            out.append(1024, '\0');
+            return out;
+        };
+
+        const std::string fakeNewBin = "FAKE_NEW_XALINE_BINARY_V99";
+        const std::string fakeOldBin = "FAKE_OLD_XALINE_BINARY_V02";
+        const std::string assetName = util::releaseAssetFilename("99.0.0", false);
+        const std::string tarRaw = makeTar("xaline-99.0.0/xaline", fakeNewBin);
+        auto gzOpt = util::gzipCompress(tarRaw, false);
+        EXPECT_TRUE(gzOpt.has_value(), "gzipCompress failed for mock tar");
+        const std::string gzBytes = *gzOpt;
+        const std::string goodSha = crypto::sha256Hex(gzBytes);
+
+        // Local mock GitHub Releases + redirect server
+        runtime::IoContext mIo(runtime::IoEngine::Epoll);
+        std::atomic<bool> tamperSha{false};
+        http::ServerOptions mOpts;
+        mOpts.bindHost = "127.0.0.1";
+        mOpts.port = 0;
+        mOpts.enableGzip = false;
+        std::string mockBase;
+        http::HttpServer mSrv(mIo, mOpts, [&](const http::Request& req) -> coro::Task<http::Response> {
+            if (req.path == "/releases/latest" || req.path == "/releases") {
+                std::string body =
+                    "{\"tag_name\":\"v99.0.0\",\"draft\":false,\"prerelease\":false,\"assets\":["
+                    "{\"name\":" + json::quoteString(assetName) + ",\"browser_download_url\":" + json::quoteString(mockBase + "/dl/redir") + "},"
+                    "{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":" + json::quoteString(mockBase + "/dl/sums") + "}"
+                    "]}";
+                if (req.path == "/releases") body = "[" + body + "]";
+                co_return http::Response::json(body, 200);
+            }
+            if (req.path == "/dl/sums") {
+                std::string h = tamperSha.load() ? std::string(64, '0') : goodSha;
+                co_return http::Response::html(h + "  " + assetName + "\n", 200);
+            }
+            if (req.path == "/dl/redir") {
+                co_return http::Response::redirect(mockBase + "/dl/blob", 302);
+            }
+            if (req.path == "/dl/blob") {
+                http::Response r;
+                r.status = 200;
+                r.contentType = "application/octet-stream";
+                r.body = gzBytes;
+                co_return r;
+            }
+            co_return http::Response::json("{}", 404);
+        });
+        EXPECT_TRUE(mSrv.start() == 0, "Mock upgrade server start failed");
+        mockBase = "http://127.0.0.1:" + std::to_string(mSrv.boundPort());
+        std::thread mThread([&] { mIo.run(); });
+
+        std::string fakeExe = tmpDir + "/xaline";
+        {
+            std::ofstream ofs(fakeExe, std::ios::binary | std::ios::trunc);
+            ofs << fakeOldBin;
+        }
+
+        // 3a. Tampered SHA-256 MUST fail and leave existing binary intact!
+        tamperSha.store(true);
+        util::UpgradeOptions uOpts;
+        uOpts.apiBaseOverride = mockBase;
+        uOpts.exePathOverride = fakeExe;
+        uOpts.noRestart = true;
+        uOpts.allowHttpForTest = true;
+        uOpts.skipSmokeTestForTest = true;
+        EXPECT_TRUE(util::runUpgrade(uOpts) != 0, "Upgrade succeeded despite tampered SHA-256!");
+        {
+            std::ifstream ifs(fakeExe, std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(cur == fakeOldBin, "Existing binary was modified on SHA-256 mismatch!");
+        }
+
+        // 3b. Valid SHA-256 + 302 redirect MUST atomically swap binary and save .bak!
+        tamperSha.store(false);
+        EXPECT_TRUE(util::runUpgrade(uOpts) == 0, "Valid atomic self-upgrade failed!");
+        {
+            std::ifstream ifs(fakeExe, std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(cur == fakeNewBin, "Upgraded binary content mismatch!");
+            std::ifstream bfs(fakeExe + ".bak", std::ios::binary);
+            std::string bak((std::istreambuf_iterator<char>(bfs)), {});
+            EXPECT_TRUE(bak == fakeOldBin, "Backup .bak binary content mismatch!");
+        }
+
+        // 3c. Rollback MUST restore original binary cleanly!
+        EXPECT_TRUE(util::runRollback(fakeExe, true) == 0, "runRollback failed!");
+        {
+            std::ifstream ifs(fakeExe, std::ios::binary);
+            std::string cur((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(cur == fakeOldBin, "Rolled-back binary content mismatch!");
+        }
+
+        mSrv.stop();
+        mIo.stop();
+        mThread.join();
+#endif
+
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
     });
 
     // ========================================================================

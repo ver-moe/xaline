@@ -277,6 +277,28 @@ void SqliteStore::releaseMemory() {
     }
 }
 
+SqliteStore::DbHealthInfo SqliteStore::inspectHealth() {
+    ReadLease lease(this);
+    DbHealthInfo info{};
+    {
+        StmtGuard sg;
+        sg.stmt = prepareOrThrow(lease.conn->db, "PRAGMA quick_check(1);");
+        if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            info.quickCheckMsg = colText(sg.stmt, 0);
+            info.quickCheckOk = (info.quickCheckMsg == "ok");
+        }
+    }
+    auto countTable = [&](std::string_view logical) -> int64_t {
+        StmtGuard sg;
+        sg.stmt = prepareOrThrow(lease.conn->db, "SELECT COUNT(*) FROM " + tableName(logical));
+        return (sqlite3_step(sg.stmt) == SQLITE_ROW) ? colInt64(sg.stmt, 0) : 0;
+    };
+    info.comments = countTable("Comment");
+    info.counters = countTable("Counter");
+    info.users = countTable("Users");
+    return info;
+}
+
 void SqliteStore::execSql(sqlite3* conn, const std::string& sql) {
     char* errMsg = nullptr;
     int rc = sqlite3_exec(conn, sql.c_str(), nullptr, nullptr, &errMsg);
