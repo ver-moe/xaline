@@ -119,6 +119,22 @@ xaline/
 
 ## 3. Verified Performance, Compression & Footprint Baselines
 
+### `v0.2.0` Physical-Limit Measurements (Linux 6.6 x86_64 GCC 15.2 Release + Full LTO + `io_uring`)
+- **Stripped binary size (`xaline`, GCC 15.2 LTO + `--gc-sections`)**: **1.7 MiB** (dynamic); static Alpine `musl` single binary + `FROM scratch` Docker image built & verified in CI.
+- **Eco Profile (`--profile eco --unix ...`) Live Memory, Sandbox, Tickless Idle & Gzip Interop**:
+  - Active stack: `profile=eco | io=io_uring | workers=1 | readers=1 | cache=512KiB | readCache=256KiB | gzip=on | sandbox=landlock-v3`
+  - Startup Idle: `VmRSS = 12.38 MiB` | **`RssAnon = 2.03 MiB` (`2,076 KiB`)** | `VmStk = 132 KiB` | `Threads = 2`
+  - **0-Hz Tickless Sleep**: `voluntary_ctxt_switches` delta over 3s idle = **`0`** (startup) and **`0`** (2s post-traffic reclaim)
+  - 500 Simultaneous Keep-Alive `AF_UNIX` Connections: `RssAnon = 3.76 MiB` (`+1.73 MiB` total incl. SQLite + cache)
+  - Pre-Gzipped Comment Thread over `AF_UNIX` (verified with Python `gzip.decompress` + `ETag`/`304`): **`4,381 B` -> `566 B` (`-87.1%` bandwidth / `7.7x` smaller)**
+- **Standalone `bench_server` Throughput (Linux `io_uring`, 16 keep-alive clients, 0 errors)**:
+  - `GET /api/article`: **67,345 req/s** (`avg 216 us`, `p95 270 us`)
+  - `GET /api/comment (raw)`: **62,675 req/s** (`avg 237 us`, `p95 322 us`)
+  - `GET /api/comment (pre-gzip)`: **71,432 req/s** (`avg 222 us`, `p95 292 us` — faster than raw!)
+  - `GET /api/comment (304 Not Modified)`: **74,784 req/s** (`avg 212 us`, `p95 294 us`, 0 bytes body)
+  - `POST /api/article (WAL Group Commit)`: **33,568 req/s** (`avg 220 us`, `p95 366 us`)
+  - Memory (4 workers + 4 readers): Idle (seeded) `RssAnon = 2.75 MiB` (`VmRSS = 12.71 MiB`), After Load `RssAnon = 6.25 MiB` (`VmRSS = 16.97 MiB`).
+
 ### `v0.2.0` Physical-Limit Measurements (Windows x64 MSVC Release + Full LTO)
 - **Executable size (`xaline.exe`, MSVC LTO + `/Gw /Gy /OPT:REF,ICF`)**: **1.24 MiB** (`1,300,480` bytes).
 - **Eco Profile (`--profile eco`) Live Memory & Gzip Interop**:

@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 #include <wincrypt.h>
 #else
+#include <cerrno>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -134,7 +135,11 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
         timeval tv{8, 0};
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (::connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        int connRc = -1;
+        do {
+            connRc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
+        } while (connRc < 0 && errno == EINTR);
+        if (connRc == 0) break;
 #endif
         closeSock(sock);
         sock = kBadSock;
@@ -189,12 +194,19 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
             int n = ssl
                 ? SSL_write(ssl, s.data() + off, static_cast<int>(s.size() - off))
                 : ::send(sock, s.data() + off, static_cast<int>(s.size() - off), 0);
-#else
-            int n = ssl
-                ? SSL_write(ssl, s.data() + off, static_cast<int>(s.size() - off))
-                : static_cast<int>(::send(sock, s.data() + off, s.size() - off, MSG_NOSIGNAL));
-#endif
             if (n <= 0) return false;
+#else
+            int n = 0;
+            if (ssl) {
+                n = SSL_write(ssl, s.data() + off, static_cast<int>(s.size() - off));
+                if (n <= 0) return false;
+            } else {
+                do {
+                    n = static_cast<int>(::send(sock, s.data() + off, s.size() - off, MSG_NOSIGNAL));
+                } while (n < 0 && errno == EINTR);
+                if (n <= 0) return false;
+            }
+#endif
             off += static_cast<std::size_t>(n);
         }
         return true;
@@ -207,7 +219,18 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
         while (true) {
             line.clear();
             while (true) {
-                int n = ssl ? SSL_read(ssl, &c, 1) : static_cast<int>(::recv(sock, &c, 1, 0));
+                int n = 0;
+                if (ssl) {
+                    n = SSL_read(ssl, &c, 1);
+                } else {
+#ifdef _WIN32
+                    n = ::recv(sock, &c, 1, 0);
+#else
+                    do {
+                        n = static_cast<int>(::recv(sock, &c, 1, 0));
+                    } while (n < 0 && errno == EINTR);
+#endif
+                }
                 if (n <= 0) return -1;
                 line.push_back(c);
                 if (c == '\n' || line.size() > 2048) break;

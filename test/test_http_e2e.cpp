@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -63,7 +64,14 @@ static std::string rawTcpExchange(uint16_t port, std::string_view wire) {
     std::string out;
     char buf[4096];
     while (true) {
-        int n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
+        int n = 0;
+#ifdef _WIN32
+        n = ::recv(s, buf, sizeof(buf), 0);
+#else
+        do {
+            n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
+        } while (n < 0 && errno == EINTR);
+#endif
         if (n <= 0) break;
         out.append(buf, static_cast<std::size_t>(n));
     }

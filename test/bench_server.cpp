@@ -16,6 +16,7 @@
 #include <psapi.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -100,7 +101,15 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
             addr.sin_family = AF_INET;
             addr.sin_port = htons(port);
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-            if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            int connRc = 0;
+#ifdef _WIN32
+            connRc = ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+#else
+            do {
+                connRc = ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            } while (connRc != 0 && errno == EINTR);
+#endif
+            if (connRc != 0) {
                 closeSock(s);
                 errors.fetch_add(reqsPerClient);
                 return;
@@ -117,7 +126,11 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
 #ifdef _WIN32
                 if (::send(s, rawReq.data(), static_cast<int>(rawReq.size()), 0) != static_cast<int>(rawReq.size())) {
 #else
-                if (::send(s, rawReq.data(), rawReq.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(rawReq.size())) {
+                ssize_t sent = 0;
+                do {
+                    sent = ::send(s, rawReq.data(), rawReq.size(), MSG_NOSIGNAL);
+                } while (sent < 0 && errno == EINTR);
+                if (sent != static_cast<ssize_t>(rawReq.size())) {
 #endif
                     errors.fetch_add(1);
                     break;
@@ -141,7 +154,14 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
                     if (headerEnd != std::string::npos && recvBuf.size() >= expectedTotal) {
                         break;
                     }
-                    int n = static_cast<int>(::recv(s, tmp, sizeof(tmp), 0));
+                    int n = 0;
+#ifdef _WIN32
+                    n = ::recv(s, tmp, sizeof(tmp), 0);
+#else
+                    do {
+                        n = static_cast<int>(::recv(s, tmp, sizeof(tmp), 0));
+                    } while (n < 0 && errno == EINTR);
+#endif
                     if (n <= 0) {
                         errors.fetch_add(1);
                         goto done_client;

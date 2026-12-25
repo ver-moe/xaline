@@ -126,7 +126,6 @@ class IoContext {
     };
     UringRing mUring;
 
-    std::atomic<bool> mWakePending{false};
     std::mutex mPostMutex;
     std::vector<std::coroutine_handle<>> mPosted;
     std::mutex mWatchMutex;

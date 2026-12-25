@@ -21,6 +21,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -100,7 +101,14 @@ std::string rawTcpExchange(uint16_t port, std::string_view wire) {
     std::string out;
     char buf[4096];
     while (true) {
-        int n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
+        int n = 0;
+#ifdef _WIN32
+        n = ::recv(s, buf, sizeof(buf), 0);
+#else
+        do {
+            n = static_cast<int>(::recv(s, buf, sizeof(buf), 0));
+        } while (n < 0 && errno == EINTR);
+#endif
         if (n <= 0) break;
         out.append(buf, static_cast<std::size_t>(n));
     }
@@ -206,7 +214,14 @@ private:
             std::string line;
             char ch = 0;
             while (true) {
-                int n = static_cast<int>(::recv(c, &ch, 1, 0));
+                int n = 0;
+#ifdef _WIN32
+                n = ::recv(c, &ch, 1, 0);
+#else
+                do {
+                    n = static_cast<int>(::recv(c, &ch, 1, 0));
+                } while (n < 0 && errno == EINTR);
+#endif
                 if (n <= 0) return std::nullopt;
                 line.push_back(ch);
                 if (ch == '\n' || line.size() > 8192) return line;
@@ -360,7 +375,14 @@ private:
         std::size_t hdrEnd = std::string::npos;
         std::size_t contentLen = 0;
         while (true) {
-            int n = static_cast<int>(::recv(c, buf, sizeof(buf), 0));
+            int n = 0;
+#ifdef _WIN32
+            n = ::recv(c, buf, sizeof(buf), 0);
+#else
+            do {
+                n = static_cast<int>(::recv(c, buf, sizeof(buf), 0));
+            } while (n < 0 && errno == EINTR);
+#endif
             if (n <= 0) break;
             raw.append(buf, static_cast<std::size_t>(n));
             if (hdrEnd == std::string::npos) {
@@ -953,10 +975,15 @@ int main() {
     // [BUG] Recent comments count parameter ignored
     runIssue("#433", "closed", "Recent comments ?type=recent&count=N ignores count limit", [&] {
         for (int i = 0; i < 4; ++i) {
-            runtime::HttpClient::postJson(
-                srv.base + "/api/comment",
-                "{\"comment\":\"Recent " + std::to_string(i) + "\",\"url\":\"/issue/433\",\"nick\":\"R" + std::to_string(i) + "\"}"
-            );
+            std::string num = std::to_string(i);
+            std::string payload;
+            payload.reserve(64);
+            payload += "{\"comment\":\"Recent ";
+            payload += num;
+            payload += "\",\"url\":\"/issue/433\",\"nick\":\"R";
+            payload += num;
+            payload += "\"}";
+            runtime::HttpClient::postJson(srv.base + "/api/comment", payload);
         }
         auto r = runtime::HttpClient::get(srv.base + "/api/comment?type=recent&count=2");
         yyjson_val* arr = yyjson_obj_get(json::ReadDoc::parse(r.body).root(), "data");
@@ -2945,7 +2972,10 @@ int main() {
             std::string resp;
             char buf[2048];
             while (true) {
-                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                ssize_t n = 0;
+                do {
+                    n = ::recv(cfd, buf, sizeof(buf), 0);
+                } while (n < 0 && errno == EINTR);
                 if (n <= 0) break;
                 resp.append(buf, static_cast<std::size_t>(n));
             }

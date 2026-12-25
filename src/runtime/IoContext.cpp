@@ -284,7 +284,7 @@ void IoContext::uringQueuePollRemove(uint64_t targetUserData) noexcept {
 }
 
 void IoContext::wakeLoop() noexcept {
-    if (mWakeFd >= 0 && !mWakePending.exchange(true, std::memory_order_seq_cst)) {
+    if (mWakeFd >= 0) {
         uint64_t one = 1;
         ssize_t ignored = ::write(mWakeFd, &one, sizeof(one));
         (void)ignored;
@@ -777,7 +777,6 @@ void IoContext::runIoUring() {
 
             if (ud == kUringTagCancel) continue;
             if (ud == kUringTagWake) {
-                mWakePending.store(false, std::memory_order_seq_cst);
                 uint64_t val = 0;
                 ssize_t ignored = ::read(mWakeFd, &val, sizeof(val));
                 (void)ignored;
@@ -912,7 +911,6 @@ void IoContext::run() {
             uint32_t evMask = events[static_cast<std::size_t>(i)].events;
 
             if (fd == mWakeFd) {
-                mWakePending.store(false, std::memory_order_seq_cst);
                 uint64_t val = 0;
                 ssize_t ignored = ::read(mWakeFd, &val, sizeof(val));
                 (void)ignored;

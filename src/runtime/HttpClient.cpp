@@ -128,19 +128,27 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
 #else
         int flags = fcntl(sock, F_GETFL, 0);
         if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-        int rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
+        int rc = -1;
+        do {
+            rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
         if (rc < 0 && errno == EINPROGRESS) {
-            fd_set writeSet;
-            FD_ZERO(&writeSet);
-            FD_SET(sock, &writeSet);
-            timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-            int sel = ::select(sock + 1, nullptr, &writeSet, nullptr, &tv);
-            int soErr = 0;
-            socklen_t soLen = sizeof(soErr);
-            if (sel > 0 && FD_ISSET(sock, &writeSet) &&
-                getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
-                rc = 0;
-            }
+            int sel = -1;
+            do {
+                fd_set writeSet;
+                FD_ZERO(&writeSet);
+                FD_SET(sock, &writeSet);
+                timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+                sel = ::select(sock + 1, nullptr, &writeSet, nullptr, &tv);
+                if (sel > 0 && FD_ISSET(sock, &writeSet)) {
+                    int soErr = 0;
+                    socklen_t soLen = sizeof(soErr);
+                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                        rc = 0;
+                    }
+                    break;
+                }
+            } while (sel < 0 && errno == EINTR);
         }
         if (rc == 0) {
             if (flags >= 0) fcntl(sock, F_SETFL, flags);
@@ -219,12 +227,19 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
             int chunk = static_cast<int>(std::min<std::size_t>(len - off, 16384));
 #ifdef _WIN32
             int n = ssl ? SSL_write(ssl, data + off, chunk) : ::send(sock, data + off, chunk, 0);
-#else
-            int n = ssl
-                ? SSL_write(ssl, data + off, chunk)
-                : static_cast<int>(::send(sock, data + off, static_cast<std::size_t>(chunk), MSG_NOSIGNAL));
-#endif
             if (n <= 0) return false;
+#else
+            int n = 0;
+            if (ssl) {
+                n = SSL_write(ssl, data + off, chunk);
+                if (n <= 0) return false;
+            } else {
+                do {
+                    n = static_cast<int>(::send(sock, data + off, static_cast<std::size_t>(chunk), MSG_NOSIGNAL));
+                } while (n < 0 && errno == EINTR);
+                if (n <= 0) return false;
+            }
+#endif
             off += static_cast<std::size_t>(n);
         }
         return true;
@@ -234,7 +249,12 @@ ClientResponse HttpClient::send(const ClientRequest& req) {
 #ifdef _WIN32
         return ssl ? SSL_read(ssl, buf, static_cast<int>(cap)) : ::recv(sock, buf, static_cast<int>(cap), 0);
 #else
-        return ssl ? SSL_read(ssl, buf, static_cast<int>(cap)) : static_cast<int>(::recv(sock, buf, cap, 0));
+        if (ssl) return SSL_read(ssl, buf, static_cast<int>(cap));
+        int n = 0;
+        do {
+            n = static_cast<int>(::recv(sock, buf, cap, 0));
+        } while (n < 0 && errno == EINTR);
+        return n;
 #endif
     };
 
