@@ -28,7 +28,7 @@ class SqliteStore {
     struct PooledConn {
         sqlite3* db = nullptr;
         std::unordered_map<std::string, sqlite3_stmt*> stmtCache;
-        static constexpr std::size_t kMaxCachedStmts = 48;
+        static constexpr std::size_t kMaxCachedStmts = 64;
 
         ~PooledConn() { close(); }
         operator sqlite3*() const noexcept { return db; }
@@ -59,10 +59,13 @@ class SqliteStore {
     std::deque<PooledConn*> mReadPool;
     std::vector<std::unique_ptr<PooledConn>> mAllReadConns;
 
-    // Cached known column names per table (for dynamic counter/oauth columns)
+    // Cached known column names & lowercase->canonical column maps per table
     mutable std::mutex mSchemaMutex;
     std::unordered_set<std::string> mCounterCols;
     std::unordered_set<std::string> mUserCols;
+    std::unordered_map<std::string, std::string> mCommentColMap;
+    std::unordered_map<std::string, std::string> mCounterColMap;
+    std::unordered_map<std::string, std::string> mUserColMap;
     bool mCounterUrlUnique = false;
 
     // Monotonic write generation counters for strongly-consistent public GET cache invalidation
@@ -236,8 +239,16 @@ public:
     bool emailExistsForOtherUser(std::string_view email, std::string_view excludeUserId);
 
     // --- Admin Database Export / Import / Update / Clear ---
+    struct BulkImportResult {
+        int64_t comments = 0;
+        int64_t counters = 0;
+        int64_t users = 0;
+        int64_t relationships = 0;
+    };
     std::string exportAllTablesJson(int64_t nowMs);
     std::string importRowJson(std::string_view tableName, yyjson_val* obj);
+    std::string importRowsBatchJson(std::string_view tableName, yyjson_val* rowsArr);
+    BulkImportResult importBackupJson(yyjson_val* backupRoot);
     std::string updateRowJson(std::string_view tableName, std::string_view objectId, yyjson_val* obj);
     void clearTable(std::string_view tableName);
 
@@ -246,6 +257,23 @@ private:
     sqlite3* openConnection(bool readOnly);
     void execSql(sqlite3* conn, const std::string& sql);
     void refreshSchemaColumns();
+    const std::unordered_map<std::string, std::string>& canonicalColsForTableLocked(std::string_view logical) const;
+    std::optional<std::string> findUserIdByEmailLocked(std::string_view email);
+    std::string importRowJsonLocked(
+        std::string_view logicalTable,
+        yyjson_val* obj,
+        bool returnFullRow,
+        const std::string& nowIso,
+        const std::string* overrideUserId = nullptr,
+        bool skipRelFields = false
+    );
+    std::string updateRowJsonLocked(
+        std::string_view logicalTable,
+        std::string_view objectId,
+        yyjson_val* obj,
+        bool returnFullRow,
+        const std::string& nowIso
+    );
     bool ensureCounterColumn(std::string_view col);
     bool ensureUserOAuthColumn(std::string_view col);
     static CommentRow readCommentRow(sqlite3_stmt* stmt);

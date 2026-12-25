@@ -3021,6 +3021,209 @@ int main() {
 #endif
     });
 
+    runIssue("BULK-IMPORT-E2E", "fixed", "Atomic single-transaction bulk /api/db import (250 rows, relationships, dup Counters, batch array)", [&] {
+        Config bCfg;
+        bCfg.disableOAuthDiscovery = true;
+        TestServer bSrv(bCfg);
+
+        std::string firstAdminId;
+        std::string firstTok = bSrv.registerAndLogin("bulk-admin@site.com", "AdminPass123", "BulkAdmin", &firstAdminId);
+        std::string guestTok = bSrv.registerAndLogin("bulk-guest@site.com", "GuestPass123", "BulkGuest");
+
+        // 1. Non-admin / anonymous must be rejected from POST /api/db?mode=bulk
+        auto rUnauth = bSrv.sendJson("POST", "/api/db?mode=bulk", R"({"type":"waline","tables":[],"data":{}})");
+        EXPECT_TRUE(rUnauth.status == 401, "Anonymous bulk import must return 401");
+        auto rForbid = bSrv.sendJson("POST", "/api/db?mode=bulk", R"({"type":"waline","tables":[],"data":{}})",
+                                     {{"Authorization", "Bearer " + guestTok}});
+        EXPECT_TRUE(rForbid.status == 403, "Guest bulk import must return 403");
+
+        // 2. Build realistic 250-row Waline backup (150 Comments with replies + 95 Counters with dup URLs + 5 Users)
+        //    Including PG lowercase columns, LeanCloud Date object, status:null, empty-email OAuth user, and UTF-8 BOM!
+        std::string pwHash = crypto::hashPassword("ImportedPass123");
+        json::WriteDoc bk;
+        yyjson_mut_val* root = bk.obj();
+        bk.addStr(root, "type", "waline");
+        bk.addInt(root, "version", 1);
+        yyjson_mut_val* tables = bk.arr();
+        bk.appendStr(tables, "Comment");
+        bk.appendStr(tables, "Counter");
+        bk.appendStr(tables, "Users");
+        bk.addVal(root, "tables", tables);
+
+        yyjson_mut_val* dataObj = bk.obj();
+
+        // 5 Users: 1 matches existing admin email (update), 1 new admin (PG lowercase), 1 empty-email OAuth, 2 guests
+        yyjson_mut_val* usersArr = bk.arr();
+        {
+            auto* u0 = bk.obj();
+            bk.addStr(u0, "objectId", "old-u-admin");
+            bk.addStr(u0, "email", "BULK-ADMIN@site.com");
+            bk.addStr(u0, "display_name", "BulkAdminRenamed");
+            bk.addNull(u0, "password");
+            bk.addStr(u0, "type", "administrator");
+            bk.addStr(u0, "label", "Owner");
+            bk.appendVal(usersArr, u0);
+
+            auto* u1 = bk.obj();
+            bk.addStr(u1, "objectid", "old-u-pg");
+            bk.addStr(u1, "email", "pg-imported@site.com");
+            bk.addStr(u1, "display_name", "PgImported");
+            bk.addStr(u1, "password", pwHash);
+            bk.addStr(u1, "type", "administrator");
+            bk.addStr(u1, "createdat", "2023-01-01T00:00:00.000Z");
+            bk.addStr(u1, "updatedat", "2023-01-01T00:00:00.000Z");
+            bk.appendVal(usersArr, u1);
+
+            auto* u2 = bk.obj();
+            bk.addStr(u2, "objectId", "old-u-oauth");
+            bk.addStr(u2, "email", "");
+            bk.addStr(u2, "display_name", "OAuthOnly");
+            bk.addStr(u2, "github", "88888");
+            bk.addStr(u2, "type", "guest");
+            bk.appendVal(usersArr, u2);
+
+            for (int i = 0; i < 2; ++i) {
+                auto* ug = bk.obj();
+                bk.addStr(ug, "objectId", "old-u-g" + std::to_string(i));
+                bk.addStr(ug, "email", "g" + std::to_string(i) + "@site.com");
+                bk.addStr(ug, "display_name", "Guest" + std::to_string(i));
+                bk.addStr(ug, "password", pwHash);
+                bk.addStr(ug, "type", "guest");
+                bk.appendVal(usersArr, ug);
+            }
+        }
+        bk.addVal(dataObj, "Users", usersArr);
+
+        // 95 Counters (including 2 duplicate rows for "/dup-url" to test additive merge)
+        yyjson_mut_val* cntArr = bk.arr();
+        for (int i = 0; i < 93; ++i) {
+            auto* c = bk.obj();
+            bk.addStr(c, "objectId", "cnt-" + std::to_string(i));
+            bk.addStr(c, "url", "/post/" + std::to_string(i));
+            bk.addInt(c, "time", i + 1);
+            bk.addInt(c, "reaction0", i % 4);
+            bk.appendVal(cntArr, c);
+        }
+        {
+            auto* d1 = bk.obj();
+            bk.addStr(d1, "objectId", "cnt-dup1");
+            bk.addStr(d1, "url", "/dup-url");
+            bk.addInt(d1, "time", 12);
+            bk.addInt(d1, "reaction0", 3);
+            bk.appendVal(cntArr, d1);
+
+            auto* d2 = bk.obj();
+            bk.addStr(d2, "objectId", "cnt-dup2");
+            bk.addStr(d2, "url", "/dup-url");
+            bk.addInt(d2, "TIME", 8);
+            bk.addInt(d2, "reaction9", 5);
+            bk.appendVal(cntArr, d2);
+        }
+        bk.addVal(dataObj, "Counter", cntArr);
+
+        // 150 Comments: 50 roots + 100 replies (including out-of-order reply referencing later root + status:null + LeanCloud Date)
+        yyjson_mut_val* cmtArr = bk.arr();
+        // Put one reply BEFORE its parent root to prove order-independent Pass 2 relationship reconstruction!
+        {
+            auto* earlyReply = bk.obj();
+            bk.addStr(earlyReply, "objectId", "old-c-early-reply");
+            bk.addStr(earlyReply, "url", "/bulk-tree");
+            bk.addStr(earlyReply, "nick", "EarlyReplier");
+            bk.addStr(earlyReply, "comment", "Out-of-order reply");
+            bk.addNull(earlyReply, "status");
+            bk.addStr(earlyReply, "pid", "old-c-root-0");
+            bk.addStr(earlyReply, "rid", "old-c-root-0");
+            bk.addStr(earlyReply, "user_id", "old-u-admin");
+            auto* lcDate = bk.obj();
+            bk.addStr(lcDate, "__type", "Date");
+            bk.addStr(lcDate, "iso", "2023-07-01T12:00:00.000Z");
+            bk.addVal(earlyReply, "insertedAt", lcDate);
+            bk.appendVal(cmtArr, earlyReply);
+        }
+        for (int i = 0; i < 50; ++i) {
+            auto* r = bk.obj();
+            bk.addStr(r, "objectId", "old-c-root-" + std::to_string(i));
+            bk.addStr(r, "url", i == 0 ? "/bulk-tree" : ("/post/" + std::to_string(i)));
+            bk.addStr(r, "nick", "Root" + std::to_string(i));
+            bk.addStr(r, "comment", "Root comment " + std::to_string(i));
+            bk.addStr(r, "status", "approved");
+            if (i == 0) bk.addStr(r, "user_id", "old-u-pg");
+            bk.appendVal(cmtArr, r);
+        }
+        for (int i = 0; i < 99; ++i) {
+            auto* ch = bk.obj();
+            bk.addStr(ch, "objectId", "old-c-ch-" + std::to_string(i));
+            bk.addStr(ch, "url", "/post/" + std::to_string((i % 49) + 1));
+            bk.addStr(ch, "nick", "Child" + std::to_string(i));
+            bk.addStr(ch, "comment", "Reply comment " + std::to_string(i));
+            bk.addStr(ch, "status", "approved");
+            std::string parentOldId = "old-c-root-" + std::to_string((i % 49) + 1);
+            bk.addStr(ch, "pid", parentOldId);
+            bk.addStr(ch, "rid", parentOldId);
+            bk.addStr(ch, "user_id", "old-u-admin");
+            bk.appendVal(cmtArr, ch);
+        }
+        bk.addVal(dataObj, "Comment", cmtArr);
+        bk.addVal(root, "data", dataObj);
+        bk.setRoot(root);
+
+        // Prepend UTF-8 BOM to also test BOM tolerance
+        std::string payload = std::string("\xEF\xBB\xBF") + bk.dump();
+        auto rBulk = bSrv.sendJson("POST", "/api/db?mode=bulk", payload, {{"Authorization", "Bearer " + firstTok}});
+        EXPECT_TRUE(rBulk.status == 200, "Bulk import failed: " + rBulk.body);
+        auto bulkDoc = json::ReadDoc::parse(rBulk.body);
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(bulkDoc.root(), "errno")) == 0, "Bulk errno != 0: " + rBulk.body);
+        yyjson_val* bd = yyjson_obj_get(bulkDoc.root(), "data");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(bd, "total")) == 250 &&
+                    *json::asInt(yyjson_obj_get(bd, "relationships")) == 100,
+                    "Unexpected bulk summary: " + rBulk.body);
+
+        // 3. Verify reconstructed tree (/bulk-tree has 1 root + 1 out-of-order child with remapped user_id!)
+        auto rTree = runtime::HttpClient::get(bSrv.base + "/api/comment?path=%2Fbulk-tree");
+        auto treeDoc = json::ReadDoc::parse(rTree.body);
+        yyjson_val* roots = yyjson_obj_get(yyjson_obj_get(treeDoc.root(), "data"), "data");
+        EXPECT_TRUE(yyjson_arr_size(roots) == 1, "Expected 1 root on /bulk-tree: " + rTree.body);
+        yyjson_val* root0 = yyjson_arr_get_first(roots);
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(root0, "nick")) == "PgImported",
+                    "Root user_id not remapped to PgImported: " + rTree.body);
+        yyjson_val* kids = yyjson_obj_get(root0, "children");
+        EXPECT_TRUE(yyjson_arr_size(kids) == 1, "Out-of-order reply relationship missing: " + rTree.body);
+        yyjson_val* kid0 = yyjson_arr_get_first(kids);
+        EXPECT_TRUE(*json::asString(yyjson_obj_get(kid0, "nick")) == "BulkAdminRenamed" &&
+                    *json::asString(yyjson_obj_get(kid0, "label")) == "Owner",
+                    "Reply user_id not remapped to existing admin: " + rTree.body);
+
+        // 4. Verify additive duplicate Counter merge (/dup-url: time=20, reaction0=3, reaction9=5)
+        auto rDup = runtime::HttpClient::get(bSrv.base + "/api/article?path=%2Fdup-url&type=time,reaction0,reaction9");
+        auto dupDoc = json::ReadDoc::parse(rDup.body);
+        yyjson_val* dupObj = yyjson_arr_get_first(yyjson_obj_get(dupDoc.root(), "data"));
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(dupObj, "time")) == 20 &&
+                    *json::asInt(yyjson_obj_get(dupObj, "reaction0")) == 3 &&
+                    *json::asInt(yyjson_obj_get(dupObj, "reaction9")) == 5,
+                    "Bulk duplicate Counter merge mismatch: " + rDup.body);
+
+        // 5. Verify imported PG admin can log in with preserved password
+        auto rPgLogin = bSrv.sendJson("POST", "/api/token", R"({"email":"pg-imported@site.com","password":"ImportedPass123"})");
+        EXPECT_TRUE(*json::asInt(yyjson_obj_get(json::ReadDoc::parse(rPgLogin.body).root(), "errno")) == 0,
+                    "PG imported admin login failed: " + rPgLogin.body);
+
+        // 6. Verify table-level JSON array batch POST /api/db?table=Counter
+        auto rArrBatch = bSrv.sendJson(
+            "POST", "/api/db?table=Counter",
+            R"([{"url":"/batch-a","time":7},{"url":"/batch-b","time":9}])",
+            {{"Authorization", "Bearer " + firstTok}}
+        );
+        EXPECT_TRUE(rArrBatch.status == 200, "Table array batch failed: " + rArrBatch.body);
+        auto abDoc = json::ReadDoc::parse(rArrBatch.body);
+        EXPECT_TRUE(yyjson_arr_size(yyjson_obj_get(abDoc.root(), "data")) == 2,
+                    "Expected 2 inserted rows from array batch: " + rArrBatch.body);
+
+        // 7. Verify /ui/migration HTML contains bulk import accelerator hook
+        auto rUi = runtime::HttpClient::get(bSrv.base + "/ui/migration");
+        EXPECT_TRUE(rUi.status == 200 && rUi.body.find("db?mode=bulk") != std::string::npos,
+                    "/ui/migration missing bulk import accelerator");
+    });
+
     // ========================================================================
     // Final Summary
     // ========================================================================

@@ -479,12 +479,15 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             dataLen += rr.bytes;
         }
 
-        // Read body if present
+        // Read body if present (allow larger payload up to maxDbBodyBytes exclusively for /api/db bulk imports)
+        const bool isDbRoute = req.rawTarget == "/api/db" || req.rawTarget.starts_with("/api/db?") ||
+                               req.rawTarget == "/db" || req.rawTarget.starts_with("/db?");
+        const std::size_t effectiveMaxBody = isDbRoute ? mOpts.maxDbBodyBytes : mOpts.maxBodyBytes;
         std::size_t consumedTotal = static_cast<std::size_t>(head.headerBytes);
         if (head.isChunked) {
             auto cr = co_await readChunkedBody(
                 sock, readBuf.buf, dataLen, static_cast<std::size_t>(head.headerBytes),
-                mOpts.maxBodyBytes, mOpts.readTimeoutSec * 1000, req.body
+                effectiveMaxBody, mOpts.readTimeoutSec * 1000, req.body
             );
             if (cr.errorCode == -1) co_return;
             if (cr.errorCode != 0) {
@@ -493,7 +496,7 @@ coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
             }
             consumedTotal = 0; // already shifted
         } else if (head.hasContentLength && head.contentLength > 0) {
-            if (head.contentLength > mOpts.maxBodyBytes) {
+            if (head.contentLength > effectiveMaxBody) {
                 co_await sendQuickError(413, "Payload Too Large");
                 co_return;
             }

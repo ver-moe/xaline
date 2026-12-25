@@ -407,21 +407,45 @@ void SqliteStore::refreshSchemaColumns() {
     std::lock_guard slock(mSchemaMutex);
     mCounterCols.clear();
     mUserCols.clear();
+    mCommentColMap.clear();
+    mCounterColMap.clear();
+    mUserColMap.clear();
 
+    {
+        StmtGuard sg;
+        sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + tableName("Comment") + ");");
+        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+            std::string col = colText(sg.stmt, 1);
+            mCommentColMap[util::toLower(col)] = std::move(col);
+        }
+    }
     {
         StmtGuard sg;
         sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + tableName("Counter") + ");");
         while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-            mCounterCols.insert(colText(sg.stmt, 1));
+            std::string col = colText(sg.stmt, 1);
+            mCounterCols.insert(col);
+            mCounterColMap[util::toLower(col)] = std::move(col);
         }
     }
     {
         StmtGuard sg;
         sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + tableName("Users") + ");");
         while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-            mUserCols.insert(colText(sg.stmt, 1));
+            std::string col = colText(sg.stmt, 1);
+            mUserCols.insert(col);
+            mUserColMap[util::toLower(col)] = std::move(col);
         }
     }
+}
+
+const std::unordered_map<std::string, std::string>& SqliteStore::canonicalColsForTableLocked(
+    std::string_view logical
+) const {
+    if (logical == "Comment") return mCommentColMap;
+    if (logical == "Counter") return mCounterColMap;
+    if (logical == "Users") return mUserColMap;
+    throw std::invalid_argument("Unsupported table: " + std::string(logical));
 }
 
 bool SqliteStore::hasCounterColumn(std::string_view col) const {
@@ -2492,24 +2516,85 @@ static bool isNotNullColumn(std::string_view logicalTable, std::string_view low)
     return false;
 }
 
-std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val* obj) {
-    std::lock_guard lock(mWriteMutex);
-    const std::string t = tableName(logicalTable);
+static std::string jsonValToIdStr(yyjson_val* v) {
+    if (!v || yyjson_is_null(v)) return {};
+    if (yyjson_is_str(v)) return std::string(yyjson_get_str(v), yyjson_get_len(v));
+    if (yyjson_is_sint(v)) return std::to_string(yyjson_get_sint(v));
+    if (yyjson_is_uint(v)) return std::to_string(yyjson_get_uint(v));
+    return {};
+}
 
-    // Map lowercase column name -> canonical SQLite column name (SQLite columns are case-insensitive)
-    std::unordered_map<std::string, std::string> canonicalCols;
-    {
-        StmtGuard sg;
-        sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + t + ");");
-        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-            std::string col = colText(sg.stmt, 1);
-            canonicalCols[util::toLower(col)] = std::move(col);
+static std::string extractObjectIdStr(yyjson_val* obj) {
+    if (!obj || !yyjson_is_obj(obj)) return {};
+    if (yyjson_val* v = yyjson_obj_get(obj, "objectId")) {
+        std::string s = jsonValToIdStr(v);
+        if (!s.empty()) return s;
+    }
+    if (yyjson_val* v = yyjson_obj_get(obj, "objectid")) {
+        std::string s = jsonValToIdStr(v);
+        if (!s.empty()) return s;
+    }
+    if (yyjson_val* v = yyjson_obj_get(obj, "id")) {
+        std::string s = jsonValToIdStr(v);
+        if (!s.empty()) return s;
+    }
+    return {};
+}
+
+static std::string extractFieldCI(yyjson_val* obj, std::string_view lowerKey) {
+    if (!obj || !yyjson_is_obj(obj)) return {};
+    if (yyjson_val* direct = yyjson_obj_getn(obj, lowerKey.data(), lowerKey.size())) {
+        return jsonValToIdStr(direct);
+    }
+    std::size_t idx = 0, max = 0;
+    yyjson_val *key = nullptr, *val = nullptr;
+    yyjson_obj_foreach(obj, idx, max, key, val) {
+        std::string_view k(yyjson_get_str(key), yyjson_get_len(key));
+        if (util::iequals(k, lowerKey)) {
+            return jsonValToIdStr(val);
         }
     }
+    return {};
+}
 
-    std::vector<std::string> cols;
-    std::vector<yyjson_val*> vals;
+std::optional<std::string> SqliteStore::findUserIdByEmailLocked(std::string_view email) {
+    email = util::trimView(email);
+    if (email.empty()) return std::nullopt;
+    CachedStmt sg(
+        mWriteConn,
+        "SELECT \"id\" FROM " + tableName("Users") + " WHERE LOWER(\"email\") = LOWER(?) LIMIT 1"
+    );
+    bindText(sg.stmt, 1, email);
+    if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        std::string id = colText(sg.stmt, 0);
+        drainStmt(sg.stmt);
+        return id;
+    }
+    return std::nullopt;
+}
+
+std::string SqliteStore::importRowJsonLocked(
+    std::string_view logicalTable,
+    yyjson_val* obj,
+    bool returnFullRow,
+    const std::string& nowIso,
+    const std::string* overrideUserId,
+    bool skipRelFields
+) {
+    const std::string t = tableName(logicalTable);
+    const auto* canonicalCols = &canonicalColsForTableLocked(logicalTable);
+
+    struct ColBind {
+        std::string col;
+        yyjson_val* jsonVal = nullptr;
+        std::string textVal;
+        bool isJson = true;
+    };
+
+    std::vector<ColBind> entries;
+    entries.reserve(20);
     std::unordered_set<std::string> seenLower;
+    seenLower.reserve(24);
     bool hasCreated = false, hasUpdated = false, hasStatus = false;
     bool hasDisplayName = false, hasEmail = false, hasPassword = false, hasType = false;
     bool hasNonNullUrl = false;
@@ -2520,25 +2605,26 @@ std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val
         std::string_view k(yyjson_get_str(key), yyjson_get_len(key));
         std::string low = util::toLower(k);
         if (low == "objectid" || low == "id") continue;
+        if (skipRelFields && (low == "rid" || low == "pid" || low == "user_id")) continue;
         if (seenLower.contains(low)) continue;
 
-        auto it = canonicalCols.find(low);
-        if (it == canonicalCols.end()) {
+        auto it = canonicalCols->find(low);
+        if (it == canonicalCols->end()) {
             if (logicalTable == "Counter" && util::isValidCounterType(k)) {
                 if (ensureCounterColumn(k)) {
-                    canonicalCols[low] = std::string(k);
-                    it = canonicalCols.find(low);
+                    canonicalCols = &canonicalColsForTableLocked(logicalTable);
+                    it = canonicalCols->find(low);
                 }
             } else if (logicalTable == "Users" &&
                        !isNonOAuthUserMetadataKey(low) &&
                        util::isValidOAuthProviderName(k)) {
                 if (ensureUserOAuthColumn(k)) {
-                    canonicalCols[low] = std::string(k);
-                    it = canonicalCols.find(low);
+                    canonicalCols = &canonicalColsForTableLocked(logicalTable);
+                    it = canonicalCols->find(low);
                 }
             }
         }
-        if (it == canonicalCols.end()) continue;
+        if (it == canonicalCols->end()) continue;
 
         // Skip JSON null on NOT NULL columns so schema/import defaults apply cleanly (#3006)
         if (yyjson_is_null(val) && isNotNullColumn(logicalTable, low)) {
@@ -2555,44 +2641,46 @@ std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val
         else if (low == "type") hasType = true;
         else if (low == "url" && !yyjson_is_null(val)) hasNonNullUrl = true;
 
-        cols.push_back(it->second);
-        vals.push_back(val);
+        entries.push_back({it->second, val, {}, true});
     }
 
-    std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
-    std::vector<std::pair<std::string, std::string>> defaults;
-    if (!hasCreated && canonicalCols.contains("createdat")) {
-        defaults.emplace_back(canonicalCols["createdat"], nowIso);
+    if (overrideUserId && !overrideUserId->empty()) {
+        if (auto it = canonicalCols->find("user_id"); it != canonicalCols->end() && !seenLower.contains("user_id")) {
+            entries.push_back({it->second, nullptr, *overrideUserId, false});
+        }
     }
-    if (!hasUpdated && canonicalCols.contains("updatedat")) {
-        defaults.emplace_back(canonicalCols["updatedat"], nowIso);
-    }
-    if (logicalTable == "Comment" && !hasStatus && canonicalCols.contains("status")) {
-        defaults.emplace_back(canonicalCols["status"], "approved");
-    }
+
+    auto addDefault = [&](const char* lowKey, const std::string& valStr) {
+        if (auto it = canonicalCols->find(lowKey); it != canonicalCols->end()) {
+            entries.push_back({it->second, nullptr, valStr, false});
+        }
+    };
+    if (!hasCreated) addDefault("createdat", nowIso);
+    if (!hasUpdated) addDefault("updatedat", nowIso);
+    if (logicalTable == "Comment" && !hasStatus) addDefault("status", "approved");
     if (logicalTable == "Users") {
-        if (!hasDisplayName && canonicalCols.contains("display_name")) {
-            defaults.emplace_back(canonicalCols["display_name"], "");
-        }
-        if (!hasEmail && canonicalCols.contains("email")) {
-            defaults.emplace_back(canonicalCols["email"], "");
-        }
-        if (!hasPassword && canonicalCols.contains("password")) {
-            defaults.emplace_back(canonicalCols["password"], "");
-        }
-        if (!hasType && canonicalCols.contains("type")) {
-            defaults.emplace_back(canonicalCols["type"], "guest");
-        }
+        if (!hasDisplayName) addDefault("display_name", "");
+        if (!hasEmail) addDefault("email", "");
+        if (!hasPassword) addDefault("password", "");
+        if (!hasType) addDefault("type", "guest");
     }
+
+    if (entries.empty()) {
+        throw std::runtime_error("No importable columns provided");
+    }
+
+    // Sort columns deterministically so CachedStmt achieves ~100% hit rate regardless of JSON key ordering
+    std::sort(entries.begin(), entries.end(), [](const ColBind& a, const ColBind& b) {
+        return a.col < b.col;
+    });
 
     std::string colSql;
-    for (const auto& c : cols) {
-        if (!colSql.empty()) colSql += ",";
-        colSql += "\"" + c + "\"";
-    }
-    for (const auto& [c, _] : defaults) {
-        if (!colSql.empty()) colSql += ",";
-        colSql += "\"" + c + "\"";
+    colSql.reserve(entries.size() * 14);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) colSql.push_back(',');
+        colSql.push_back('"');
+        colSql += entries[i].col;
+        colSql.push_back('"');
     }
 
     // Official Waline exports (LeanCloud/MySQL/PG/SQLite) may contain duplicate Counter rows
@@ -2600,65 +2688,75 @@ std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val
     std::string conflictSql;
     if (logicalTable == "Counter" && mCounterUrlUnique && hasNonNullUrl) {
         std::string updates;
-        for (const auto& c : cols) {
-            std::string clow = util::toLower(c);
+        for (const auto& e : entries) {
+            if (!e.isJson) continue;
+            std::string clow = util::toLower(e.col);
             if (clow == "url" || clow == "createdat" || clow == "updatedat") continue;
             if (!updates.empty()) updates += ", ";
-            updates += "\"" + c + "\" = COALESCE(CAST(" + t + ".\"" + c +
-                       "\" AS INTEGER), 0) + COALESCE(CAST(excluded.\"" + c + "\" AS INTEGER), 0)";
+            updates += "\"" + e.col + "\" = COALESCE(CAST(" + t + ".\"" + e.col +
+                       "\" AS INTEGER), 0) + COALESCE(CAST(excluded.\"" + e.col + "\" AS INTEGER), 0)";
         }
-        if (canonicalCols.contains("updatedat")) {
+        if (auto itUpd = canonicalCols->find("updatedat"); itUpd != canonicalCols->end()) {
             if (!updates.empty()) updates += ", ";
-            const std::string& updCol = canonicalCols["updatedat"];
-            updates += "\"" + updCol + "\" = excluded.\"" + updCol + "\"";
+            updates += "\"" + itUpd->second + "\" = excluded.\"" + itUpd->second + "\"";
         }
         if (!updates.empty()) {
-            conflictSql = " ON CONFLICT(\"" + canonicalCols["url"] + "\") DO UPDATE SET " + updates;
+            if (auto itUrl = canonicalCols->find("url"); itUrl != canonicalCols->end()) {
+                conflictSql = " ON CONFLICT(\"" + itUrl->second + "\") DO UPDATE SET " + updates;
+            }
         }
     }
 
-    std::size_t totalParams = cols.size() + defaults.size();
-    if (totalParams == 0) {
-        throw std::runtime_error("No importable columns provided");
-    }
-    StmtGuard sg;
-    sg.stmt = prepareOrThrow(
-        mWriteConn,
-        "INSERT INTO " + t + " (" + colSql + ") VALUES (" + makePlaceholders(totalParams) + ")" +
-        conflictSql + " RETURNING *"
-    );
-    int bIdx = 1;
-    for (yyjson_val* v : vals) bindJsonVal(sg.stmt, bIdx++, v);
-    for (const auto& [_, s] : defaults) bindText(sg.stmt, bIdx++, s);
+    std::string sql = "INSERT INTO " + t + " (" + colSql + ") VALUES (" +
+                      makePlaceholders(entries.size()) + ")" + conflictSql +
+                      (returnFullRow ? " RETURNING *" : "");
 
-    if (sqlite3_step(sg.stmt) != SQLITE_ROW) {
+    CachedStmt sg(mWriteConn, sql);
+    int bIdx = 1;
+    for (const auto& e : entries) {
+        if (e.isJson) bindJsonVal(sg.stmt, bIdx++, e.jsonVal);
+        else bindText(sg.stmt, bIdx++, e.textVal);
+    }
+
+    if (returnFullRow) {
+        if (sqlite3_step(sg.stmt) != SQLITE_ROW) {
+            sqlite3_clear_bindings(sg.stmt);
+            throw std::runtime_error(std::string("Import row failed: ") + sqlite3_errmsg(mWriteConn));
+        }
+        json::WriteDoc doc;
+        doc.setRoot(stmtRowToJson(sg.stmt, doc));
+        drainStmt(sg.stmt);
+        sqlite3_clear_bindings(sg.stmt);
+        return doc.dump();
+    }
+
+    int rc = sqlite3_step(sg.stmt);
+    sqlite3_clear_bindings(sg.stmt);
+    if (rc != SQLITE_DONE) {
         throw std::runtime_error(std::string("Import row failed: ") + sqlite3_errmsg(mWriteConn));
     }
-    json::WriteDoc doc;
-    doc.setRoot(stmtRowToJson(sg.stmt, doc));
-    drainStmt(sg.stmt);
-    if (logicalTable == "Counter") mCounterGen.fetch_add(1, std::memory_order_release);
-    else mCommentGen.fetch_add(1, std::memory_order_release);
-    return doc.dump();
+    return std::to_string(sqlite3_last_insert_rowid(mWriteConn));
 }
 
-std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::string_view objectId, yyjson_val* obj) {
-    std::lock_guard lock(mWriteMutex);
+std::string SqliteStore::updateRowJsonLocked(
+    std::string_view logicalTable,
+    std::string_view objectId,
+    yyjson_val* obj,
+    bool returnFullRow,
+    const std::string& nowIso
+) {
     const std::string t = tableName(logicalTable);
+    const auto* canonicalCols = &canonicalColsForTableLocked(logicalTable);
 
-    std::unordered_map<std::string, std::string> canonicalCols;
-    {
-        StmtGuard sg;
-        sg.stmt = prepareOrThrow(mWriteConn, "PRAGMA table_info(" + t + ");");
-        while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-            std::string col = colText(sg.stmt, 1);
-            canonicalCols[util::toLower(col)] = std::move(col);
-        }
-    }
-
-    std::vector<std::string> cols;
-    std::vector<yyjson_val*> vals;
+    struct ColVal {
+        std::string col;
+        yyjson_val* val = nullptr;
+    };
+    std::vector<ColVal> entries;
+    entries.reserve(16);
     std::unordered_set<std::string> seenLower;
+    seenLower.reserve(24);
+
     std::size_t idx = 0, max = 0;
     yyjson_val *key = nullptr, *val = nullptr;
     yyjson_obj_foreach(obj, idx, max, key, val) {
@@ -2667,54 +2765,73 @@ std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::strin
         if (low == "objectid" || low == "id" || low == "createdat" || low == "updatedat") continue;
         if (seenLower.contains(low)) continue;
 
-        auto it = canonicalCols.find(low);
-        if (it == canonicalCols.end()) {
+        auto it = canonicalCols->find(low);
+        if (it == canonicalCols->end()) {
             if (logicalTable == "Counter" && util::isValidCounterType(k)) {
                 if (ensureCounterColumn(k)) {
-                    canonicalCols[low] = std::string(k);
-                    it = canonicalCols.find(low);
+                    canonicalCols = &canonicalColsForTableLocked(logicalTable);
+                    it = canonicalCols->find(low);
                 }
             } else if (logicalTable == "Users" &&
                        !isNonOAuthUserMetadataKey(low) &&
                        util::isValidOAuthProviderName(k)) {
                 if (ensureUserOAuthColumn(k)) {
-                    canonicalCols[low] = std::string(k);
-                    it = canonicalCols.find(low);
+                    canonicalCols = &canonicalColsForTableLocked(logicalTable);
+                    it = canonicalCols->find(low);
                 }
             }
         }
-        if (it == canonicalCols.end()) continue;
+        if (it == canonicalCols->end()) continue;
         if (yyjson_is_null(val) && isNotNullColumn(logicalTable, low)) continue;
 
         seenLower.insert(low);
-        cols.push_back(it->second);
-        vals.push_back(val);
+        entries.push_back({it->second, val});
     }
 
+    std::sort(entries.begin(), entries.end(), [](const ColVal& a, const ColVal& b) {
+        return a.col < b.col;
+    });
+
     std::string setSql;
-    for (const auto& c : cols) {
+    setSql.reserve(entries.size() * 18 + 24);
+    for (const auto& e : entries) {
         if (!setSql.empty()) setSql += ", ";
-        setSql += "\"" + c + "\" = ?";
+        setSql.push_back('"');
+        setSql += e.col;
+        setSql += "\" = ?";
     }
-    if (canonicalCols.contains("updatedat")) {
+    auto itUpd = canonicalCols->find("updatedat");
+    const bool hasUpdCol = (itUpd != canonicalCols->end());
+    if (hasUpdCol) {
         if (!setSql.empty()) setSql += ", ";
-        setSql += "\"" + canonicalCols["updatedat"] + "\" = ?";
+        setSql += "\"" + itUpd->second + "\" = ?";
     }
     if (setSql.empty()) {
         return "[]";
     }
 
-    StmtGuard sg;
-    sg.stmt = prepareOrThrow(
-        mWriteConn,
-        "UPDATE " + t + " SET " + setSql + " WHERE CAST(\"id\" AS TEXT) = ? RETURNING *"
-    );
+    // Use O(log N) INTEGER PRIMARY KEY lookup instead of O(N) full table scan on numeric IDs!
+    const bool isNum = util::isDigitsOnly(objectId);
+    const std::optional<int64_t> numId = isNum ? util::parseInt64(objectId) : std::nullopt;
+    std::string sql = "UPDATE " + t + " SET " + setSql +
+                      (numId ? " WHERE \"id\" = ?" : " WHERE CAST(\"id\" AS TEXT) = ?") +
+                      (returnFullRow ? " RETURNING *" : "");
+
+    CachedStmt sg(mWriteConn, sql);
     int bIdx = 1;
-    for (yyjson_val* v : vals) bindJsonVal(sg.stmt, bIdx++, v);
-    if (canonicalCols.contains("updatedat")) {
-        bindText(sg.stmt, bIdx++, util::formatIso8601Utc(util::nowEpochMs()));
+    for (const auto& e : entries) bindJsonVal(sg.stmt, bIdx++, e.val);
+    if (hasUpdCol) bindText(sg.stmt, bIdx++, nowIso);
+    if (numId) sqlite3_bind_int64(sg.stmt, bIdx++, *numId);
+    else bindText(sg.stmt, bIdx++, objectId);
+
+    if (!returnFullRow) {
+        int rc = sqlite3_step(sg.stmt);
+        sqlite3_clear_bindings(sg.stmt);
+        if (rc != SQLITE_DONE) {
+            throw std::runtime_error(std::string("Update row failed: ") + sqlite3_errmsg(mWriteConn));
+        }
+        return "[]";
     }
-    bindText(sg.stmt, bIdx++, objectId);
 
     json::WriteDoc doc;
     yyjson_mut_val* arr = doc.arr();
@@ -2722,13 +2839,255 @@ std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::strin
     while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) {
         doc.appendVal(arr, stmtRowToJson(sg.stmt, doc));
     }
+    sqlite3_clear_bindings(sg.stmt);
     if (rc != SQLITE_DONE) {
         throw std::runtime_error(std::string("Update row failed: ") + sqlite3_errmsg(mWriteConn));
     }
     doc.setRoot(arr);
+    return doc.dump();
+}
+
+std::string SqliteStore::importRowJson(std::string_view logicalTable, yyjson_val* obj) {
+    std::lock_guard lock(mWriteMutex);
+    std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
+    std::string out = importRowJsonLocked(logicalTable, obj, true, nowIso);
     if (logicalTable == "Counter") mCounterGen.fetch_add(1, std::memory_order_release);
     else mCommentGen.fetch_add(1, std::memory_order_release);
-    return doc.dump();
+    return out;
+}
+
+std::string SqliteStore::importRowsBatchJson(std::string_view logicalTable, yyjson_val* rowsArr) {
+    if (!rowsArr || !yyjson_is_arr(rowsArr)) {
+        throw std::invalid_argument("Expected JSON array for batch import");
+    }
+    std::lock_guard lock(mWriteMutex);
+    std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
+
+    std::string out;
+    out.reserve(yyjson_arr_size(rowsArr) * 160 + 4);
+    out.push_back('[');
+
+    {
+        CachedStmt beg(mWriteConn, "BEGIN IMMEDIATE;");
+        sqlite3_step(beg.stmt);
+    }
+    try {
+        bool first = true;
+        std::size_t idx = 0, max = 0;
+        yyjson_val* row = nullptr;
+        yyjson_arr_foreach(rowsArr, idx, max, row) {
+            if (!yyjson_is_obj(row)) continue;
+            if (!first) out.push_back(',');
+            first = false;
+            out += importRowJsonLocked(logicalTable, row, true, nowIso);
+        }
+        {
+            CachedStmt com(mWriteConn, "COMMIT;");
+            sqlite3_step(com.stmt);
+        }
+    } catch (...) {
+        sqlite3_exec(mWriteConn, "ROLLBACK;", nullptr, nullptr, nullptr);
+        mWriteConn.clearCache();
+        refreshSchemaColumns();
+        throw;
+    }
+
+    out.push_back(']');
+    if (logicalTable == "Counter") mCounterGen.fetch_add(1, std::memory_order_release);
+    else mCommentGen.fetch_add(1, std::memory_order_release);
+    return out;
+}
+
+SqliteStore::BulkImportResult SqliteStore::importBackupJson(yyjson_val* backupRoot) {
+    if (!backupRoot || !yyjson_is_obj(backupRoot)) {
+        throw std::invalid_argument("Backup payload must be a JSON object");
+    }
+    auto typeOpt = json::asString(yyjson_obj_get(backupRoot, "type"));
+    if (!typeOpt || *typeOpt != "waline") {
+        throw std::invalid_argument("Unsupported backup format (expected type='waline')");
+    }
+    yyjson_val* tablesArr = yyjson_obj_get(backupRoot, "tables");
+    yyjson_val* dataObj = yyjson_obj_get(backupRoot, "data");
+    if (!tablesArr || !yyjson_is_arr(tablesArr) || !dataObj || !yyjson_is_obj(dataObj)) {
+        throw std::invalid_argument("Backup payload missing 'tables' array or 'data' object");
+    }
+
+    bool hasComment = false;
+    bool hasCounter = false;
+    bool hasUsers = false;
+    {
+        std::size_t idx = 0, max = 0;
+        yyjson_val* tv = nullptr;
+        yyjson_arr_foreach(tablesArr, idx, max, tv) {
+            auto tname = json::asString(tv);
+            if (!tname) continue;
+            if (*tname == "Comment") hasComment = true;
+            else if (*tname == "Counter") hasCounter = true;
+            else if (*tname == "Users") hasUsers = true;
+        }
+    }
+
+    BulkImportResult res{};
+    std::lock_guard lock(mWriteMutex);
+    const std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
+
+    {
+        CachedStmt beg(mWriteConn, "BEGIN IMMEDIATE;");
+        sqlite3_step(beg.stmt);
+    }
+    try {
+        // Clear non-Users tables included in the backup (exact match to @waline/admin)
+        if (hasComment) execSql(mWriteConn, "DELETE FROM " + tableName("Comment") + ";");
+        if (hasCounter) execSql(mWriteConn, "DELETE FROM " + tableName("Counter") + ";");
+
+        std::unordered_map<std::string, std::string> userIdMap;
+        std::unordered_map<std::string, std::string> commentIdMap;
+
+        // 1. Import Users first so Comment Pass 1 can bind mapped user_id directly on INSERT!
+        if (hasUsers) {
+            yyjson_val* uArr = yyjson_obj_get(dataObj, "Users");
+            if (uArr && yyjson_is_arr(uArr)) {
+                userIdMap.reserve(yyjson_arr_size(uArr));
+                std::size_t idx = 0, max = 0;
+                yyjson_val* row = nullptr;
+                yyjson_arr_foreach(uArr, idx, max, row) {
+                    if (!yyjson_is_obj(row)) continue;
+                    std::string oldId = extractObjectIdStr(row);
+                    std::string email = extractFieldCI(row, "email");
+                    std::optional<std::string> existingId;
+                    if (!email.empty()) {
+                        existingId = findUserIdByEmailLocked(email);
+                    }
+                    if (existingId && !existingId->empty()) {
+                        updateRowJsonLocked("Users", *existingId, row, false, nowIso);
+                        if (!oldId.empty()) userIdMap[oldId] = *existingId;
+                    } else {
+                        std::string newId = importRowJsonLocked("Users", row, false, nowIso);
+                        if (!oldId.empty()) userIdMap[oldId] = std::move(newId);
+                    }
+                    ++res.users;
+                }
+            }
+        }
+
+        // 2. Import Counter rows (preserving ON CONFLICT(url) additive merge)
+        if (hasCounter) {
+            yyjson_val* cntArr = yyjson_obj_get(dataObj, "Counter");
+            if (cntArr && yyjson_is_arr(cntArr)) {
+                std::size_t idx = 0, max = 0;
+                yyjson_val* row = nullptr;
+                yyjson_arr_foreach(cntArr, idx, max, row) {
+                    if (!yyjson_is_obj(row)) continue;
+                    importRowJsonLocked("Counter", row, false, nowIso);
+                    ++res.counters;
+                }
+            }
+        }
+
+        // 3. Import Comment rows: Pass 1 inserts with remapped user_id; Pass 2 restores pid/rid via PK index
+        if (hasComment) {
+            yyjson_val* cArr = yyjson_obj_get(dataObj, "Comment");
+            if (cArr && yyjson_is_arr(cArr)) {
+                const std::size_t n = yyjson_arr_size(cArr);
+                commentIdMap.reserve(n);
+                struct PendingRel {
+                    int64_t newRowId = 0;
+                    std::string oldPid;
+                    std::string oldRid;
+                };
+                std::vector<PendingRel> rels;
+                rels.reserve(n / 2);
+
+                std::size_t idx = 0, max = 0;
+                yyjson_val* row = nullptr;
+                yyjson_arr_foreach(cArr, idx, max, row) {
+                    if (!yyjson_is_obj(row)) continue;
+                    std::string oldId = extractObjectIdStr(row);
+                    std::string oldUid = extractFieldCI(row, "user_id");
+                    std::string oldPid = extractFieldCI(row, "pid");
+                    std::string oldRid = extractFieldCI(row, "rid");
+
+                    const std::string* mappedUid = nullptr;
+                    if (!oldUid.empty()) {
+                        if (auto it = userIdMap.find(oldUid); it != userIdMap.end()) {
+                            mappedUid = &it->second;
+                        }
+                    }
+
+                    std::string newId = importRowJsonLocked("Comment", row, false, nowIso, mappedUid, true);
+                    if (!oldId.empty()) commentIdMap[oldId] = newId;
+                    if (!oldPid.empty() || !oldRid.empty()) {
+                        if (auto num = util::parseInt64(newId)) {
+                            rels.push_back({*num, std::move(oldPid), std::move(oldRid)});
+                        }
+                    }
+                    ++res.comments;
+                }
+
+                // Pass 2: fast PK UPDATE for replies (pid/rid)
+                const std::string tC = tableName("Comment");
+                const std::string sqlBoth = "UPDATE " + tC + " SET \"pid\" = ?, \"rid\" = ? WHERE \"id\" = ?";
+                const std::string sqlPid  = "UPDATE " + tC + " SET \"pid\" = ? WHERE \"id\" = ?";
+                const std::string sqlRid  = "UPDATE " + tC + " SET \"rid\" = ? WHERE \"id\" = ?";
+                for (const auto& rel : rels) {
+                    const std::string* mPid = nullptr;
+                    const std::string* mRid = nullptr;
+                    if (!rel.oldPid.empty()) {
+                        if (auto it = commentIdMap.find(rel.oldPid); it != commentIdMap.end()) mPid = &it->second;
+                    }
+                    if (!rel.oldRid.empty()) {
+                        if (auto it = commentIdMap.find(rel.oldRid); it != commentIdMap.end()) mRid = &it->second;
+                    }
+                    if (!mPid && !mRid) continue;
+
+                    if (mPid && mRid) {
+                        CachedStmt sg(mWriteConn, sqlBoth);
+                        bindText(sg.stmt, 1, *mPid);
+                        bindText(sg.stmt, 2, *mRid);
+                        sqlite3_bind_int64(sg.stmt, 3, rel.newRowId);
+                        sqlite3_step(sg.stmt);
+                        sqlite3_clear_bindings(sg.stmt);
+                    } else if (mPid) {
+                        CachedStmt sg(mWriteConn, sqlPid);
+                        bindText(sg.stmt, 1, *mPid);
+                        sqlite3_bind_int64(sg.stmt, 2, rel.newRowId);
+                        sqlite3_step(sg.stmt);
+                        sqlite3_clear_bindings(sg.stmt);
+                    } else {
+                        CachedStmt sg(mWriteConn, sqlRid);
+                        bindText(sg.stmt, 1, *mRid);
+                        sqlite3_bind_int64(sg.stmt, 2, rel.newRowId);
+                        sqlite3_step(sg.stmt);
+                        sqlite3_clear_bindings(sg.stmt);
+                    }
+                    ++res.relationships;
+                }
+            }
+        }
+
+        {
+            CachedStmt com(mWriteConn, "COMMIT;");
+            sqlite3_step(com.stmt);
+        }
+    } catch (...) {
+        sqlite3_exec(mWriteConn, "ROLLBACK;", nullptr, nullptr, nullptr);
+        mWriteConn.clearCache();
+        refreshSchemaColumns();
+        throw;
+    }
+
+    if (hasCounter) mCounterGen.fetch_add(1, std::memory_order_release);
+    if (hasComment || hasUsers) mCommentGen.fetch_add(1, std::memory_order_release);
+    return res;
+}
+
+std::string SqliteStore::updateRowJson(std::string_view logicalTable, std::string_view objectId, yyjson_val* obj) {
+    std::lock_guard lock(mWriteMutex);
+    std::string nowIso = util::formatIso8601Utc(util::nowEpochMs());
+    std::string out = updateRowJsonLocked(logicalTable, objectId, obj, true, nowIso);
+    if (logicalTable == "Counter") mCounterGen.fetch_add(1, std::memory_order_release);
+    else mCommentGen.fetch_add(1, std::memory_order_release);
+    return out;
 }
 
 void SqliteStore::clearTable(std::string_view logicalTable) {

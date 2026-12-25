@@ -25,6 +25,7 @@ struct ServerOptions {
     int readTimeoutSec = 15;
     std::size_t maxHeaderBytes = 32 * 1024;
     std::size_t maxBodyBytes = 5 * 1024 * 1024;
+    std::size_t maxDbBodyBytes = 32 * 1024 * 1024;
     std::size_t maxConnections = 1024;
     bool trustProxy = true;
     bool enableGzip = true;
