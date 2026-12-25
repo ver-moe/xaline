@@ -116,8 +116,10 @@ if(XALINE_MIMALLOC_TARGET)
     target_link_libraries(xaline-common INTERFACE ${XALINE_MIMALLOC_TARGET})
 endif()
 
+set(XALINE_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "Full SemVer version string embedded in binary (e.g. 0.2.0-preview.1)")
+
 target_compile_definitions(xaline-common INTERFACE
-    XALINE_VERSION="${PROJECT_VERSION}"
+    XALINE_VERSION="${XALINE_VERSION_STRING}"
 )
 
 target_link_libraries(xaline-common INTERFACE

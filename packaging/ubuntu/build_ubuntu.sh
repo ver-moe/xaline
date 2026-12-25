@@ -16,7 +16,8 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=gcc \
     -DCMAKE_CXX_COMPILER=g++ \
-    -DXALINE_PORTABLE_LINUX=ON
+    -DXALINE_PORTABLE_LINUX=ON \
+    -DXALINE_VERSION_STRING="${VERSION}"
 cmake --build "$BUILD_DIR"
 
 echo "=== [2/5] Running full CTest suite (5/5) ==="
@@ -93,9 +94,12 @@ chmod 0644 "$DEB_ROOT/usr/share/doc/xaline/GUIDE.md" "$DEB_ROOT/usr/share/doc/xa
 
 INSTALLED_SIZE_KB="$(du -sk "$DEB_ROOT" | awk '{print $1}')"
 
+# Convert SemVer pre-release hyphen (0.2.0-preview.1) to Debian tilde (0.2.0~preview.1 < 0.2.0) for clean apt/dpkg upgrades
+DEB_VERSION="${VERSION/-/\~}"
+
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: xaline
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: web
 Priority: optional
 Architecture: ${ARCH}

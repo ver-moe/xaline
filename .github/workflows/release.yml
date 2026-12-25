@@ -178,12 +178,14 @@ jobs:
           $env:VCPKG_ROOT = $vcpkgRoot
           Write-Host "Using VCPKG_ROOT: $vcpkgRoot"
 
+          $version = "${{ steps.meta.outputs.version }}"
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           cmake -S . -B build/windows-x64-release -G Ninja `
             -DCMAKE_MAKE_PROGRAM="$ninjaExe" `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=cl `
             -DCMAKE_CXX_COMPILER=cl `
+            -DXALINE_VERSION_STRING="$version" `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_MANIFEST_DIR="$PWD/packaging/windows" `
             -DVCPKG_INSTALLED_DIR="$PWD/build/vcpkg_installed" `

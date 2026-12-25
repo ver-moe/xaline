@@ -60,7 +60,8 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$YYJSON_PREFIX" \
     -DXALINE_STATIC_LINUX=ON \
-    -DXALINE_ENABLE_LTO=ON
+    -DXALINE_ENABLE_LTO=ON \
+    -DXALINE_VERSION_STRING="${VERSION}"
 cmake --build "$BUILD_DIR"
 
 echo "=== [4/5] Running full CTest suite (5/5) ==="
