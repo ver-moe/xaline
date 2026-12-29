@@ -184,6 +184,10 @@ set(XALINE_CORE_SOURCES
     src/runtime/HttpClient.cpp
     src/http/HttpServer.cpp
     src/db/SqliteStore.cpp
+    src/db/SqliteCommentRepo.cpp
+    src/db/SqliteCounterRepo.cpp
+    src/db/SqliteUserRepo.cpp
+    src/db/SqliteMigration.cpp
     src/waline/PowService.cpp
     src/waline/Anchor.cpp
     src/waline/Avatar.cpp

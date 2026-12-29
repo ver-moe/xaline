@@ -138,6 +138,14 @@ public:
     };
     DbHealthInfo inspectHealth();
 
+    struct MemoryStats {
+        int64_t cacheUsedBytes = 0;
+        int64_t lookasideUsedSlots = 0;
+        int64_t stmtUsedBytes = 0;
+        int64_t cachedStmtCount = 0;
+    };
+    MemoryStats memoryStats();
+
     // --- Comments ---
     struct CommentThreadBundle {
         CommentPageResult page;

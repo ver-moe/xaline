@@ -38,7 +38,7 @@ sudo xaline upgrade --mirror https://your-gh-proxy.example.com
 # 2. Instant rollback to previous binary (.bak)
 sudo xaline rollback
 
-# 3. Built-in health & config diagnostics (kernel io_uring/Landlock, JWT check, SQLite quick_check, /healthz)
+# 3. Built-in health, memory & config diagnostics (kernel io_uring/Landlock, JWT, SQLite quick_check + live cache/stmt budget, systemd/OpenRC, /healthz)
 sudo xaline doctor
 
 # 4. Atomic offline SQLite JSON backup & import (same ~4.5 ms single-transaction engine)
@@ -171,6 +171,12 @@ ctest --test-dir build/linux-gcc-release --output-on-failure
 To build Ubuntu `.deb` + `.tar.gz` packages in `dist/`:
 ```bash
 bash packaging/ubuntu/build_ubuntu_amd64.sh 0.2.0
+```
+
+To run the Linux sanitizer test suites (ASan + UBSan + LSan and TSan):
+```bash
+cmake --preset linux-asan-ubsan && cmake --build --preset linux-asan-ubsan && ctest --preset linux-asan-ubsan
+cmake --preset linux-tsan && cmake --build --preset linux-tsan && ctest --preset linux-tsan
 ```
 
 ### Linux Fully Static `musl` Single Binary (Alpine)

@@ -79,7 +79,6 @@ struct Config {
     bool mdSub = true;
     bool mdSup = true;
     bool mdSpoiler = true;
-    bool mdHighlight = true;
     std::size_t mdCacheCapacity = 256;
 
     // OAuth & Admin UI

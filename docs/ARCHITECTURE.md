@@ -9,12 +9,12 @@
 ```text
 xaline/
 ├── AGENTS.md                        # Always-on agent rules, invariants & commands
-├── CMakeLists.txt                   # C++20 build, Release LTO + --gc-sections, static musl / portable Linux options
-├── CMakePresets.json                # Windows (clang-cl/MSVC + ../xaline-deps) & Linux (GCC) presets
+├── CMakeLists.txt                   # C++20 build, /W4 /WX & -Wshadow -Werror, Release LTO, sanitizers & fuzzer options
+├── CMakePresets.json                # Windows (clang-cl/MSVC + ../xaline-deps) & Linux (GCC + ASan/UBSan + TSan) presets
 ├── .env.example                     # Complete environment variable template
 ├── .github/workflows/
-│   ├── ci.yml                       # Push/PR CI: Ubuntu amd64/arm64, Alpine musl static + FROM scratch Docker, Windows x64 MSVC
-│   └── release.yml                  # On Release `published`: build, test, package & upload 8 assets + SHA256SUMS.txt
+│   ├── ci.yml                       # Push/PR CI: Ubuntu amd64/arm64 (-Werror), ASan/UBSan+TSan, Alpine musl + FROM scratch Docker, Windows x64 MSVC (/WX)
+│   └── release.yml                  # On Release `published`: build, test, package & upload 9 assets (incl. SPDX 2.3 SBOM + SHA256SUMS.txt)
 ├── external/
 │   ├── md4c/                        # Submodule: C Markdown parser (static)
 │   └── picohttpparser/              # Submodule: zero-copy HTTP/1.1 parser (static)
@@ -49,38 +49,46 @@ xaline/
 │   │   └── HttpServer.{h,cpp}       # Coroutine HTTP/1.1 server on picohttpparser, slim coro frames, pooled I/O buffers, dynamic gzip
 │   ├── db/
 │   │   ├── Database.h               # CommentRow, UserRow, patches, page result types
-│   │   └── SqliteStore.{h,cpp}      # SQLite WAL store, 16 KiB lookaside, stmt LRU, Group Commit, /api/db import/export
-│   ├── markdown/MarkdownRenderer.{h,cpp} # md4c renderer + XSS sanitizer + emoji/sub/sup/spoiler/TeX + LRU cache
+│   │   ├── SqliteStore.h            # Public SQLite WAL store & MemoryStats API
+│   │   ├── SqliteStoreInternal.h    # Header-only internal SQLite statement/bind/row/pagination helpers
+│   │   ├── SqliteStore.cpp          # Connection pool, ReadLease, WriteTxnGuard, schema init, idle reclaim & memoryStats()
+│   │   ├── SqliteCommentRepo.cpp    # Comment CRUD, thread bundle snapshot, Group Commit batch insert, RSS & admin queries
+│   │   ├── SqliteCounterRepo.cpp    # Counter queries & Group Commit batch increment/decrement
+│   │   ├── SqliteUserRepo.cpp       # User account CRUD, case-insensitive email/OAuth lookups & email-sync updates
+│   │   └── SqliteMigration.cpp      # /api/db export, single-row & atomic single-txn bulk import, relationship reconstruction
+│   ├── markdown/MarkdownRenderer.{h,cpp} # md4c renderer + XSS sanitizer + lossless PUA escape + O(N) emoji/sub/sup/spoiler/TeX + LRU cache
 │   ├── util/
-│   │   ├── Crypto.{h,cpp}           # OpenSSL SHA256/MD5/HMAC, HS256 JWT, bcrypt/phpass/PBKDF2, TOTP 2FA
-│   │   ├── Gzip.{h,cpp}             # Zero-dep RFC 1951/1952 Gzip compressor/decompressor, Accept-Encoding & ETag helpers
-│   │   ├── Sandbox.{h,cpp}          # Zero-cost Linux Landlock (ABI v1..v3) + PR_SET_NO_NEW_PRIVS self-sandbox
-│   │   ├── SelfManage.{h,cpp}       # CLI upgrade/rollback/doctor/backup/import, SemVer 2.0, SHA-256 & Tar Slip-safe ustar
+│   │   ├── Crypto.{h,cpp}           # OpenSSL SHA256/MD5/HMAC, HS256 JWT, bcrypt/phpass/PBKDF2, TOTP 2FA, OPENSSL_cleanse
+│   │   ├── Gzip.{h,cpp}             # Zero-dep RFC 1951/1952 multi-member Gzip compressor/decompressor, Accept-Encoding & ETag helpers
+│   │   ├── Sandbox.{h,cpp}          # Zero-cost Linux Landlock (ABI v1..v3) + PR_SET_NO_NEW_PRIVS self-sandbox (applied pre-ThreadPool)
+│   │   ├── SelfManage.{h,cpp}       # CLI upgrade/rollback/doctor/backup/import, systemd & OpenRC, SemVer 2.0, SHA-256 & Tar Slip-safe ustar
 │   │   ├── Ip2Region.{h,cpp}        # Native ip2region v2/v3 .xdb reader (IPv4 & IPv6)
-│   │   ├── Json.h                   # RAII yyjson read/write wrappers
+│   │   ├── Json.h                   # RAII yyjson read/write wrappers (checked uint64 bounds)
 │   │   ├── Locale.{h,cpp}           # All 14 official Waline locales + mail templates
 │   │   ├── Log.h                    # Compact std::format leveled logger
-│   │   ├── StringUtil.{h,cpp}       # URL/HTML/XML escaping, ISO-8601/RFC-1123 time, template renderer
-│   │   └── UserAgent.{h,cpp}        # Thread-local 128-slot cached UA browser/OS parser
+│   │   ├── StringUtil.{h,cpp}       # URL/HTML/XML escaping, ISO-8601/RFC-1123/steady_clock time, transparent hash, template renderer
+│   │   └── UserAgent.{h,cpp}        # Thread-local 128-slot cached UA browser/OS parser (scoped lifetime-safe API)
 │   └── waline/
-│       ├── WalineService.{h,cpp}    # Core router, demand-driven pre-gzipped PublicReadCache + ETag/304, tickless idle, Group Commit
+│       ├── PublicReadCache.h        # Demand-driven pre-gzipped PublicReadCache + generation-bound ETag/304 & live stats
+│       ├── WalineService.{h,cpp}    # Core router, PublicReadCache integration, tickless monotonic idle reclaim, Group Commit
 │       ├── CommentHandlers.cpp      # GET/POST/PUT/DELETE /api/comment, /api/comment/rss
 │       ├── CounterHandlers.cpp      # GET/POST /api/article (time + reaction0..N)
 │       ├── UserAuthHandlers.cpp     # /api/user, /api/token, /api/token/2fa, /api/verification, /api/oauth
 │       ├── DbHandlers.cpp           # Admin /api/db export/import/update/clear
 │       ├── Anchor.{h,cpp}           # Waline v1.45 text/image anchor validation & normalization
 │       ├── Avatar.{h,cpp}           # Gravatar/Libravatar/QQ/custom template + AVATAR_PROXY
-│       ├── Notify.{h,cpp}           # Async SMTP/Resend/Discord/TG/Lark/ServerChan/PushPlus/Qmsg/WeCom/Webhook
+│       ├── Notify.{h,cpp}           # Async SMTP (shared SSL_CTX + strict STARTTLS)/Resend/Discord/TG/Lark/ServerChan/PushPlus/Qmsg/WeCom/Webhook
 │       ├── Pages.{h,cpp}            # Demo `/` HTML, `/ui/*` Admin HTML, RSS 2.0 XML renderer
 │       ├── PowService.{h,cpp}       # Waline v1.45 SHA-256 Proof-of-Work challenge & replay guard
-│       └── Security.{h,cpp}         # SECURE_DOMAINS, OAuth redirect validation, Akismet, Captcha, IP/word filters
+│       └── Security.{h,cpp}         # Pimpl-isolated <regex> (explicit /.../ only), SECURE_DOMAINS, OAuth redirect, Akismet, Captcha, monotonic AuthRateLimiter
 └── test/
-    ├── test_crypto.cpp              # Crypto, JWT, bcrypt/phpass/PBKDF2, TOTP, PoW, RFC 1951/1952 Gzip & ETag unit tests
+    ├── test_crypto.cpp              # Crypto, JWT, bcrypt/phpass/PBKDF2, TOTP, PoW, multi-member Gzip & ETag unit tests
     ├── test_markdown.cpp            # Markdown, XSS, emoji, spoiler, TeX, LRU cache tests
     ├── test_sqlite.cpp              # SQLite WAL, popularity sort, sticky, anchors, counters, import/export
     ├── test_http_e2e.cpp            # Full HTTP API E2E (auth, 2FA, comments, likes, PoW, counters, RSS, DB)
-    ├── test_waline_issues.cpp       # 70 real Waline issues + migration + email sync + security + v0.2.0 physical-limit E2E tests
-    └── bench_server.cpp             # Standalone load-test server harness (raw, pre-gzip, 304, WAL write, RSS/Private)
+    ├── test_waline_issues.cpp       # 77 real Waline issues + migration + email sync + security + v0.2.0 + CppCon hardening E2E tests
+    ├── fuzz_parsers.cpp             # Optional LibFuzzer harness (XALINE_BUILD_FUZZER=ON) for HTTP/Gzip/Markdown/ustar/JSON parsers
+    └── bench_server.cpp             # Standalone load-test harness (warm-up + 3-sample median RPS + p50/p95/p99 + RSS/Private)
 ```
 
 ---
@@ -88,8 +96,12 @@ xaline/
 ## 2. Concurrency, Storage & Physical-Limit Footprint Architecture
 
 ### Event Loop, Tickless Sleep & Transport
-- **Windows**: `IOCP` (`CreateIoCompletionPort`, `AcceptEx`, `WSARecv`/`WSASend`) with direct zero-coroutine-allocation `DirectRecvAwaiter` / `DirectSendvAwaiter`, intrusive indexed min-heap `IoTimerNode` timers, and `INFINITE` wait when idle.
-- **Linux**: Zero-dependency raw UAPI **`io_uring`** backend (`<linux/io_uring.h>`, `IORING_OP_POLL_ADD`/`IORING_OP_POLL_REMOVE` + `IORING_ENTER_EXT_ARG`, generation-tagged `user_data`, 256-entry ring fitting inside default 64 KiB `RLIMIT_MEMLOCK`) with automatic runtime fallback to edge-triggered **`epoll` (`EPOLLET`)** on restricted OpenVZ/LXC/Docker seccomp kernels (`XALINE_IO_ENGINE=auto|io_uring|epoll`).
+- **Windows**: `IOCP` (`CreateIoCompletionPort`, `AcceptEx`, `WSARecv`/`WSASend`) with verified `SetFileCompletionNotificationModes` (`mSkipCompletionOnSuccess` handles non-IFS LSPs safely), direct zero-coroutine-allocation `DirectRecvAwaiter` / `DirectSendvAwaiter`, intrusive indexed min-heap `IoTimerNode` timers, and `INFINITE` wait when idle.
+- **Linux**: Zero-dependency raw UAPI **`io_uring`** backend (`<linux/io_uring.h>`, `IORING_OP_POLL_ADD`/`IORING_OP_POLL_REMOVE` + `IORING_ENTER_EXT_ARG`, generation-tagged `user_data`, 256-entry SQ + `IORING_SETUP_CQSIZE=1024` + userspace `pendingSqes` overflow queue + `EBUSY` CQ reaping, single-writer submission on the I/O thread) with automatic runtime fallback to edge-triggered **`epoll` (`EPOLLET`)** on restricted OpenVZ/LXC/Docker seccomp kernels (`XALINE_IO_ENGINE=auto|io_uring|epoll`).
+- **Structured Zero-Leak Shutdown & Concurrency Hardening**:
+  - `TrackedScope` tracks live connection/offload coroutines via `mutex + condition_variable` (no atomic `notify_all` UAF) plus an intrusive orphan list; `HttpServer` tracks active sockets via intrusive `ActiveConnNode` and drains connections on the I/O thread (`postCallback` -> `stopOnIoThread`) strictly before `ThreadPool::stop()` and `~WalineService()` via RAII `ShutdownGuard`.
+  - Cross-thread `IoTimerNode` cancellation synchronizes against `mFiringTimer` (`mTimerDoneCv`) so callbacks never race with owner destruction; all timeouts, idle reclaim, rate limits, and OAuth cache expiry use monotonic `steady_clock`.
+  - `ThreadPool::start()` is deferred until **after** `applyProcessSandbox()` in `main.cpp`, ensuring every worker thread inherits Linux `PR_SET_NO_NEW_PRIVS` + Landlock rules.
 - **0-Hz Tickless Idle**: When no timers are armed, `IoContext::processTimersAndNextTimeoutMs()` returns `kInfiniteTimeout` (`INFINITE` / `-1` / blocking `io_uring_enter`). `WalineService` arms a single intrusive `IoTimerNode` only when traffic arrives; once idle memory is reclaimed after 1.5s of quiet, the timer is disarmed completely (**0 wakeups/day, 0.00% CPU when idle**).
 - **UNIX Domain Socket (`AF_UNIX`) & TCP Fast Path**: Supports `UNIX_SOCKET=/run/xaline/xaline.sock` (or `HOST=unix:/path`, safe `S_ISSOCK` stale-file cleanup, `chmod`, automatic `unlink` on shutdown) for zero-TCP-overhead local Nginx/Caddy proxying, plus `TCP_FASTOPEN` and `TCP_NODELAY` on Linux TCP listeners.
 - **Slim Connection Coroutine Frames & Buffer Pooling**:
@@ -106,9 +118,9 @@ xaline/
   - Every cached entry carries a stack-formatted generation-bound weak `ETag` (`W/"<genHex>-<fnv1a48Hex>"`). Matching `If-None-Match` short-circuits directly on the I/O thread to **`304 Not Modified`** (0 bytes body, 0 heap allocs), and any DB write bumps `mCommentGen`/`mCounterGen` immediately so stale `304`s are impossible.
   - Non-cached large responses (`>= 512 B` JSON/HTML/RSS XML, e.g., `/api/comment/rss` and `/api/db` export) are dynamically gzipped in `HttpServer` when accepted.
 
-### SQLite WAL Store (`src/db/SqliteStore.cpp`)
-- **Connections & Memory Diet**: 1 writer (`mWriteConn`) + `dbReaders` pooled readers opened with `SQLITE_CONFIG_MEMSTATUS=0`, `SQLITE_OPEN_NOMUTEX`, `PRAGMA query_only=ON` on readers, `PRAGMA mmap_size=0`, `wal_autocheckpoint=256`, `journal_size_limit=2097152`, and shrunk per-connection Lookaside (`sqlite3_db_config(..., SQLITE_DBCONFIG_LOOKASIDE, nullptr, 512, 32)` = **16 KiB** vs default 120 KiB).
-- **Statement cache & zero-reprepare discipline**: Per-connection persistent statement cache (`SQLITE_PREPARE_PERSISTENT`, `kMaxCachedStmts = 64`). Paginated queries emit validated integer literal `LIMIT <1..100> OFFSET ?` (never `LIMIT ?`, which forces SQLite to reprepare on every execution). `listCommentThreadBundle` executes counts + roots + replies + users + author level counts inside a single `BEGIN DEFERRED ... COMMIT` WAL snapshot. Table column metadata (`mCommentColMap`/`mCounterColMap`/`mUserColMap`) is cached in memory (zero per-row `PRAGMA table_info`), `updateRowJson` uses O(log N) PK `WHERE "id" = ?`, and `POST /api/db?mode=bulk` (plus `/ui/migration` auto-acceleration) imports full Waline backups + relationship reconstruction atomically inside one `BEGIN IMMEDIATE ... COMMIT` transaction (**~4.5 ms for 250 rows, ~44–54 ms for 2,000 rows**).
+### SQLite WAL Store (`src/db/SqliteStore.cpp`, `Sqlite*Repo.cpp`, `SqliteMigration.cpp`)
+- **Modular 5-TU Split & Memory Diet**: Split cleanly into connection/schema core (`SqliteStore.cpp`), comment/counter/user repositories (`SqliteCommentRepo.cpp`, `SqliteCounterRepo.cpp`, `SqliteUserRepo.cpp`), and migration engine (`SqliteMigration.cpp`) sharing `SqliteStoreInternal.h`. Opens 1 writer (`mWriteConn`) + `dbReaders` pre-sized pooled readers with `SQLITE_CONFIG_MEMSTATUS=0`, `SQLITE_OPEN_NOMUTEX`, `PRAGMA query_only=ON` on readers, `PRAGMA mmap_size=0`, `wal_autocheckpoint=256`, `journal_size_limit=2097152`, and shrunk per-connection Lookaside (`sqlite3_db_config(..., SQLITE_DBCONFIG_LOOKASIDE, nullptr, 512, 32)` = **16 KiB** vs default 120 KiB). `SqliteStore::memoryStats()` reports domain-attributed cache/statement/lookaside bytes to `xaline doctor`.
+- **Statement cache & zero-reprepare discipline**: Per-connection persistent statement cache (`SQLITE_PREPARE_PERSISTENT`, `kMaxCachedStmts = 64`, transparent `std::string_view` lookup, `inUse` eviction guard, `sqlite3_clear_bindings` on release). Paginated queries use `int64_t` `safePageOffset` + `sqlite3_bind_int64` and emit validated integer literal `LIMIT <1..100> OFFSET ?` (never `LIMIT ?`, which forces SQLite to reprepare on every execution). `WriteTxnGuard` + `stepDoneOrThrow` check every `BEGIN IMMEDIATE`/`COMMIT`/DML step. `listCommentThreadBundle` executes counts + roots + replies + users + author level counts inside a single `BEGIN DEFERRED ... COMMIT` WAL snapshot. Table column metadata (`mCommentColMap`/`mCounterColMap`/`mUserColMap`) is cached in memory (zero per-row `PRAGMA table_info`), `updateRowJson` uses O(log N) PK `WHERE "id" = ?`, and `POST /api/db?mode=bulk` (plus `/ui/migration` auto-acceleration) imports full Waline backups + relationship reconstruction atomically inside one `BEGIN IMMEDIATE ... COMMIT` transaction (**~4.5 ms for 250 rows, ~44–54 ms for 2,000 rows**).
 - **`drainStmt()` rule**: Every `INSERT/UPDATE ... RETURNING *` statement MUST step until `SQLITE_DONE` so SQLite fires `sqlite3_wal_hook` and auto-checkpoints the WAL.
 - **Idle reclamation**: Event-driven one-shot reclaim runs `wal_checkpoint(PASSIVE)` + `sqlite3_db_release_memory()` + `PRAGMA shrink_memory` + `mi_collect(true)` (`mi_option_purge_delay=10`, `mi_option_purge_decommits=1`) or glibc `malloc_trim(0)`.
 
@@ -116,7 +128,8 @@ xaline/
 - **`eco` (default, multi-service VPS)**: `workers=1`, `readers=1`, `sqliteCacheKb=512`, `readCacheKb=256`, `mdCache=96`, `maxConnections=1024`.
 - **`auto`**: Legacy Linux cgroup v2/v1 CPU & RAM scaling (`Config.cpp`).
 - **`max`**: Dedicated high-core host (`workers=2..8`, `sqliteCacheKb=8192`, `readCacheKb=2048`, `mdCache=512`, `maxConnections=4096`).
-- **Linux Landlock + `PR_SET_NO_NEW_PRIVS` (`src/util/Sandbox.{h,cpp}`)**: Applied in `main.cpp` immediately after opening the DB and listener socket; restricts filesystem access at the kernel level to the SQLite DB directory, optional UDS directory, and read-only system CA/DNS/timezone paths with 0 RAM / 0 CPU overhead (graceful degradation on kernels `< 5.13`).
+- **Linux Landlock + `PR_SET_NO_NEW_PRIVS` (`src/util/Sandbox.{h,cpp}`)**: Applied in `main.cpp` immediately after opening the DB and listener socket and **before** `ThreadPool::start()` so worker threads inherit all restrictions; limits filesystem access at the kernel level to the SQLite DB directory, optional UDS directory, and read-only system CA/DNS/timezone paths with 0 RAM / 0 CPU overhead (graceful degradation on kernels `< 5.13`).
+- **Pimpl-Isolated `<regex>` Option B (`src/waline/Security.{h,cpp}`)**: `<regex>` is completely removed from headers (`CompiledSecurityRules` uses a Pimpl) and compiled only for explicit `/pattern/` rules (plain `FORBIDDEN_WORDS` and `SECURE_DOMAINS` use fast literal matching); pattern length (`<= 256`) and scan input (`<= 32 KiB`) are bounded, and regex routes are kept off the I/O thread.
 
 ---
 
@@ -169,18 +182,19 @@ xaline/
 
 ---
 
-## 4. Test & Regression Coverage (5/5 CTest, 72 Real-World Issue, Security & v0.2.0 E2E Checks)
+## 4. Test, Sanitizer & Regression Coverage (5/5 CTest, 77 E2E Checks, Zero ASan/UBSan/LSan/TSan Errors)
 
-`test/test_waline_issues.cpp` covers 72 historical Waline bugs, GHSAs, migration/profile regressions, security suites, and v0.2.0 physical-limit + lifecycle suites:
+`test/test_waline_issues.cpp` covers 77 historical Waline bugs, GHSAs, migration/profile regressions, security suites, v0.2.0 physical-limit suites, and CppCon hardening checks:
 - **Official Waline history (`e749b33`)**: `#4189` emoji `<img>` allowlist, `#4044` anonymous duplicate-check IP scoping, `#3006` DB import `status:null`, `#1313` audit approval reply notification user lookup, `#4091` `sticky=""` SQL sort normalization, `#1493` unpin `sticky=""/null`, `#3023` `self.rawComment` mail template var, `#2144` `postUrl` missing `/`, `#249` display math `<span class="wl-tex wl-tex-display">`, `#1649` deprecated `/comment` reply starting with code fence.
 - **Migration import & Profile Email Sync (`MIGRATION-E2E`, `BULK-IMPORT-E2E`, `PROFILE-EMAIL-SYNC`)**: Duplicate `Counter.url` additive upsert, PG lowercase columns, LeanCloud Date unwrapping + metadata stripping, different first-admin vs imported admin, empty-email OAuth lookup, `restoreCommentRelationships`, atomic single-transaction 250-row bulk import (`POST /api/db?mode=bulk`) + UTF-8 BOM + out-of-order reply reconstruction + table array batch + `/ui/migration` accelerator hook, complete own-comment email sync, `owner=mine` preservation, and cache invalidation.
 - **Security & concurrent stress (`SEC-ACCT-01..05`, `SEC-CMT-01`, `SEC-PRIV-01`, `SEC-HTTP-01`)**: `?state=` `/oauth`-only auth, password-change `pv` JWT revocation, scoped 1h password-reset tokens, guest `label`/`2fa` blocks, admin `type` whitelist & self-demotion guard, `banned`/`verify:*` blocking, single-use TOTP replay guard, brute-force `429`, non-admin numeric `like` & spam-edit blocks, `pid`/`rid` validation, `DELETE /api/comment/0` guard, anti-impersonation, `@qq.com` privacy default, raw 2FA secret omission, `orig` author/admin-only visibility, HTTP smuggling (`TE`+`CL`, dup `CL`) rejection, `LIKE` wildcard escaping, and 8-thread concurrent stress.
-- **v0.2.0 Physical-Limit suites (`PERF-V020-01..03` + `test_crypto` Gzip suite)**: RFC 1951/1952 Gzip roundtrip (>48 KiB window boundary, CRC-32 corruption check), pre-gzipped `PublicReadCache` serving + non-gzip fallback + `ETag`/`If-None-Match` `304` + write invalidation strong consistency + dynamic gzip RSS, `eco`/`max` profiles + tickless 0-Hz `IoContext` wake/stop + idle memory reclaim, POSIX `AF_UNIX` socket HTTP E2E + auto-unlink + Linux `io_uring`/`epoll` dual-engine E2E.
+- **v0.2.0 Physical-Limit & CppCon Hardening suites (`PERF-V020-01..03`, `AUDIT-HARDENING-01..05` + `test_crypto` Gzip/Json suite)**: RFC 1951/1952 multi-member Gzip roundtrip + trailing-garbage rejection + CRC-32 check, pre-gzipped `PublicReadCache` serving + non-gzip fallback + `ETag`/`If-None-Match` `304` + write invalidation strong consistency + dynamic gzip RSS, `eco`/`max` profiles + tickless 0-Hz `IoContext` wake/stop + idle memory reclaim, POSIX `AF_UNIX` + Linux `io_uring`/`epoll` dual-engine E2E, HTTP obs-fold `400` rejection, huge `page` + 25-digit `user_id` non-UB safety, 64 KiB PUA Markdown DoS + Option B literal/regex `FORBIDDEN_WORDS`, monotonic `AuthRateLimiter` + idle keep-alive zero-leak shutdown, and Linux worker-thread `NO_NEW_PRIVS`/Landlock inheritance verification.
+- **Static & Dynamic Gates**: Compiled with `/W4 /WX` (MSVC & `clang-cl`) and `-Wall -Wextra -Wshadow -Werror` + `_GLIBCXX_ASSERTIONS` (GCC/Clang); verified clean under WSL `linux-asan-ubsan` (`detect_leaks=1`, 0 leaks), `linux-tsan` (`halt_on_error=1`, 0 data races), and LLVM `clang-tidy`; pinned `yyjson 0.12.0` commit SHA (`7871d321ff4cd8068c1f777c97975dc2fb640ab3`); optional LibFuzzer target (`XALINE_BUILD_FUZZER=ON`).
 
 ---
 
 ## 5. Cutting a Release (`v0.2.0+`)
 
 1. Ensure version matches in `CMakeLists.txt` (`project(xaline VERSION X.Y.Z ...)`) and `packaging/windows/vcpkg.json` (`"version-semver": "X.Y.Z"`).
-2. Verify 0 warnings + 5/5 CTest across Windows MSVC, Windows `clang-cl`, Linux Ubuntu GCC (`amd64`/`arm64`), and Alpine `musl` static (`amd64`/`arm64`) + `FROM scratch` Docker build in `.github/workflows/ci.yml`.
-3. Create and publish Release `vX.Y.Z` on GitHub -> `.github/workflows/release.yml` automatically builds, tests, generates unified `SHA256SUMS.txt`, and uploads all 8 release artifacts (Ubuntu `amd64`/`arm64` `.deb` & `.tar.gz`, Linux static `musl` `amd64`/`arm64` `.tar.gz`, Windows `x64` `.zip`, `SHA256SUMS.txt`).
+2. Verify 0 warnings + 5/5 CTest across Windows MSVC (`/W4 /WX`), Windows `clang-cl` (`/W4 /WX`), Linux Ubuntu GCC (`amd64`/`arm64`, `-Werror`), `linux-asan-ubsan` + `linux-tsan`, and Alpine `musl` static (`amd64`/`arm64`) + `FROM scratch` Docker build in `.github/workflows/ci.yml`.
+3. Create and publish Release `vX.Y.Z` on GitHub -> `.github/workflows/release.yml` automatically builds, tests, generates unified `SHA256SUMS.txt` and SPDX 2.3 SBOM (`xaline-<ver>.spdx.json`), and uploads all 9 release artifacts.

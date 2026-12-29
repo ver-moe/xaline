@@ -337,7 +337,6 @@ Config Config::loadFromEnvironment(const std::string& envFilePath, std::string_v
     cfg.mdSub = env.getBool("MARKDOWN_SUB", true);
     cfg.mdSup = env.getBool("MARKDOWN_SUP", true);
     cfg.mdSpoiler = env.getBool("MARKDOWN_SPOILER", true);
-    cfg.mdHighlight = env.getBool("MARKDOWN_HIGHLIGHT", true);
     cfg.mdCacheCapacity = static_cast<std::size_t>(std::max(0, env.getInt("XALINE_MD_CACHE", defaultMdCache)));
 
     cfg.oauthUrl = env.getStr("OAUTH_URL", "https://oauth.lithub.cc");

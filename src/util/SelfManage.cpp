@@ -1109,6 +1109,14 @@ int runDoctor(const std::string& envPathArg, const std::string& dbPathOverride) 
                     static_cast<long long>(health.comments),
                     static_cast<long long>(health.counters),
                     static_cast<long long>(health.users));
+        auto mem = store.memoryStats();
+        std::printf("[INFO] Mem budget : SQLite cache=%dKiB/conn (live %.1f KiB, stmts=%.1f KiB/%lld) | ReadCache=%zuKiB | MdCache=%zu entries\n",
+                    cfg.sqliteCacheKb,
+                    static_cast<double>(mem.cacheUsedBytes) / 1024.0,
+                    static_cast<double>(mem.stmtUsedBytes) / 1024.0,
+                    static_cast<long long>(mem.cachedStmtCount),
+                    cfg.readCacheMaxBytes / 1024,
+                    cfg.mdCacheCapacity);
         if (!health.quickCheckOk) exitCode = 1;
     } catch (const std::exception& ex) {
         std::printf("[FAIL] SQLite DB  : %s (%s)\n", cfg.sqlitePath.c_str(), ex.what());
