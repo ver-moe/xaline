@@ -40,12 +40,16 @@ SqliteStore::CommentThreadBundle SqliteStore::listCommentThreadBundle(
     struct ReadTxnGuard {
         PooledConn* conn;
         bool active;
-        ~ReadTxnGuard() {
+        ~ReadTxnGuard() noexcept {
             if (active && conn) {
                 try {
                     CachedStmt end(*conn, "COMMIT;");
-                    sqlite3_step(end.stmt);
-                } catch (...) {}
+                    if (sqlite3_step(end.stmt) != SQLITE_DONE) {
+                        sqlite3_exec(conn->db, "COMMIT;", nullptr, nullptr, nullptr);
+                    }
+                } catch (...) {
+                    sqlite3_exec(conn->db, "COMMIT;", nullptr, nullptr, nullptr);
+                }
             }
         }
     } txnGuard{lease.conn, inReadTxn};

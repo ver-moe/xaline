@@ -45,9 +45,9 @@ else()
     set(XALINE_YYJSON_TARGET PkgConfig::YYJSON)
 endif()
 
-# mimalloc: optional on minimal distros; skipped on static musl and sanitizer builds
+# mimalloc: optional on minimal distros; skipped on static musl, sanitizer, and fuzzer builds
 set(XALINE_MIMALLOC_TARGET "")
-if(XALINE_USE_MIMALLOC AND NOT XALINE_STATIC_LINUX AND NOT XALINE_SANITIZERS)
+if(XALINE_USE_MIMALLOC AND NOT XALINE_STATIC_LINUX AND NOT XALINE_SANITIZERS AND NOT XALINE_BUILD_FUZZER)
     find_package(mimalloc CONFIG QUIET)
     if(TARGET mimalloc-static)
         set(XALINE_MIMALLOC_TARGET mimalloc-static)
@@ -109,6 +109,14 @@ else()
             target_compile_options(xaline-common INTERFACE -Wno-error=maybe-uninitialized)
         endif()
         target_link_options(xaline-common INTERFACE "-fsanitize=${XALINE_SAN_FLAGS}")
+    elseif(XALINE_BUILD_FUZZER AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(xaline-common INTERFACE
+            -fsanitize=fuzzer-no-link,address,undefined
+            -fno-omit-frame-pointer
+        )
+        target_link_options(xaline-common INTERFACE
+            -fsanitize=address,undefined
+        )
     endif()
     if(WIN32)
         target_compile_definitions(xaline-common INTERFACE

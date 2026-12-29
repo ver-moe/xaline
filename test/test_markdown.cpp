@@ -77,6 +77,27 @@ int main() {
         CHECK(urlTilde.find("https://example.com/~alice/~bob") != std::string::npos);
         CHECK(urlTilde.find("<sub>") == std::string::npos);
 
+        // CommonMark §4.5 & §6.1: unmatched single backtick, inline triple-backtick on line start,
+        // and non-closing ```python inside a fenced block must not desync subscript/URL protection
+        std::string strayTick = md.render("don`t break H~2~O or https://example.com/~a/~b");
+        CHECK(strayTick.find("H<sub>2</sub>O") != std::string::npos);
+        CHECK(strayTick.find("https://example.com/~a/~b") != std::string::npos);
+        std::string inlineTri = md.render("```inline```\nH~2~O");
+        CHECK(inlineTri.find("H<sub>2</sub>O") != std::string::npos);
+        std::string innerFence = md.render("````\n```python\n~stay_raw~\n````\nH~2~O");
+        CHECK(innerFence.find("~stay_raw~") != std::string::npos);
+        CHECK(innerFence.find("H<sub>2</sub>O") != std::string::npos);
+
+        // SECURE_DOMAINS regex with uppercase pattern & /i flag must match lowercased hostnames (RFC 4343)
+        Config domCfg;
+        domCfg.secureDomains = {"/^(.+\\.)?MyBlog\\.com$/i"};
+        waline::CompiledSecurityRules domRules;
+        domRules.compile(domCfg);
+        CHECK(domRules.matchesSecureDomainHost("myblog.com"));
+        CHECK(domRules.matchesSecureDomainHost("sub.myblog.com"));
+        CHECK(!domRules.matchesSecureDomainHost("evil-myblog.com"));
+        CHECK(waline::matchesSecureDomain("/^MyBlog\\.com$/i", "myblog.com"));
+
         // LRU cache hit produces identical output
         CHECK(md.render("**bold** ~~strike~~ H~2~O x^2^ !!secret!! :rocket:") == h1);
     }

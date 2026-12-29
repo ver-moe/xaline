@@ -3463,7 +3463,7 @@ int main() {
     // CATEGORY 8: CPPCON AUDIT HARDENING REGRESSIONS (UB / DOS / SANDBOX / SHUTDOWN)
     // ========================================================================
 
-    runIssue("AUDIT-HARDENING-01", "fixed", "HTTP obs-fold multiline headers rejected with 400 (RFC 9112 §5.2, zero nullptr UB)", [&] {
+    runIssue("AUDIT-HARDENING-01", "fixed", "HTTP obs-fold & malformed/composite Transfer-Encoding rejected with 400 (RFC 9112)", [&] {
         std::string rawResp = rawTcpExchange(
             srv.port,
             "GET /healthz HTTP/1.1\r\n"
@@ -3474,6 +3474,28 @@ int main() {
         );
         EXPECT_TRUE(rawResp.find("400") != std::string::npos,
                     "Expected 400 Bad Request for HTTP obs-fold, got: " + rawResp);
+
+        std::string rawTe1 = rawTcpExchange(
+            srv.port,
+            "POST /api/comment HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Transfer-Encoding: chunked, identity\r\n"
+            "Connection: close\r\n\r\n"
+            "0\r\n\r\n"
+        );
+        EXPECT_TRUE(rawTe1.find("400") != std::string::npos,
+                    "Expected 400 for composite Transfer-Encoding, got: " + rawTe1);
+
+        std::string rawTe2 = rawTcpExchange(
+            srv.port,
+            "POST /api/comment HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Transfer-Encoding: xchunked\r\n"
+            "Connection: close\r\n\r\n"
+            "0\r\n\r\n"
+        );
+        EXPECT_TRUE(rawTe2.find("400") != std::string::npos,
+                    "Expected 400 for malformed Transfer-Encoding, got: " + rawTe2);
     });
 
     runIssue("AUDIT-HARDENING-02", "fixed", "Extreme pagination (?page=30000000) & 25-digit numeric user_id safe (zero int/optional UB)", [&] {
@@ -3573,6 +3595,68 @@ int main() {
 
     runIssue("AUDIT-HARDENING-05", "fixed", "Linux worker threads inherit NO_NEW_PRIVS + Landlock sandbox", [&] {
         EXPECT_TRUE(linuxWorkerSandboxOk, linuxWorkerSandboxMsg);
+    });
+
+    runIssue("AUDIT-HARDENING-06", "fixed", "PublicReadCache overwrite-eviction cap & HttpClient truncated Content-Length rejection", [&] {
+        // 1. PublicReadCache overwrite of the oldest key must rotate it in evictQueue (never orphan!)
+        waline::PublicReadCache cache;
+        cache.setMaxBytes(2048);
+        auto makeResp = [](std::size_t n) {
+            return http::Response::json("{\"errno\":0,\"d\":\"" + std::string(n, 'x') + "\"}", 200);
+        };
+        {
+            auto r1 = makeResp(400);
+            cache.putAndDecorate("k1", 1, 1, r1, false, false, false, {});
+            auto r2 = makeResp(600);
+            cache.putAndDecorate("k2", 1, 1, r2, false, false, false, {});
+            auto r3 = makeResp(600);
+            cache.putAndDecorate("k3", 1, 1, r3, false, false, false, {});
+            // Overwrite oldest key k1 with a larger 900B payload -> must evict k2 while keeping k1 in evictQueue!
+            auto r1Big = makeResp(900);
+            cache.putAndDecorate("k1", 1, 1, r1Big, false, false, false, {});
+            auto st1 = cache.stats();
+            EXPECT_TRUE(st1.bytes <= 2048, "Cache exceeded maxBytes after overwrite: " + std::to_string(st1.bytes));
+            // Insert more entries to verify k1 is STILL evictable (not orphaned!)
+            for (int i = 4; i <= 10; ++i) {
+                auto rn = makeResp(800);
+                cache.putAndDecorate("k" + std::to_string(i), 1, 1, rn, false, false, false, {});
+            }
+            auto st2 = cache.stats();
+            EXPECT_TRUE(st2.bytes <= 2048, "Cache leaked orphaned entry past maxBytes: " + std::to_string(st2.bytes));
+            EXPECT_TRUE(st2.entries <= 3, "Expected <= 3 entries after eviction, got: " + std::to_string(st2.entries));
+        }
+
+        // 2. HttpClient must NOT report 200 OK when server truncates non-chunked Content-Length body
+        TestSock ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        EXPECT_TRUE(ls != kBadSock, "Failed to create mock truncation socket");
+        int one = 1;
+        ::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        EXPECT_TRUE(::bind(ls, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0, "Bind failed");
+        EXPECT_TRUE(::listen(ls, 4) == 0, "Listen failed");
+        socklen_t slen = sizeof(sin);
+        ::getsockname(ls, reinterpret_cast<sockaddr*>(&sin), &slen);
+        uint16_t tport = ntohs(sin.sin_port);
+
+        std::thread truncSrv([ls]() {
+            TestSock c = ::accept(ls, nullptr, nullptr);
+            if (c != kBadSock) {
+                char buf[512];
+                ::recv(c, buf, sizeof(buf), 0);
+                const char* partial = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nshortbody";
+                ::send(c, partial, static_cast<int>(std::strlen(partial)), 0);
+                closeSock(c);
+            }
+        });
+
+        auto tr = runtime::HttpClient::get("http://127.0.0.1:" + std::to_string(tport) + "/trunc", {}, 2000);
+        truncSrv.join();
+        closeSock(ls);
+        EXPECT_TRUE(tr.status == 0 && !tr.ok(),
+                    "Expected status=0 for truncated Content-Length response, got status=" + std::to_string(tr.status));
     });
 
     // ========================================================================

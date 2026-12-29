@@ -388,20 +388,40 @@ static ClientResponse sendOnce(const ClientRequest& req) {
     raw.reserve(std::min<std::size_t>(maxRespBytes, 65536));
     char chunk[8192];
     bool truncated = false;
+    bool readError = false;
     while (true) {
         int n = readSome(chunk, sizeof(chunk));
-        if (n <= 0) break;
-        if (raw.size() + static_cast<std::size_t>(n) > maxRespBytes) {
-            truncated = true;
+        if (n > 0) {
+            if (raw.size() + static_cast<std::size_t>(n) > maxRespBytes) {
+                truncated = true;
+                break;
+            }
+            raw.append(chunk, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else {
+            if (ssl) {
+                int sslErr = SSL_get_error(ssl, n);
+                if (sslErr != SSL_ERROR_ZERO_RETURN &&
+                    (sslErr != SSL_ERROR_SYSCALL || ERR_peek_error() != 0)) {
+                    readError = true;
+                }
+            } else {
+                readError = true;
+            }
             break;
         }
-        raw.append(chunk, static_cast<std::size_t>(n));
     }
     sslGuard.reset();
     sockGuard.reset();
 
     if (truncated) {
         resp.error = "HTTP response exceeded maxResponseBytes limit";
+        return resp;
+    }
+
+    if (readError) {
+        resp.error = "HTTP read error or timeout";
         return resp;
     }
 
@@ -426,6 +446,7 @@ static ClientResponse sendOnce(const ClientRequest& req) {
 
     resp.status = status;
     bool chunked = false;
+    std::optional<std::size_t> contentLength;
     for (std::size_t i = 0; i < numHdrs; ++i) {
         if (!hdrs[i].name) continue; // Guard against obs-fold NULL header name
         std::string_view k(hdrs[i].name, hdrs[i].name_len);
@@ -433,6 +454,13 @@ static ClientResponse sendOnce(const ClientRequest& req) {
         resp.headers.emplace_back(k, v);
         if (util::iequals(k, "transfer-encoding") && util::icontains(v, "chunked")) {
             chunked = true;
+        } else if (util::iequals(k, "content-length")) {
+            auto trimmed = util::trimView(v);
+            if (util::isDigitsOnly(trimmed)) {
+                if (auto parsedCl = util::parseInt64(trimmed); parsedCl && *parsedCl >= 0) {
+                    contentLength = static_cast<std::size_t>(*parsedCl);
+                }
+            }
         }
     }
 
@@ -452,6 +480,11 @@ static ClientResponse sendOnce(const ClientRequest& req) {
             return resp;
         }
         body.resize(bodyLen);
+    } else if (contentLength.has_value() && !util::iequals(req.method, "HEAD") &&
+               status != 204 && status != 304 && body.size() < *contentLength) {
+        resp.status = 0;
+        resp.error = "Truncated HTTP response";
+        return resp;
     }
     resp.body = std::move(body);
     return resp;

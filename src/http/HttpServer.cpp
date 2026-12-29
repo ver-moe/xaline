@@ -238,6 +238,8 @@ void returnReadBuf(std::vector<char>&& b) noexcept {
     auto& pool = threadReadBufPool();
     if (pool.count < kMaxPooledBufs) {
         pool.slots[pool.count++] = std::move(b);
+    } else {
+        std::vector<char>().swap(b);
     }
 }
 
@@ -254,7 +256,7 @@ std::string borrowHdrWire() {
 }
 
 void returnHdrWire(std::string&& s) noexcept {
-    if (s.capacity() == 0 || s.capacity() > 4096) {
+    if (s.capacity() < 256 || s.capacity() > 4096) {
         std::string().swap(s);
         return;
     }
@@ -262,6 +264,8 @@ void returnHdrWire(std::string&& s) noexcept {
     if (pool.count < kMaxPooledBufs) {
         s.clear();
         pool.slots[pool.count++] = std::move(s);
+    } else {
+        std::string().swap(s);
     }
 }
 
@@ -278,13 +282,20 @@ struct PooledReadBuf {
 
 struct PooledHdrWire {
     std::string str;
-    ~PooledHdrWire() noexcept { returnHdrWire(std::move(str)); }
+    bool acquired = false;
+    ~PooledHdrWire() noexcept { release(); }
     void acquire() {
-        if (str.capacity() == 0) str = borrowHdrWire();
+        if (!acquired) {
+            str = borrowHdrWire();
+            acquired = true;
+        }
         str.clear();
     }
     void release() noexcept {
-        if (str.capacity() > 0) returnHdrWire(std::move(str));
+        if (acquired) {
+            returnHdrWire(std::move(str));
+            acquired = false;
+        }
     }
 };
 
@@ -374,8 +385,13 @@ ParsedHead parseHttpHeadSync(
             res.hasContentLength = true;
             res.contentLength = nextLen;
         } else if (util::iequals(k, "transfer-encoding")) {
+            if (res.hasTransferEncoding) {
+                res.errorCode = 400;
+                res.errorMsg = "Duplicate Transfer-Encoding";
+                return res;
+            }
             res.hasTransferEncoding = true;
-            if (util::icontains(v, "chunked")) {
+            if (util::iequals(util::trimView(v), "chunked")) {
                 res.isChunked = true;
             }
         } else if (util::iequals(k, "connection")) {

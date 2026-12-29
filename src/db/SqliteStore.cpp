@@ -32,6 +32,8 @@ SqliteStore::PooledConn::StmtEntry* SqliteStore::PooledConn::acquireStmt(std::st
             sqlite3_reset(it->second.stmt);
             return &it->second;
         }
+        // Same SQL is already active on this connection; caller falls back to a transient non-cached stmt
+        return nullptr;
     }
     if (stmtCache.size() >= kMaxCachedStmts) {
         // Evict only an idle (not currently in-use) cached statement
@@ -44,9 +46,18 @@ SqliteStore::PooledConn::StmtEntry* SqliteStore::PooledConn::acquireStmt(std::st
         }
     }
     std::string sqlOwned(sql);
-    sqlite3_stmt* stmt = prepareOrThrow(db, sqlOwned, true);
-    auto [it, _] = stmtCache.emplace(std::move(sqlOwned), StmtEntry{stmt, false});
-    return &it->second;
+    StmtGuard guard;
+    guard.stmt = prepareOrThrow(db, sqlOwned, true);
+    auto [it, inserted] = stmtCache.emplace(std::move(sqlOwned), StmtEntry{guard.stmt, false});
+    if (inserted) {
+        guard.stmt = nullptr; // Ownership transferred to stmtCache
+        return &it->second;
+    }
+    return nullptr;
+}
+
+sqlite3_stmt* SqliteStore::PooledConn::prepareTransient(std::string_view sql) {
+    return prepareOrThrow(db, std::string(sql), false);
 }
 
 SqliteStore::ReadLease::ReadLease(SqliteStore* s) : store(s) {

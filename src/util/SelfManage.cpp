@@ -260,8 +260,8 @@ std::vector<std::pair<std::string, std::string>> extractBundledLibsFromTar(
         bool any = false;
         while (i < len && p[i] >= '0' && p[i] <= '7') {
             any = true;
-            if (out > (UINT64_MAX >> 3)) return false;
-            out = (out << 3) | static_cast<uint64_t>(p[i] - '0');
+            if (out > (UINT64_MAX >> 3u)) return false;
+            out = (out << 3u) | static_cast<uint64_t>(p[i] - '0');
             ++i;
         }
         while (i < len && (p[i] == ' ' || p[i] == '\0')) ++i;
@@ -516,8 +516,8 @@ std::optional<std::string> extractSingleFileFromTar(
         bool any = false;
         while (i < len && p[i] >= '0' && p[i] <= '7') {
             any = true;
-            if (out > (UINT64_MAX >> 3)) return false;
-            out = (out << 3) | static_cast<uint64_t>(p[i] - '0');
+            if (out > (UINT64_MAX >> 3u)) return false;
+            out = (out << 3u) | static_cast<uint64_t>(p[i] - '0');
             ++i;
         }
         while (i < len && (p[i] == ' ' || p[i] == '\0')) ++i;
@@ -1333,7 +1333,7 @@ std::optional<int> tryRunCliSubcommand(int argc, char** argv) {
             }
             if (a == "--env" && i + 1 < argc) envPath = argv[++i];
             else if (a == "--db" && i + 1 < argc) dbPath = argv[++i];
-            else if (!a.starts_with("-") && outFile.empty()) outFile = std::string(a);
+            else if (!a.starts_with('-') && outFile.empty()) outFile = std::string(a);
         }
         return runBackupCli(outFile, envPath, dbPath);
     }
@@ -1348,7 +1348,7 @@ std::optional<int> tryRunCliSubcommand(int argc, char** argv) {
             }
             if (a == "--env" && i + 1 < argc) envPath = argv[++i];
             else if (a == "--db" && i + 1 < argc) dbPath = argv[++i];
-            else if (!a.starts_with("-") && inFile.empty()) inFile = std::string(a);
+            else if (!a.starts_with('-') && inFile.empty()) inFile = std::string(a);
         }
         return runImportCli(inFile, envPath, dbPath);
     }

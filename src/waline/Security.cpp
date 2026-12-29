@@ -75,7 +75,8 @@ void CompiledSecurityRules::compile(const Config& cfg) {
         if (parseExplicitRegexLiteral(rule, pat)) {
             dr.isRegex = true;
             try {
-                dr.re.emplace(pat.data(), pat.size(), std::regex::ECMAScript);
+                // RFC 4343: DNS hostnames are case-insensitive (and parsed hosts are lowercased)
+                dr.re.emplace(pat.data(), pat.size(), std::regex::ECMAScript | std::regex::icase);
                 mImpl->hasRegexDomains = true;
             } catch (...) {
                 dr.re.reset();
@@ -251,7 +252,7 @@ bool matchesSecureDomain(std::string_view rule, std::string_view hostname) {
     std::string_view pat;
     if (parseExplicitRegexLiteral(rule, pat)) {
         try {
-            std::regex re(pat.data(), pat.size(), std::regex::ECMAScript);
+            std::regex re(pat.data(), pat.size(), std::regex::ECMAScript | std::regex::icase);
             return std::regex_search(std::string(hostname), re);
         } catch (...) {
             return false;

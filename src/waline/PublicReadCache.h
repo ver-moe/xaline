@@ -246,10 +246,16 @@ struct PublicReadCache {
                         totalBytes -= (it->first.size() + it->second.payloadBytes());
                         initEntry(it->second);
                         totalBytes += entrySize;
-                        while (!evictQueue.empty() && totalBytes > limitBytes) {
+                        std::size_t scanned = 0;
+                        const std::size_t qSize = evictQueue.size();
+                        while (scanned < qSize && !evictQueue.empty() && totalBytes > limitBytes) {
+                            ++scanned;
                             std::string oldest = std::move(evictQueue.front());
                             evictQueue.pop_front();
-                            if (oldest == key) continue;
+                            if (oldest == key) {
+                                evictQueue.push_back(std::move(oldest));
+                                continue;
+                            }
                             if (auto it2 = map.find(oldest); it2 != map.end()) {
                                 totalBytes -= (it2->first.size() + it2->second.payloadBytes());
                                 map.erase(it2);

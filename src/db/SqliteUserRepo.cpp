@@ -219,7 +219,7 @@ std::optional<UserRow> SqliteStore::createUserAccount(const UserRow& user, bool 
 
     std::string colSql;
     for (std::size_t i = 0; i < cols.size(); ++i) {
-        if (i > 0) colSql += ",";
+        if (i > 0) colSql += ',';
         colSql += "\"" + cols[i] + "\"";
     }
     std::optional<UserRow> out;

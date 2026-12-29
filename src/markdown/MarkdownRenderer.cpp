@@ -92,8 +92,6 @@ std::string protectSubscriptTokens(std::string_view md) {
     out.reserve(md.size() + 16);
     const std::size_t n = md.size();
     bool usedProtection = false;
-    bool inInlineCode = false;
-    std::size_t codeTickLen = 0;
     bool inFence = false;
     char fenceChar = 0;
     std::size_t fenceLen = 0;
@@ -114,8 +112,24 @@ std::string protectSubscriptTokens(std::string_view md) {
         }
     };
 
+    std::size_t noCloseUpTo[17] = {};
+    auto findParagraphEnd = [&](std::size_t from) -> std::size_t {
+        std::size_t p = from;
+        while (p < n) {
+            auto nl = md.find('\n', p);
+            if (nl == std::string_view::npos) return n;
+            std::size_t next = nl + 1;
+            if (next >= n) return n;
+            std::size_t q = next;
+            while (q < n && (md[q] == ' ' || md[q] == '\t' || md[q] == '\r')) ++q;
+            if (q >= n || md[q] == '\n') return nl;
+            p = next;
+        }
+        return n;
+    };
+
     for (std::size_t i = 0; i < n; ) {
-        if (atLineStart && !inInlineCode) {
+        if (atLineStart) {
             std::size_t sp = i;
             while (sp < n && sp - i < 3 && md[sp] == ' ') ++sp;
             if (sp + 2 < n &&
@@ -125,21 +139,42 @@ std::string protectSubscriptTokens(std::string_view md) {
                 std::size_t j = sp;
                 while (j < n && md[j] == ch) ++j;
                 std::size_t len = j - sp;
-                if (!inFence) {
-                    inFence = true;
-                    fenceChar = ch;
-                    fenceLen = len;
-                } else if (ch == fenceChar && len >= fenceLen) {
-                    inFence = false;
-                    fenceChar = 0;
-                    fenceLen = 0;
-                }
                 std::size_t eol = md.find('\n', j);
+                std::size_t lineContentEnd = (eol == std::string_view::npos) ? n : eol;
                 std::size_t endLine = (eol == std::string_view::npos) ? n : (eol + 1);
-                appendEscapingUserPrefix(md.substr(i, endLine - i));
-                i = endLine;
-                atLineStart = true;
-                continue;
+                bool validFence = false;
+                if (!inFence) {
+                    // CommonMark §4.5: backtick fence info string must not contain backticks
+                    bool hasBacktickInInfo = (ch == '`') &&
+                        (md.substr(j, lineContentEnd - j).find('`') != std::string_view::npos);
+                    if (!hasBacktickInInfo) {
+                        inFence = true;
+                        fenceChar = ch;
+                        fenceLen = len;
+                        validFence = true;
+                    }
+                } else if (ch == fenceChar && len >= fenceLen) {
+                    // CommonMark §4.5: closing fence may only have optional trailing spaces/tabs before EOL
+                    bool trailingOnlyWs = true;
+                    for (std::size_t k = j; k < lineContentEnd; ++k) {
+                        if (md[k] != ' ' && md[k] != '\t' && md[k] != '\r') {
+                            trailingOnlyWs = false;
+                            break;
+                        }
+                    }
+                    if (trailingOnlyWs) {
+                        inFence = false;
+                        fenceChar = 0;
+                        fenceLen = 0;
+                        validFence = true;
+                    }
+                }
+                if (validFence) {
+                    appendEscapingUserPrefix(md.substr(i, endLine - i));
+                    i = endLine;
+                    atLineStart = true;
+                    continue;
+                }
             }
         }
         if (inFence) {
@@ -162,19 +197,40 @@ std::string protectSubscriptTokens(std::string_view md) {
             std::size_t j = i;
             while (j < n && md[j] == '`') ++j;
             std::size_t len = j - i;
-            if (!inInlineCode) {
-                inInlineCode = true;
-                codeTickLen = len;
-            } else if (len == codeTickLen) {
-                inInlineCode = false;
-                codeTickLen = 0;
+            // O(N) CommonMark §6.1 inline code span match: only consume as code if a matching
+            // closing backtick run of identical length exists before the end of the paragraph.
+            std::size_t closeEnd = std::string_view::npos;
+            if (len <= 16 && i >= noCloseUpTo[len]) {
+                std::size_t paraEnd = findParagraphEnd(j);
+                for (std::size_t k = j; k < paraEnd; ) {
+                    if (md[k] == '`') {
+                        std::size_t k2 = k;
+                        while (k2 < paraEnd && md[k2] == '`') ++k2;
+                        if (k2 - k == len) {
+                            closeEnd = k2;
+                            break;
+                        }
+                        k = k2;
+                    } else {
+                        ++k;
+                    }
+                }
+                if (closeEnd == std::string_view::npos) {
+                    noCloseUpTo[len] = paraEnd;
+                }
             }
-            out.append(md.substr(i, len));
-            i = j;
-            atLineStart = false;
+            if (closeEnd != std::string_view::npos) {
+                appendEscapingUserPrefix(md.substr(i, closeEnd - i));
+                atLineStart = (md[closeEnd - 1] == '\n');
+                i = closeEnd;
+            } else {
+                out.append(md.substr(i, len));
+                i = j;
+                atLineStart = false;
+            }
             continue;
         }
-        if (!inInlineCode && (md.substr(i).starts_with("http://") || md.substr(i).starts_with("https://"))) {
+        if (md.substr(i).starts_with("http://") || md.substr(i).starts_with("https://")) {
             // Protect '~' inside URLs so neither md4c strikethrough nor subscript mangles ~user/~page
             std::size_t j = i;
             while (j < n && !std::isspace(static_cast<unsigned char>(md[j])) &&
@@ -199,7 +255,7 @@ std::string protectSubscriptTokens(std::string_view md) {
             atLineStart = false;
             continue;
         }
-        if (!inInlineCode && md[i] == '~') {
+        if (md[i] == '~') {
             if (i + 1 < n && md[i + 1] == '~') {
                 // Leave ~~ or ~~~ (strikethrough / fenced code) untouched
                 while (i < n && md[i] == '~') out.push_back(md[i++]);

@@ -204,9 +204,17 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
                 line.push_back(c);
                 if (c == '\n' || line.size() > 2048) break;
             }
-            if (line.size() >= 4 && std::isdigit(static_cast<unsigned char>(line[0]))) {
+            if (line.size() >= 3 &&
+                std::isdigit(static_cast<unsigned char>(line[0])) &&
+                std::isdigit(static_cast<unsigned char>(line[1])) &&
+                std::isdigit(static_cast<unsigned char>(line[2]))) {
                 code = (line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0');
-                if (line[3] == ' ') return code;
+                if (line.size() == 3 || line[3] == ' ' || line[3] == '\r' || line[3] == '\n') {
+                    return code;
+                }
+                if (line[3] != '-') {
+                    return -1;
+                }
             } else {
                 return code;
             }

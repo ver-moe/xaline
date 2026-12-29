@@ -40,20 +40,31 @@ class SqliteStore {
         void clearCache();
         void close();
         StmtEntry* acquireStmt(std::string_view sql);
+        sqlite3_stmt* prepareTransient(std::string_view sql);
     };
 
     struct CachedStmt {
         PooledConn::StmtEntry* entry = nullptr;
         sqlite3_stmt* stmt = nullptr;
+        bool owned = false;
         CachedStmt(PooledConn& c, std::string_view sql) {
             entry = c.acquireStmt(sql);
-            stmt = entry ? entry->stmt : nullptr;
-            if (entry) entry->inUse = true;
+            if (entry) {
+                stmt = entry->stmt;
+                entry->inUse = true;
+            } else {
+                stmt = c.prepareTransient(sql);
+                owned = true;
+            }
         }
         ~CachedStmt() noexcept {
             if (stmt) {
-                sqlite3_reset(stmt);
-                sqlite3_clear_bindings(stmt);
+                if (owned) {
+                    sqlite3_finalize(stmt);
+                } else {
+                    sqlite3_reset(stmt);
+                    sqlite3_clear_bindings(stmt);
+                }
             }
             if (entry) entry->inUse = false;
         }

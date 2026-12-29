@@ -65,5 +65,5 @@ wsl bash -lc "cd /mnt/d/documents/code/C-C++cmake/xaline && cmake --preset linux
    - `windows-latest` uses Visual Studio's bundled `ninja.exe` (via `$env:VSINSTALLDIR`) and bundled git-less `vcpkg`, which **requires** `"builtin-baseline"` in `packaging/windows/vcpkg.json`.
 
 ## 5. Deeper Documentation
-- Read `docs/ARCHITECTURE.md` for full module map, concurrency/storage architecture, verified perf/benchmark baselines, and the 77-case regression & security test catalog.
+- Read `docs/ARCHITECTURE.md` for full module map, concurrency/storage architecture, verified perf/benchmark baselines, and the 78-case regression & security test catalog.
 - Read `docs/GUIDE.md` for end-user installation, Nginx proxy, security knobs, and environment tuning docs.

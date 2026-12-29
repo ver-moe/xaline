@@ -487,7 +487,7 @@ http::Response WalineService::okResponse(std::string_view dataJson, bool raw, bo
         body.reserve(dataJson.size() + 32);
         body += "{\"errno\":0,\"errmsg\":\"\",\"data\":";
         body += dataJson;
-        body += "}";
+        body += '}';
         r = http::Response::json(std::move(body), 200);
     }
     if (deprecated) r.setHeader("Deprecation", "true");
@@ -513,7 +513,7 @@ http::Response WalineService::failResponse(
         body += ",\"data\":";
         body += detailsJson;
     }
-    body += "}";
+    body += '}';
     http::Response r = http::Response::json(std::move(body), httpStatus);
     if (deprecated) r.setHeader("Deprecation", "true");
     return r;
@@ -631,7 +631,7 @@ yyjson_mut_val* WalineService::formatCommentJson(
     doc.addStr(obj, "avatar", resolveAvatar(mCfg, explicitAvatar, mail, nick));
 
     // Only expose raw Markdown `orig` to administrators or the comment's own author
-    if (admin || (ctx.isLoggedIn() && !row.userId.empty() && row.userId == ctx.user->objectId)) {
+    if (admin || (ctx.user.has_value() && !row.userId.empty() && row.userId == ctx.user->objectId)) {
         doc.addStr(obj, "orig", row.comment);
     }
 
