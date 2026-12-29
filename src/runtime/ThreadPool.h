@@ -6,6 +6,8 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -30,6 +32,7 @@ class ThreadPool {
     std::size_t mInFlight = 0;
     std::size_t mWaiting = 0;
     bool mStopping = false;
+    bool mStarted = false;
 
 #ifndef _WIN32
     static void* posixWorkerEntry(void* arg) {
@@ -39,12 +42,28 @@ class ThreadPool {
 #endif
 
 public:
-    explicit ThreadPool(int numThreads = 1) {
+    explicit ThreadPool(int numThreads = 1, bool autoStart = true) {
+        if (autoStart) {
+            start(numThreads);
+        }
+    }
+
+    void start(int numThreads = 1) {
         if (numThreads < 1) numThreads = 1;
+        {
+            std::lock_guard lock(mMutex);
+            if (mStarted || mStopping) return;
+            mStarted = true;
+        }
         mWorkers.reserve(static_cast<std::size_t>(numThreads));
 #ifdef _WIN32
-        for (int i = 0; i < numThreads; ++i) {
-            mWorkers.emplace_back([this] { workerLoop(); });
+        try {
+            for (int i = 0; i < numThreads; ++i) {
+                mWorkers.emplace_back([this] { workerLoop(); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
 #else
         // Use compact 512 KiB worker thread stack instead of glibc's 8 MiB default (saves 7.5 MiB VM/worker)
@@ -58,6 +77,7 @@ public:
         if (hasAttr) {
             pthread_attr_setstacksize(&attr, stackBytes);
         }
+        int lastErr = 0;
         for (int i = 0; i < numThreads; ++i) {
             pthread_t tid{};
             int rc = pthread_create(&tid, hasAttr ? &attr : nullptr, &ThreadPool::posixWorkerEntry, this);
@@ -66,12 +86,20 @@ public:
             }
             if (rc == 0) {
                 mWorkers.push_back(tid);
+            } else {
+                lastErr = rc;
+                break;
             }
         }
         if (hasAttr) {
             pthread_attr_destroy(&attr);
         }
+        if (mWorkers.size() < static_cast<std::size_t>(numThreads)) {
+            shutdown();
+            throw std::runtime_error("ThreadPool: pthread_create failed (rc=" + std::to_string(lastErr) + ")");
+        }
 #endif
+        mCv.notify_all();
     }
 
     ~ThreadPool() { shutdown(); }

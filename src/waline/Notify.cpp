@@ -1,21 +1,18 @@
 #include "waline/Notify.h"
 
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <wincrypt.h>
 #else
 #include <cerrno>
-#include <netdb.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 #endif
 #include <openssl/ssl.h>
-#include <openssl/x509.h>
 
 #include "runtime/HttpClient.h"
 #include "runtime/TcpSocket.h"
@@ -100,94 +97,64 @@ bool NotifyService::sendViaResend(std::string_view to, std::string_view subject,
 
 bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, std::string_view htmlBody) const {
     if (mCfg.smtpHost.empty() || !util::isValidEmail(util::trimView(to))) return false;
-    runtime::WinsockGuard::ensureInit();
 
 #ifdef _WIN32
     using SockT = SOCKET;
     constexpr SockT kBadSock = INVALID_SOCKET;
-    auto closeSock = [](SockT s) { closesocket(s); };
+    auto closeSock = [](SockT s) noexcept { closesocket(s); };
 #else
     using SockT = int;
     constexpr SockT kBadSock = -1;
-    auto closeSock = [](SockT s) { ::close(s); };
+    auto closeSock = [](SockT s) noexcept { ::close(s); };
 #endif
 
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    std::string portStr = std::to_string(mCfg.smtpPort);
-    if (getaddrinfo(mCfg.smtpHost.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
-        log::warn("SMTP DNS failed for {}", mCfg.smtpHost);
-        return false;
-    }
-
-    SockT sock = kBadSock;
-    for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-        sock = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (sock == kBadSock) continue;
-#ifdef _WIN32
-        DWORD tv = 8000;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        if (::connect(sock, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
-#else
-        timeval tv{8, 0};
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        int connRc = -1;
-        do {
-            connRc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
-        } while (connRc < 0 && errno == EINTR);
-        if (connRc == 0) break;
-#endif
-        closeSock(sock);
-        sock = kBadSock;
-    }
-    freeaddrinfo(res);
-    if (sock == kBadSock) {
-        log::warn("SMTP connect failed for {}:{}", mCfg.smtpHost, mCfg.smtpPort);
-        return false;
-    }
-
-    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (ctx) {
-        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
-#ifdef _WIN32
-        if (HCERTSTORE hStore = CertOpenSystemStoreA(0, "ROOT")) {
-            X509_STORE* store = SSL_CTX_get_cert_store(ctx);
-            PCCERT_CONTEXT pContext = nullptr;
-            while ((pContext = CertEnumCertificatesInStore(hStore, pContext)) != nullptr) {
-                const unsigned char* certBytes = pContext->pbCertEncoded;
-                if (X509* x509 = d2i_X509(nullptr, &certBytes, static_cast<long>(pContext->cbCertEncoded))) {
-                    X509_STORE_add_cert(store, x509);
-                    X509_free(x509);
-                }
-            }
-            CertCloseStore(hStore, 0);
+    struct ScopedSmtpSocket {
+        SockT fd = kBadSock;
+        decltype(closeSock) closer;
+        ~ScopedSmtpSocket() noexcept {
+            if (fd != kBadSock) closer(fd);
         }
-#endif
-    }
-    SSL* ssl = nullptr;
-    auto cleanup = [&]() {
-        if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
-        if (ctx) SSL_CTX_free(ctx);
-        if (sock != kBadSock) closeSock(sock);
+    };
+    struct SslDeleter {
+        void operator()(SSL* s) const noexcept {
+            if (s) {
+                SSL_shutdown(s);
+                SSL_free(s);
+            }
+        }
     };
 
+    std::string connErr;
+    std::intptr_t rawSock = runtime::HttpClient::connectTcpWithTimeout(mCfg.smtpHost, mCfg.smtpPort, 8000, connErr);
+    if (rawSock == -1) {
+        log::warn("SMTP connect failed for {}:{} ({})", mCfg.smtpHost, mCfg.smtpPort, connErr);
+        return false;
+    }
+    ScopedSmtpSocket sockGuard{static_cast<SockT>(rawSock), closeSock};
+    SockT sock = sockGuard.fd;
+
+    std::unique_ptr<SSL, SslDeleter> sslGuard;
+
     auto attachTls = [&]() -> bool {
+        SSL_CTX* ctx = runtime::HttpClient::sharedClientSslCtx();
         if (!ctx) return false;
-        ssl = SSL_new(ctx);
-        if (!ssl) return false;
-        SSL_set_fd(ssl, static_cast<int>(sock));
-        SSL_set_tlsext_host_name(ssl, mCfg.smtpHost.c_str());
-        SSL_set1_host(ssl, mCfg.smtpHost.c_str());
-        return SSL_connect(ssl) == 1;
+        sslGuard.reset(SSL_new(ctx));
+        if (!sslGuard) return false;
+        if (SSL_set_fd(sslGuard.get(), static_cast<int>(sock)) != 1) {
+            sslGuard.reset();
+            return false;
+        }
+        SSL_set_tlsext_host_name(sslGuard.get(), mCfg.smtpHost.c_str());
+        SSL_set1_host(sslGuard.get(), mCfg.smtpHost.c_str());
+        if (SSL_connect(sslGuard.get()) != 1) {
+            sslGuard.reset();
+            return false;
+        }
+        return true;
     };
 
     auto sendStr = [&](std::string_view s) -> bool {
+        SSL* ssl = sslGuard.get();
         std::size_t off = 0;
         while (off < s.size()) {
 #ifdef _WIN32
@@ -213,10 +180,12 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
     };
 
     auto readReplyCode = [&]() -> int {
+        SSL* ssl = sslGuard.get();
         std::string line;
         char c = 0;
         int code = 0;
-        while (true) {
+        constexpr int kMaxReplyLines = 64;
+        for (int lineCount = 0; lineCount < kMaxReplyLines; ++lineCount) {
             line.clear();
             while (true) {
                 int n = 0;
@@ -242,27 +211,30 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
                 return code;
             }
         }
+        return -1;
     };
 
     if (mCfg.smtpSecure && !attachTls()) {
-        cleanup();
         return false;
     }
 
-    if (readReplyCode() != 220) { cleanup(); return false; }
-    if (!sendStr("EHLO xaline\r\n") || readReplyCode() != 250) { cleanup(); return false; }
+    if (readReplyCode() != 220) return false;
+    if (!sendStr("EHLO xaline\r\n") || readReplyCode() != 250) return false;
 
+    // Port 587 (SMTP submission) mandates STARTTLS upgrade — never silently downgrade to cleartext AUTH!
     if (!mCfg.smtpSecure && mCfg.smtpPort == 587) {
-        if (sendStr("STARTTLS\r\n") && readReplyCode() == 220) {
-            if (!attachTls()) { cleanup(); return false; }
-            if (!sendStr("EHLO xaline\r\n") || readReplyCode() != 250) { cleanup(); return false; }
+        if (!sendStr("STARTTLS\r\n") || readReplyCode() != 220) {
+            log::warn("SMTP STARTTLS refused on {}:587; aborting to avoid plaintext credential leak", mCfg.smtpHost);
+            return false;
         }
+        if (!attachTls()) return false;
+        if (!sendStr("EHLO xaline\r\n") || readReplyCode() != 250) return false;
     }
 
     if (!mCfg.smtpUser.empty()) {
-        if (!sendStr("AUTH LOGIN\r\n") || readReplyCode() != 334) { cleanup(); return false; }
-        if (!sendStr(crypto::base64Encode(mCfg.smtpUser) + "\r\n") || readReplyCode() != 334) { cleanup(); return false; }
-        if (!sendStr(crypto::base64Encode(mCfg.smtpPass) + "\r\n") || readReplyCode() != 235) { cleanup(); return false; }
+        if (!sendStr("AUTH LOGIN\r\n") || readReplyCode() != 334) return false;
+        if (!sendStr(crypto::base64Encode(mCfg.smtpUser) + "\r\n") || readReplyCode() != 334) return false;
+        if (!sendStr(crypto::base64Encode(mCfg.smtpPass) + "\r\n") || readReplyCode() != 235) return false;
     }
 
     std::string fromEmail = !mCfg.senderEmail.empty() ? mCfg.senderEmail : mCfg.smtpUser;
@@ -270,9 +242,9 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
         ? ("\"" + sanitizeHeaderValue(mCfg.senderName) + "\" <" + sanitizeHeaderValue(fromEmail) + ">")
         : sanitizeHeaderValue(fromEmail);
 
-    if (!sendStr("MAIL FROM:<" + sanitizeHeaderValue(fromEmail) + ">\r\n") || readReplyCode() != 250) { cleanup(); return false; }
-    if (!sendStr("RCPT TO:<" + sanitizeHeaderValue(to) + ">\r\n") || readReplyCode() != 250) { cleanup(); return false; }
-    if (!sendStr("DATA\r\n") || readReplyCode() != 354) { cleanup(); return false; }
+    if (!sendStr("MAIL FROM:<" + sanitizeHeaderValue(fromEmail) + ">\r\n") || readReplyCode() != 250) return false;
+    if (!sendStr("RCPT TO:<" + sanitizeHeaderValue(to) + ">\r\n") || readReplyCode() != 250) return false;
+    if (!sendStr("DATA\r\n") || readReplyCode() != 354) return false;
 
     std::string encodedSubject = "=?UTF-8?B?" + crypto::base64Encode(sanitizeHeaderValue(subject)) + "?=";
     std::string mime =
@@ -286,7 +258,6 @@ bool NotifyService::sendViaSmtp(std::string_view to, std::string_view subject, s
 
     bool ok = sendStr(mime) && (readReplyCode() == 250);
     sendStr("QUIT\r\n");
-    cleanup();
     return ok;
 }
 

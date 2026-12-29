@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+struct ssl_ctx_st;
 
 namespace xaline::runtime {
 
@@ -29,6 +32,18 @@ struct ClientRequest {
 
 class HttpClient {
 public:
+    // Shared TLS client context (TLS >= 1.2, peer verification, Windows root store & cross-distro Linux CA probe)
+    static ssl_ctx_st* sharedClientSslCtx();
+
+    // Non-blocking TCP connect with steady_clock deadline (uses poll() on POSIX — safe for fd >= 1024)
+    // Returns native socket handle (intptr_t; -1 / INVALID_SOCKET on failure).
+    static std::intptr_t connectTcpWithTimeout(
+        const std::string& host,
+        uint16_t port,
+        int timeoutMs,
+        std::string& errOut
+    );
+
     static ClientResponse send(const ClientRequest& req);
 
     static ClientResponse get(

@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 
 #include <openssl/crypto.h>
@@ -307,14 +310,35 @@ struct BlowfishState {
     }
 };
 
+struct CleanseGuard {
+    void* ptr;
+    std::size_t len;
+    ~CleanseGuard() noexcept {
+        if (ptr && len > 0) OPENSSL_cleanse(ptr, len);
+    }
+};
+
+std::atomic<bool> gOpenSslStopping{false};
+
+void registerOpenSslCleanupHook() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        OPENSSL_atexit([] {
+            gOpenSslStopping.store(true, std::memory_order_release);
+        });
+    });
+}
+
 std::string bcryptCompute(std::string_view password, const uint8_t salt[16], int cost, char minor) {
     // OpenBSD $2b$/$2a$/$2y$ truncates at 72 bytes and appends NUL terminator (max 73 bytes, capped at 72 for 2b)
     std::array<uint8_t, 73> keyBuf{};
+    CleanseGuard keyCleanse{keyBuf.data(), keyBuf.size()};
     std::size_t pwLen = std::min<std::size_t>(password.size(), 72);
     std::memcpy(keyBuf.data(), password.data(), pwLen);
     std::size_t keyLen = (pwLen < 72) ? (pwLen + 1) : 72; // NUL included when < 72 (matches OpenBSD/bcryptjs)
 
     BlowfishState bf;
+    CleanseGuard bfCleanse{&bf, sizeof(bf)};
     bf.init();
     bf.expandKey(salt, 16, keyBuf.data(), keyLen);
 
@@ -335,6 +359,7 @@ std::string bcryptCompute(std::string_view password, const uint8_t salt[16], int
     }
 
     uint8_t digest[24]{};
+    CleanseGuard digCleanse{digest, sizeof(digest)};
     for (int i = 0; i < 6; ++i) {
         digest[i * 4 + 0] = static_cast<uint8_t>((cdata[i] >> 24) & 0xFF);
         digest[i * 4 + 1] = static_cast<uint8_t>((cdata[i] >> 16) & 0xFF);
@@ -369,8 +394,15 @@ std::string toHex(const uint8_t* data, std::size_t len) {
 std::size_t evpDigestStack(const EVP_MD* md, std::string_view data, uint8_t out[EVP_MAX_MD_SIZE]) {
     struct TlsMdCtx {
         EVP_MD_CTX* ctx = nullptr;
-        TlsMdCtx() : ctx(EVP_MD_CTX_new()) {}
-        ~TlsMdCtx() { if (ctx) EVP_MD_CTX_free(ctx); }
+        TlsMdCtx() {
+            registerOpenSslCleanupHook();
+            ctx = EVP_MD_CTX_new();
+        }
+        ~TlsMdCtx() {
+            if (ctx && !gOpenSslStopping.load(std::memory_order_acquire)) {
+                EVP_MD_CTX_free(ctx);
+            }
+        }
     };
     thread_local TlsMdCtx tls;
     if (!tls.ctx) throw std::runtime_error("EVP_MD_CTX_new failed");
@@ -400,12 +432,15 @@ std::size_t hmacDigestStack(const EVP_MD* md, std::string_view key, std::string_
             EVP_MAC* mac = nullptr;
             EVP_MAC_CTX* ctx = nullptr;
             TlsHmac() {
+                registerOpenSslCleanupHook();
                 mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
                 if (mac) ctx = EVP_MAC_CTX_new(mac);
             }
             ~TlsHmac() {
-                if (ctx) EVP_MAC_CTX_free(ctx);
-                if (mac) EVP_MAC_free(mac);
+                if (!gOpenSslStopping.load(std::memory_order_acquire)) {
+                    if (ctx) EVP_MAC_CTX_free(ctx);
+                    if (mac) EVP_MAC_free(mac);
+                }
             }
         };
         thread_local TlsHmac tls;
@@ -425,6 +460,9 @@ std::size_t hmacDigestStack(const EVP_MD* md, std::string_view key, std::string_
         }
     }
 #endif
+    if (key.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("HMAC key too large");
+    }
     unsigned int outLen = 0;
     unsigned char* res = HMAC(
         md,
@@ -445,6 +483,9 @@ std::vector<uint8_t> hmacDigest(const EVP_MD* md, std::string_view key, std::str
 } // namespace
 
 std::vector<uint8_t> randomBytes(std::size_t n) {
+    if (n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("randomBytes length exceeds INT_MAX");
+    }
     std::vector<uint8_t> out(n);
     if (n > 0 && RAND_bytes(out.data(), static_cast<int>(n)) != 1) {
         throw std::runtime_error("RAND_bytes failed");
@@ -505,6 +546,10 @@ std::vector<uint8_t> pbkdf2Sha256Raw(
     int iterations,
     std::size_t outLen
 ) {
+    const auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (password.size() > kMaxInt || saltLen > kMaxInt || outLen > kMaxInt) {
+        throw std::invalid_argument("PBKDF2 input exceeds INT_MAX");
+    }
     std::vector<uint8_t> out(outLen);
     if (PKCS5_PBKDF2_HMAC(
             password.data(), static_cast<int>(password.size()),
@@ -681,6 +726,7 @@ TotpSecret generateTotpSecret(std::string_view label) {
 std::string computeTotp(std::string_view base32Secret, int64_t timeStep) {
     auto keyBytes = base32Decode(base32Secret);
     if (!keyBytes || keyBytes->empty()) return "";
+    CleanseGuard keyCleanse{keyBytes->data(), keyBytes->size()};
     uint8_t counter[8];
     uint64_t step = static_cast<uint64_t>(timeStep);
     for (int i = 7; i >= 0; --i) {

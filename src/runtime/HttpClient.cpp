@@ -1,8 +1,10 @@
 #include "runtime/HttpClient.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -16,7 +18,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -43,6 +45,43 @@ using NativeSocket = int;
 constexpr NativeSocket kInvalidSocket = -1;
 inline void closeNativeSocket(NativeSocket s) noexcept { ::close(s); }
 #endif
+
+struct ScopedSocket {
+    NativeSocket fd = kInvalidSocket;
+    ScopedSocket() noexcept = default;
+    explicit ScopedSocket(NativeSocket s) noexcept : fd(s) {}
+    ~ScopedSocket() noexcept { reset(); }
+    ScopedSocket(const ScopedSocket&) = delete;
+    ScopedSocket& operator=(const ScopedSocket&) = delete;
+    void reset() noexcept {
+        if (fd != kInvalidSocket) {
+            closeNativeSocket(fd);
+            fd = kInvalidSocket;
+        }
+    }
+    NativeSocket release() noexcept {
+        NativeSocket out = fd;
+        fd = kInvalidSocket;
+        return out;
+    }
+};
+
+struct SslDeleter {
+    void operator()(SSL* s) const noexcept {
+        if (s) {
+            SSL_shutdown(s);
+            SSL_free(s);
+        }
+    }
+};
+using ScopedSsl = std::unique_ptr<SSL, SslDeleter>;
+
+struct AddrInfoDeleter {
+    void operator()(addrinfo* p) const noexcept {
+        if (p) freeaddrinfo(p);
+    }
+};
+using ScopedAddrInfo = std::unique_ptr<addrinfo, AddrInfoDeleter>;
 
 SSL_CTX* getSharedSslCtx() {
     static std::once_flag once;
@@ -98,18 +137,36 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
-    addrinfo* res = nullptr;
+    addrinfo* rawRes = nullptr;
     std::string portStr = std::to_string(port);
-    int gai = getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res);
-    if (gai != 0 || !res) {
+    int gai = getaddrinfo(host.c_str(), portStr.c_str(), &hints, &rawRes);
+    if (gai != 0 || !rawRes) {
         errOut = "DNS resolution failed";
         return kInvalidSocket;
     }
+    ScopedAddrInfo res(rawRes);
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeoutMs));
     NativeSocket sock = kInvalidSocket;
-    for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    for (addrinfo* rp = res.get(); rp != nullptr; rp = rp->ai_next) {
+#ifdef _WIN32
         sock = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+#else
+        int sockType = rp->ai_socktype;
+#ifdef SOCK_CLOEXEC
+        sockType |= SOCK_CLOEXEC;
+#endif
+        sock = ::socket(rp->ai_family, sockType, rp->ai_protocol);
+#endif
         if (sock == kInvalidSocket) continue;
+
+        auto now = std::chrono::steady_clock::now();
+        int remMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (remMs <= 0) {
+            closeNativeSocket(sock);
+            sock = kInvalidSocket;
+            break;
+        }
 
 #ifdef _WIN32
         u_long nonBlocking = 1;
@@ -123,7 +180,7 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
                 FD_ZERO(&errSet);
                 FD_SET(sock, &writeSet);
                 FD_SET(sock, &errSet);
-                timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+                timeval tv{remMs / 1000, (remMs % 1000) * 1000};
                 int sel = select(0, nullptr, &writeSet, &errSet, &tv);
                 int soErr = 0;
                 int soLen = sizeof(soErr);
@@ -152,22 +209,25 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
             rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
         } while (rc < 0 && errno == EINTR);
         if (rc < 0 && errno == EINPROGRESS) {
-            int sel = -1;
-            do {
-                fd_set writeSet;
-                FD_ZERO(&writeSet);
-                FD_SET(sock, &writeSet);
-                timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-                sel = ::select(sock + 1, nullptr, &writeSet, nullptr, &tv);
-                if (sel > 0 && FD_ISSET(sock, &writeSet)) {
+            // Use poll(2) instead of select(2): immune to FD_SETSIZE (1024) stack buffer overflow!
+            while (true) {
+                auto cur = std::chrono::steady_clock::now();
+                int waitMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - cur).count());
+                if (waitMs <= 0) break;
+                pollfd pfd{};
+                pfd.fd = sock;
+                pfd.events = POLLOUT;
+                int pr = ::poll(&pfd, 1, waitMs);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
                     int soErr = 0;
                     socklen_t soLen = sizeof(soErr);
                     if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
                         rc = 0;
                     }
-                    break;
                 }
-            } while (sel < 0 && errno == EINTR);
+                break;
+            }
         }
         if (rc == 0) {
             if (flags >= 0) fcntl(sock, F_SETFL, flags);
@@ -184,7 +244,6 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
         sock = kInvalidSocket;
     }
 
-    freeaddrinfo(res);
     if (sock == kInvalidSocket) {
         errOut = "TCP connect failed or timed out";
     }
@@ -192,6 +251,21 @@ NativeSocket connectWithTimeout(const std::string& host, uint16_t port, int time
 }
 
 } // namespace
+
+ssl_ctx_st* HttpClient::sharedClientSslCtx() {
+    return getSharedSslCtx();
+}
+
+std::intptr_t HttpClient::connectTcpWithTimeout(
+    const std::string& host,
+    uint16_t port,
+    int timeoutMs,
+    std::string& errOut
+) {
+    NativeSocket s = connectWithTimeout(host, port, timeoutMs, errOut);
+    if (s == kInvalidSocket) return static_cast<std::intptr_t>(-1);
+    return static_cast<std::intptr_t>(s);
+}
 
 static ClientResponse sendOnce(const ClientRequest& req) {
     ClientResponse resp;
@@ -201,44 +275,35 @@ static ClientResponse sendOnce(const ClientRequest& req) {
         return resp;
     }
 
-    NativeSocket sock = connectWithTimeout(parsed->host, parsed->port, req.timeoutMs, resp.error);
-    if (sock == kInvalidSocket) return resp;
+    ScopedSocket sockGuard(connectWithTimeout(parsed->host, parsed->port, req.timeoutMs, resp.error));
+    if (sockGuard.fd == kInvalidSocket) return resp;
 
-    SSL* ssl = nullptr;
-    auto cleanup = [&]() {
-        if (ssl) {
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-            ssl = nullptr;
-        }
-        if (sock != kInvalidSocket) {
-            closeNativeSocket(sock);
-            sock = kInvalidSocket;
-        }
-    };
-
+    ScopedSsl sslGuard;
     if (parsed->scheme == "https") {
         SSL_CTX* ctx = getSharedSslCtx();
         if (!ctx) {
             resp.error = "SSL_CTX initialization failed";
-            cleanup();
             return resp;
         }
-        ssl = SSL_new(ctx);
-        if (!ssl) {
+        sslGuard.reset(SSL_new(ctx));
+        if (!sslGuard) {
             resp.error = "SSL_new failed";
-            cleanup();
             return resp;
         }
-        SSL_set_fd(ssl, static_cast<int>(sock));
-        SSL_set_tlsext_host_name(ssl, parsed->host.c_str());
-        SSL_set1_host(ssl, parsed->host.c_str());
-        if (SSL_connect(ssl) != 1) {
+        if (SSL_set_fd(sslGuard.get(), static_cast<int>(sockGuard.fd)) != 1) {
+            resp.error = "SSL_set_fd failed";
+            return resp;
+        }
+        SSL_set_tlsext_host_name(sslGuard.get(), parsed->host.c_str());
+        SSL_set1_host(sslGuard.get(), parsed->host.c_str());
+        if (SSL_connect(sslGuard.get()) != 1) {
             resp.error = "TLS handshake failed";
-            cleanup();
             return resp;
         }
     }
+
+    SSL* ssl = sslGuard.get();
+    NativeSocket sock = sockGuard.fd;
 
     auto writeAll = [&](const char* data, std::size_t len) -> bool {
         std::size_t off = 0;
@@ -314,7 +379,6 @@ static ClientResponse sendOnce(const ClientRequest& req) {
 
     if (!writeAll(wire.data(), wire.size())) {
         resp.error = "Failed to send HTTP request";
-        cleanup();
         return resp;
     }
 
@@ -333,7 +397,8 @@ static ClientResponse sendOnce(const ClientRequest& req) {
         }
         raw.append(chunk, static_cast<std::size_t>(n));
     }
-    cleanup();
+    sslGuard.reset();
+    sockGuard.reset();
 
     if (truncated) {
         resp.error = "HTTP response exceeded maxResponseBytes limit";
@@ -362,22 +427,31 @@ static ClientResponse sendOnce(const ClientRequest& req) {
     resp.status = status;
     bool chunked = false;
     for (std::size_t i = 0; i < numHdrs; ++i) {
+        if (!hdrs[i].name) continue; // Guard against obs-fold NULL header name
         std::string_view k(hdrs[i].name, hdrs[i].name_len);
-        std::string_view v(hdrs[i].value, hdrs[i].value_len);
+        std::string_view v(hdrs[i].value ? hdrs[i].value : "", hdrs[i].value_len);
         resp.headers.emplace_back(k, v);
-        if (util::iequals(k, "transfer-encoding") && util::toLower(v).find("chunked") != std::string::npos) {
+        if (util::iequals(k, "transfer-encoding") && util::icontains(v, "chunked")) {
             chunked = true;
         }
     }
 
     std::string body = raw.substr(static_cast<std::size_t>(pret));
-    if (chunked && !body.empty()) {
+    if (chunked) {
+        if (body.empty()) {
+            resp.status = 0;
+            resp.error = "Truncated chunked HTTP response";
+            return resp;
+        }
         phr_chunked_decoder dec{};
         std::size_t bodyLen = body.size();
         ssize_t ret = phr_decode_chunked(&dec, body.data(), &bodyLen);
-        if (ret >= 0 || ret == -2) {
-            body.resize(bodyLen);
+        if (ret < 0) {
+            resp.status = 0;
+            resp.error = (ret == -2) ? "Truncated chunked HTTP response" : "Malformed chunked HTTP response";
+            return resp;
         }
+        body.resize(bodyLen);
     }
     resp.body = std::move(body);
     return resp;
@@ -468,11 +542,16 @@ ClientResponse HttpClient::getUnix(
         resp.error = "Invalid UNIX socket path";
         return resp;
     }
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
+    int sockType = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    sockType |= SOCK_CLOEXEC;
+#endif
+    ScopedSocket fdGuard(::socket(AF_UNIX, sockType, 0));
+    if (fdGuard.fd < 0) {
         resp.error = "socket(AF_UNIX) failed";
         return resp;
     }
+    int fd = fdGuard.fd;
     int ms = std::max(500, timeoutMs);
     timeval tv{ms / 1000, (ms % 1000) * 1000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -488,7 +567,6 @@ ClientResponse HttpClient::getUnix(
         rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), addrLen);
     } while (rc < 0 && errno == EINTR);
     if (rc < 0) {
-        ::close(fd);
         resp.error = "AF_UNIX connect failed";
         return resp;
     }
@@ -504,7 +582,6 @@ ClientResponse HttpClient::getUnix(
             n = ::send(fd, wire.data() + off, wire.size() - off, MSG_NOSIGNAL);
         } while (n < 0 && errno == EINTR);
         if (n <= 0) {
-            ::close(fd);
             resp.error = "AF_UNIX send failed";
             return resp;
         }
@@ -521,7 +598,7 @@ ClientResponse HttpClient::getUnix(
         if (n <= 0) break;
         raw.append(buf, static_cast<std::size_t>(n));
     }
-    ::close(fd);
+    fdGuard.reset();
 
     int minorVer = 0, status = 0;
     const char* msg = nullptr;
@@ -535,9 +612,10 @@ ClientResponse HttpClient::getUnix(
     }
     resp.status = status;
     for (std::size_t i = 0; i < numHdrs; ++i) {
+        if (!hdrs[i].name) continue;
         resp.headers.emplace_back(
             std::string(hdrs[i].name, hdrs[i].name_len),
-            std::string(hdrs[i].value, hdrs[i].value_len)
+            std::string(hdrs[i].value ? hdrs[i].value : "", hdrs[i].value_len)
         );
     }
     resp.body = raw.substr(static_cast<std::size_t>(pret));

@@ -182,7 +182,9 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, posixSignalHandler);
 #endif
 
-        xaline::runtime::ThreadPool pool(cfg.workerThreads);
+        // Defer worker thread creation until AFTER applyProcessSandbox() so every worker inherits
+        // Linux Landlock + PR_SET_NO_NEW_PRIVS (landlock_restrict_self only affects calling thread & children).
+        xaline::runtime::ThreadPool pool(cfg.workerThreads, false);
         xaline::waline::WalineService waline(cfg, pool, io);
 
         xaline::http::ServerOptions srvOpts;
@@ -218,6 +220,7 @@ int main(int argc, char** argv) {
         }
 
         // Apply zero-cost Linux Landlock + PR_SET_NO_NEW_PRIVS self-sandbox after DB & listener are open
+        // and strictly BEFORE spawning worker threads so every thread in the process is restricted.
         std::string sandboxStatus = "off";
         if (cfg.enableSandbox) {
             auto sb = xaline::util::applyProcessSandbox(
@@ -225,6 +228,8 @@ int main(int argc, char** argv) {
             );
             sandboxStatus = sb.landlockApplied ? sb.detail : (sb.noNewPrivs ? "no-new-privs" : sb.detail);
         }
+
+        pool.start(cfg.workerThreads);
 
         std::string listenEndpoint = !cfg.unixSocketPath.empty()
             ? ("unix:" + cfg.unixSocketPath)
