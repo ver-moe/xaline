@@ -65,8 +65,8 @@ sqlite3_stmt* prepareOrThrow(sqlite3* conn, const std::string& sql, bool persist
 } // namespace
 
 void SqliteStore::PooledConn::clearCache() {
-    for (auto& [_, st] : stmtCache) {
-        if (st) sqlite3_finalize(st);
+    for (auto& [_, ent] : stmtCache) {
+        if (ent.stmt) sqlite3_finalize(ent.stmt);
     }
     stmtCache.clear();
 }
@@ -79,19 +79,27 @@ void SqliteStore::PooledConn::close() {
     }
 }
 
-sqlite3_stmt* SqliteStore::PooledConn::acquireStmt(const std::string& sql) {
+SqliteStore::PooledConn::StmtEntry* SqliteStore::PooledConn::acquireStmt(std::string_view sql) {
     if (auto it = stmtCache.find(sql); it != stmtCache.end()) {
-        sqlite3_reset(it->second);
-        return it->second;
+        if (!it->second.inUse) {
+            sqlite3_reset(it->second.stmt);
+            return &it->second;
+        }
     }
     if (stmtCache.size() >= kMaxCachedStmts) {
-        auto victim = stmtCache.begin();
-        if (victim->second) sqlite3_finalize(victim->second);
-        stmtCache.erase(victim);
+        // Evict only an idle (not currently in-use) cached statement
+        for (auto it = stmtCache.begin(); it != stmtCache.end(); ++it) {
+            if (!it->second.inUse) {
+                if (it->second.stmt) sqlite3_finalize(it->second.stmt);
+                stmtCache.erase(it);
+                break;
+            }
+        }
     }
-    sqlite3_stmt* stmt = prepareOrThrow(db, sql, true);
-    stmtCache.emplace(sql, stmt);
-    return stmt;
+    std::string sqlOwned(sql);
+    sqlite3_stmt* stmt = prepareOrThrow(db, sqlOwned, true);
+    auto [it, _] = stmtCache.emplace(std::move(sqlOwned), StmtEntry{stmt, false});
+    return &it->second;
 }
 
 namespace {
@@ -174,9 +182,9 @@ SqliteStore::ReadLease::ReadLease(SqliteStore* s) : store(s) {
         return;
     }
     std::unique_lock lock(store->mReadPoolMutex);
-    store->mReadPoolCv.wait(lock, [this] { return !store->mReadPool.empty(); });
-    conn = store->mReadPool.back();
-    store->mReadPool.pop_back();
+    store->mReadPoolCv.wait(lock, [this] { return store->mReadPoolCount > 0; });
+    conn = store->mReadPool[--store->mReadPoolCount];
+    store->mReadPool[store->mReadPoolCount] = nullptr;
     store->mFreeReadConns.fetch_sub(1, std::memory_order_acq_rel);
 }
 
@@ -188,8 +196,7 @@ SqliteStore::ReadLease::~ReadLease() noexcept {
     }
     {
         std::lock_guard lock(store->mReadPoolMutex);
-        // mReadPool is pre-reserved to mAllReadConns.size(), so push_back never reallocates or throws
-        store->mReadPool.push_back(conn);
+        store->mReadPool[store->mReadPoolCount++] = conn;
         store->mFreeReadConns.fetch_add(1, std::memory_order_release);
     }
     store->mReadPoolCv.notify_one();
@@ -236,12 +243,12 @@ SqliteStore::SqliteStore(std::string dbPath, std::string tablePrefix, int reader
 
     if (!mIsMemory) {
         int readers = std::max(1, readerCount);
-        mReadPool.reserve(static_cast<std::size_t>(readers));
+        mReadPool.resize(static_cast<std::size_t>(readers), nullptr);
         mAllReadConns.reserve(static_cast<std::size_t>(readers));
         for (int i = 0; i < readers; ++i) {
             auto rc = std::make_unique<PooledConn>();
             rc->db = openConnection(true);
-            mReadPool.push_back(rc.get());
+            mReadPool[mReadPoolCount++] = rc.get();
             mAllReadConns.push_back(std::move(rc));
         }
         mFreeReadConns.store(readers, std::memory_order_release);
@@ -249,6 +256,7 @@ SqliteStore::SqliteStore(std::string dbPath, std::string tablePrefix, int reader
 }
 
 SqliteStore::~SqliteStore() {
+    mReadPoolCount = 0;
     mReadPool.clear();
     mAllReadConns.clear();
     mWriteConn.close();
@@ -314,7 +322,8 @@ void SqliteStore::releaseMemory() {
     }
     if (!mIsMemory) {
         std::lock_guard lock(mReadPoolMutex);
-        for (PooledConn* rc : mReadPool) {
+        for (std::size_t i = 0; i < mReadPoolCount; ++i) {
+            PooledConn* rc = mReadPool[i];
             if (rc && rc->db) {
                 sqlite3_db_release_memory(rc->db);
                 sqlite3_exec(rc->db, "PRAGMA shrink_memory;", nullptr, nullptr, nullptr);
@@ -507,7 +516,8 @@ void SqliteStore::refreshSchemaColumns() {
     }
 }
 
-const std::unordered_map<std::string, std::string>& SqliteStore::canonicalColsForTableLocked(
+const std::unordered_map<std::string, std::string, util::TransparentSvHash, std::equal_to<>>&
+SqliteStore::canonicalColsForTableLocked(
     std::string_view logical
 ) const {
     if (logical == "Comment") return mCommentColMap;
@@ -1985,6 +1995,8 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
     std::string defaultTs = util::formatIso8601Utc(util::nowEpochMs());
 
     WriteTxnGuard txn(mWriteConn);
+    std::string sqlBuf;
+    sqlBuf.reserve(256);
     for (std::size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
         const std::string col = quoteCol(op.type);
@@ -1992,12 +2004,12 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
 
         if (op.increment) {
             if (mCounterUrlUnique) {
-                CachedStmt sg(
-                    mWriteConn,
-                    "INSERT INTO " + t + " (\"url\", " + col + ", \"createdAt\", \"updatedAt\") VALUES (?, 1, ?, ?) "
-                    "ON CONFLICT(\"url\") DO UPDATE SET " + col + " = COALESCE(" + col + ", 0) + 1, "
-                    "\"updatedAt\" = excluded.\"updatedAt\" RETURNING " + col
-                );
+                sqlBuf.clear();
+                sqlBuf.append("INSERT INTO ").append(t).append(" (\"url\", ").append(col)
+                      .append(", \"createdAt\", \"updatedAt\") VALUES (?, 1, ?, ?) ON CONFLICT(\"url\") DO UPDATE SET ")
+                      .append(col).append(" = COALESCE(").append(col)
+                      .append(", 0) + 1, \"updatedAt\" = excluded.\"updatedAt\" RETURNING ").append(col);
+                CachedStmt sg(mWriteConn, sqlBuf);
                 bindText(sg.stmt, 1, op.path);
                 bindText(sg.stmt, 2, ts);
                 bindText(sg.stmt, 3, ts);
@@ -2008,11 +2020,11 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
             } else {
                 std::optional<int64_t> updatedVal;
                 {
-                    CachedStmt upd(
-                        mWriteConn,
-                        "UPDATE " + t + " SET " + col + " = COALESCE(" + col + ", 0) + 1, \"updatedAt\" = ? "
-                        "WHERE \"url\" = ? RETURNING " + col
-                    );
+                    sqlBuf.clear();
+                    sqlBuf.append("UPDATE ").append(t).append(" SET ").append(col)
+                          .append(" = COALESCE(").append(col)
+                          .append(", 0) + 1, \"updatedAt\" = ? WHERE \"url\" = ? RETURNING ").append(col);
+                    CachedStmt upd(mWriteConn, sqlBuf);
                     bindText(upd.stmt, 1, ts);
                     bindText(upd.stmt, 2, op.path);
                     if (sqlite3_step(upd.stmt) == SQLITE_ROW) {
@@ -2023,10 +2035,10 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
                 if (updatedVal) {
                     results[i] = *updatedVal;
                 } else {
-                    CachedStmt ins(
-                        mWriteConn,
-                        "INSERT INTO " + t + " (\"url\", " + col + ", \"createdAt\", \"updatedAt\") VALUES (?, 1, ?, ?)"
-                    );
+                    sqlBuf.clear();
+                    sqlBuf.append("INSERT INTO ").append(t).append(" (\"url\", ").append(col)
+                          .append(", \"createdAt\", \"updatedAt\") VALUES (?, 1, ?, ?)");
+                    CachedStmt ins(mWriteConn, sqlBuf);
                     bindText(ins.stmt, 1, op.path);
                     bindText(ins.stmt, 2, ts);
                     bindText(ins.stmt, 3, ts);
@@ -2035,11 +2047,11 @@ std::vector<std::optional<int64_t>> SqliteStore::changeCountersBatch(const std::
                 }
             }
         } else {
-            CachedStmt sg(
-                mWriteConn,
-                "UPDATE " + t + " SET " + col + " = MAX(COALESCE(" + col + ", 0) - 1, 0), \"updatedAt\" = ? "
-                "WHERE \"url\" = ? RETURNING " + col
-            );
+            sqlBuf.clear();
+            sqlBuf.append("UPDATE ").append(t).append(" SET ").append(col)
+                  .append(" = MAX(COALESCE(").append(col)
+                  .append(", 0) - 1, 0), \"updatedAt\" = ? WHERE \"url\" = ? RETURNING ").append(col);
+            CachedStmt sg(mWriteConn, sqlBuf);
             bindText(sg.stmt, 1, ts);
             bindText(sg.stmt, 2, op.path);
             if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
@@ -2114,7 +2126,7 @@ std::optional<UserRow> SqliteStore::getUserByOAuth(std::string_view provider, st
     if (!util::isValidOAuthProviderName(provider) || profileId.empty()) return std::nullopt;
     {
         std::lock_guard slock(mSchemaMutex);
-        if (!mUserCols.contains(std::string(provider))) return std::nullopt;
+        if (!mUserCols.contains(provider)) return std::nullopt;
     }
     ReadLease lease(this);
     StmtGuard sg;
@@ -2740,21 +2752,28 @@ std::string SqliteStore::importRowJsonLocked(
     std::string conflictSql;
     if (logicalTable == "Counter" && mCounterUrlUnique && hasNonNullUrl) {
         std::string updates;
+        updates.reserve(entries.size() * 64);
         for (const auto& e : entries) {
             if (!e.isJson) continue;
             std::string clow = util::toLower(e.col);
             if (clow == "url" || clow == "createdat" || clow == "updatedat") continue;
-            if (!updates.empty()) updates += ", ";
-            updates += "\"" + e.col + "\" = COALESCE(CAST(" + t + ".\"" + e.col +
-                       "\" AS INTEGER), 0) + COALESCE(CAST(excluded.\"" + e.col + "\" AS INTEGER), 0)";
+            if (!updates.empty()) updates.append(", ");
+            updates.push_back('"');
+            updates.append(e.col);
+            updates.append("\" = COALESCE(CAST(").append(t).append(".\"").append(e.col)
+                   .append("\" AS INTEGER), 0) + COALESCE(CAST(excluded.\"").append(e.col)
+                   .append("\" AS INTEGER), 0)");
         }
         if (auto itUpd = canonicalCols->find("updatedat"); itUpd != canonicalCols->end()) {
-            if (!updates.empty()) updates += ", ";
-            updates += "\"" + itUpd->second + "\" = excluded.\"" + itUpd->second + "\"";
+            if (!updates.empty()) updates.append(", ");
+            updates.push_back('"');
+            updates.append(itUpd->second);
+            updates.append("\" = excluded.\"").append(itUpd->second).push_back('"');
         }
         if (!updates.empty()) {
             if (auto itUrl = canonicalCols->find("url"); itUrl != canonicalCols->end()) {
-                conflictSql = " ON CONFLICT(\"" + itUrl->second + "\") DO UPDATE SET " + updates;
+                conflictSql.append(" ON CONFLICT(\"").append(itUrl->second)
+                           .append("\") DO UPDATE SET ").append(updates);
             }
         }
     }

@@ -622,9 +622,10 @@ yyjson_mut_val* WalineService::formatCommentJson(
     }
 
     if (admin || !mCfg.disableUserAgent) {
-        auto ua = util::parseUserAgentCached(row.ua);
-        doc.addStr(obj, "browser", ua.browser);
-        doc.addStr(obj, "os", ua.os);
+        util::withParsedUserAgent(row.ua, [&](std::string_view browser, std::string_view os) {
+            doc.addStr(obj, "browser", browser);
+            doc.addStr(obj, "os", os);
+        });
     }
 
     doc.addStr(obj, "avatar", resolveAvatar(mCfg, explicitAvatar, mail, nick));

@@ -182,7 +182,8 @@ Config Config::loadFromEnvironment(const std::string& envFilePath, std::string_v
     }
 
     cfg.host = env.getStr("HOST", env.getStr("XALINE_HOST", "0.0.0.0"));
-    cfg.port = static_cast<uint16_t>(env.getInt("PORT", env.getInt("LEAN_PORT", 8360)));
+    int rawPort = env.getInt("PORT", env.getInt("LEAN_PORT", 8360));
+    cfg.port = static_cast<uint16_t>((rawPort >= 0 && rawPort <= 65535) ? rawPort : 8360);
     cfg.unixSocketPath = util::trim(env.getStr("UNIX_SOCKET", env.getStr("XALINE_UNIX_SOCKET", "")));
     if (cfg.unixSocketPath.empty() && cfg.host.starts_with("unix:")) {
         cfg.unixSocketPath = util::trim(cfg.host.substr(5));
@@ -352,7 +353,8 @@ Config Config::loadFromEnvironment(const std::string& envFilePath, std::string_v
     cfg.resendApiKey = env.getStr("RESEND_API_KEY", "");
 
     cfg.smtpHost = env.getStr("SMTP_HOST", "");
-    cfg.smtpPort = static_cast<uint16_t>(env.getInt("SMTP_PORT", 465));
+    int rawSmtpPort = env.getInt("SMTP_PORT", 465);
+    cfg.smtpPort = static_cast<uint16_t>((rawSmtpPort >= 1 && rawSmtpPort <= 65535) ? rawSmtpPort : 465);
     cfg.smtpSecure = env.getBool("SMTP_SECURE", cfg.smtpPort == 465);
     cfg.smtpUser = env.getStr("SMTP_USER", "");
     cfg.smtpPass = env.getStr("SMTP_PASS", "");

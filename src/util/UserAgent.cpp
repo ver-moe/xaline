@@ -143,7 +143,9 @@ ParsedUserAgent parseUserAgent(std::string_view ua) {
     return res;
 }
 
-FormattedUserAgent parseUserAgentCached(std::string_view ua) {
+namespace detail {
+
+FormattedUserAgent lookupUserAgentCachedUnsafe(std::string_view ua) {
     if (ua.empty()) return {{}, {}};
     if (ua.size() > 512) {
         thread_local std::string bigBrowser;
@@ -180,5 +182,7 @@ FormattedUserAgent parseUserAgentCached(std::string_view ua) {
     slot.os = parsed.formatOs();
     return {slot.browser, slot.os};
 }
+
+} // namespace detail
 
 } // namespace xaline::util

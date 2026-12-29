@@ -146,9 +146,21 @@ std::string findSystemBinary(std::initializer_list<const char*> candidates) {
     return {};
 }
 
+// Helper: sync sibling parent directory metadata after atomic rename
+void fsyncParentDir(const std::string& dstPath) noexcept {
+    std::filesystem::path p(dstPath);
+    std::string dir = p.has_parent_path() ? p.parent_path().string() : ".";
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+}
+
 bool writeFileAtomicMode(const std::string& dstPath, std::string_view data, mode_t mode) {
-    std::string tmpPath = dstPath + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
-    int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    // Use unpredictable temp name + O_EXCL | O_NOFOLLOW to defeat symlink/race attacks in shared dirs
+    std::string tmpPath = dstPath + ".tmp." + crypto::randomHex(8);
+    int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return false;
     std::size_t off = 0;
     while (off < data.size()) {
@@ -175,7 +187,139 @@ bool writeFileAtomicMode(const std::string& dstPath, std::string_view data, mode
         ::unlink(tmpPath.c_str());
         return false;
     }
+    fsyncParentDir(dstPath);
     return true;
+}
+
+enum class ServiceMgrKind { None, Systemd, OpenRc };
+
+struct DetectedService {
+    ServiceMgrKind kind = ServiceMgrKind::None;
+    std::string binPath;
+    bool active = false;
+    bool enabled = false;
+};
+
+DetectedService detectXalineService() {
+    DetectedService s{};
+    std::string systemctlBin = findSystemBinary({"/usr/bin/systemctl", "/bin/systemctl"});
+    if (!systemctlBin.empty()) {
+        s.kind = ServiceMgrKind::Systemd;
+        s.binPath = std::move(systemctlBin);
+        s.active = (runExecvQuiet(s.binPath, {"is-active", "--quiet", "xaline"}) == 0);
+        s.enabled = (runExecvQuiet(s.binPath, {"is-enabled", "--quiet", "xaline"}) == 0);
+        return s;
+    }
+    std::string rcSvcBin = findSystemBinary({"/sbin/rc-service", "/usr/sbin/rc-service", "/bin/rc-service"});
+    if (!rcSvcBin.empty() && ::access("/etc/init.d/xaline", X_OK) == 0) {
+        s.kind = ServiceMgrKind::OpenRc;
+        s.binPath = std::move(rcSvcBin);
+        s.active = (runExecvQuiet(s.binPath, {"xaline", "status"}) == 0);
+        s.enabled = (::access("/etc/runlevels/default/xaline", F_OK) == 0);
+        return s;
+    }
+    return s;
+}
+
+bool restartXalineService(const DetectedService& svc) {
+    if (svc.kind == ServiceMgrKind::Systemd) {
+        return runExecvQuiet(svc.binPath, {"restart", "xaline"}) == 0;
+    }
+    if (svc.kind == ServiceMgrKind::OpenRc) {
+        return runExecvQuiet(svc.binPath, {"xaline", "restart"}) == 0;
+    }
+    return false;
+}
+
+bool isXalineServiceActive(const DetectedService& svc) {
+    if (svc.kind == ServiceMgrKind::Systemd) {
+        return runExecvQuiet(svc.binPath, {"is-active", "--quiet", "xaline"}) == 0;
+    }
+    if (svc.kind == ServiceMgrKind::OpenRc) {
+        return runExecvQuiet(svc.binPath, {"xaline", "status"}) == 0;
+    }
+    return false;
+}
+
+const char* serviceMgrLabel(const DetectedService& svc) noexcept {
+    if (svc.kind == ServiceMgrKind::Systemd) return "systemd";
+    if (svc.kind == ServiceMgrKind::OpenRc) return "openrc";
+    return "none";
+}
+
+// Extract bundled shared libraries (lib/libmimalloc.so.*, lib/libyyjson.so.*) from Ubuntu portable tarballs
+std::vector<std::pair<std::string, std::string>> extractBundledLibsFromTar(
+    std::string_view tarData,
+    std::size_t maxPerLibBytes = 16 * 1024 * 1024
+) {
+    std::vector<std::pair<std::string, std::string>> libs;
+    auto parseOct = [](const unsigned char* p, std::size_t len, uint64_t& out) -> bool {
+        out = 0;
+        std::size_t i = 0;
+        while (i < len && (p[i] == ' ' || p[i] == '\0')) ++i;
+        bool any = false;
+        while (i < len && p[i] >= '0' && p[i] <= '7') {
+            any = true;
+            if (out > (UINT64_MAX >> 3)) return false;
+            out = (out << 3) | static_cast<uint64_t>(p[i] - '0');
+            ++i;
+        }
+        while (i < len && (p[i] == ' ' || p[i] == '\0')) ++i;
+        return any && i == len;
+    };
+    auto cstrLen = [](const unsigned char* p, std::size_t cap) {
+        std::size_t n = 0;
+        while (n < cap && p[n] != '\0') ++n;
+        return n;
+    };
+
+    std::size_t off = 0;
+    while (off + 512 <= tarData.size()) {
+        const auto* hdr = reinterpret_cast<const unsigned char*>(tarData.data() + off);
+        bool allZero = true;
+        for (std::size_t i = 0; i < 512; ++i) {
+            if (hdr[i] != 0) { allZero = false; break; }
+        }
+        if (allZero) break;
+
+        uint64_t storedSum = 0;
+        if (!parseOct(hdr + 148, 8, storedSum)) break;
+        uint64_t uSum = 0;
+        int64_t sSum = 0;
+        for (std::size_t i = 0; i < 512; ++i) {
+            unsigned char u = (i >= 148 && i < 156) ? static_cast<unsigned char>(' ') : hdr[i];
+            uSum += u;
+            sSum += static_cast<signed char>(u);
+        }
+        if (storedSum != uSum && static_cast<int64_t>(storedSum) != sSum) break;
+
+        std::string_view name(reinterpret_cast<const char*>(hdr), cstrLen(hdr, 100));
+        std::string_view prefix(reinterpret_cast<const char*>(hdr + 345), cstrLen(hdr + 345, 155));
+        std::string fullPath = prefix.empty() ? std::string(name) : (std::string(prefix) + "/" + std::string(name));
+        if (fullPath.starts_with("./")) fullPath.erase(0, 2);
+
+        uint64_t fileSize = 0;
+        if (!parseOct(hdr + 124, 12, fileSize)) break;
+        char typeFlag = static_cast<char>(hdr[156]);
+        off += 512;
+        if (fileSize > maxPerLibBytes || off + fileSize > tarData.size()) break;
+
+        if ((typeFlag == '0' || typeFlag == '\0') &&
+            fullPath.find("..") == std::string::npos && fullPath.find('\\') == std::string::npos) {
+            auto libPos = fullPath.find("/lib/");
+            if (libPos != std::string::npos) {
+                std::string_view base = std::string_view(fullPath).substr(libPos + 5);
+                if (!base.empty() && base.find('/') == std::string_view::npos &&
+                    (base.starts_with("libmimalloc.so") || base.starts_with("libyyjson.so"))) {
+                    libs.emplace_back(std::string(base), std::string(tarData.data() + off, static_cast<std::size_t>(fileSize)));
+                }
+            }
+        }
+        uint64_t padded = (fileSize + 511ULL) & ~511ULL;
+        if (padded > tarData.size() - off) break;
+        off += static_cast<std::size_t>(padded);
+    }
+    return libs;
 }
 
 bool copyFileMode(const std::string& srcPath, const std::string& dstPath, mode_t mode) {
@@ -269,25 +413,42 @@ int compareSemVer(const SemVer& a, const SemVer& b) noexcept {
     if (!aPre && bPre) return 1;  // stable > pre-release
     if (aPre && !bPre) return -1; // pre-release < stable
 
-    auto ap = splitDots(a.prerelease);
-    auto bp = splitDots(b.prerelease);
-    const std::size_t n = std::min(ap.size(), bp.size());
-    for (std::size_t i = 0; i < n; ++i) {
-        if (ap[i] == bp[i]) continue;
-        bool aNum = isAllDigits(ap[i]);
-        bool bNum = isAllDigits(bp[i]);
+    // Zero-allocation dot-segment scanner (genuinely noexcept!)
+    auto nextSeg = [](std::string_view& rem, std::string_view& out) noexcept -> bool {
+        if (rem.empty()) return false;
+        auto dot = rem.find('.');
+        if (dot == std::string_view::npos) {
+            out = rem;
+            rem = {};
+        } else {
+            out = rem.substr(0, dot);
+            rem.remove_prefix(dot + 1);
+        }
+        return true;
+    };
+
+    std::string_view remA = a.prerelease;
+    std::string_view remB = b.prerelease;
+    while (true) {
+        std::string_view segA, segB;
+        bool hasA = nextSeg(remA, segA);
+        bool hasB = nextSeg(remB, segB);
+        if (!hasA && !hasB) return 0;
+        if (!hasA) return -1;
+        if (!hasB) return 1;
+        if (segA == segB) continue;
+        bool aNum = isAllDigits(segA);
+        bool bNum = isAllDigits(segB);
         if (aNum && bNum) {
-            auto av = parseInt64(ap[i]);
-            auto bv = parseInt64(bp[i]);
+            auto av = parseInt64(segA);
+            auto bv = parseInt64(segB);
             if (av && bv && *av != *bv) return *av < *bv ? -1 : 1;
         } else if (aNum != bNum) {
             // SemVer 2.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric
             return aNum ? -1 : 1;
         }
-        return ap[i] < bp[i] ? -1 : 1;
+        return segA < segB ? -1 : 1;
     }
-    if (ap.size() != bp.size()) return ap.size() < bp.size() ? -1 : 1;
-    return 0;
 }
 
 bool isSafeHttpsMirrorUrl(std::string_view url) noexcept {
@@ -299,8 +460,7 @@ bool isSafeHttpsMirrorUrl(std::string_view url) noexcept {
             return false;
         }
     }
-    auto parsed = parseHttpUrl(url);
-    return parsed.has_value() && parsed->scheme == "https" && !parsed->host.empty() && parsed->userinfo.empty();
+    return isValidHttpUrlNoAlloc(url, true, true);
 }
 
 std::optional<std::string> parseSha256SumsForFile(
@@ -754,6 +914,20 @@ int runUpgrade(const UpgradeOptions& opts) {
         return 1;
     }
 
+    // If portable Ubuntu tarball bundles sibling lib/*.so.*, update sibling lib/ directory atomically
+    auto bundledLibs = extractBundledLibsFromTar(*tarBytes);
+    if (!bundledLibs.empty()) {
+        std::filesystem::path libDir = std::filesystem::path(exePath).parent_path() / "lib";
+        std::error_code lec;
+        std::filesystem::create_directories(libDir, lec);
+        for (const auto& [libName, libData] : bundledLibs) {
+            if (!writeFileAtomicMode((libDir / libName).string(), libData, 0644)) {
+                std::fprintf(stderr, "Error: failed updating bundled library '%s'.\n", (libDir / libName).string().c_str());
+                return 1;
+            }
+        }
+    }
+
     const std::string newPath = exePath + ".new";
     const std::string bakPath = exePath + ".bak";
     if (!writeFileAtomicMode(newPath, *newBin, 0755)) {
@@ -782,38 +956,39 @@ int runUpgrade(const UpgradeOptions& opts) {
                      newPath.c_str(), exePath.c_str(), std::strerror(errno));
         return 1;
     }
+    fsyncParentDir(exePath);
     std::printf("Installed %s atomically (backup saved at %s).\n", best->tagName.c_str(), bakPath.c_str());
 
-    // Service-aware restart + /healthz auto-rollback
+    // Service-aware restart (systemd + Alpine OpenRC) + /healthz auto-rollback
     if (!opts.noRestart && opts.exePathOverride.empty()) {
-        std::string systemctlBin = findSystemBinary({"/usr/bin/systemctl", "/bin/systemctl"});
-        if (!systemctlBin.empty() && runExecvQuiet(systemctlBin, {"is-active", "--quiet", "xaline"}) == 0) {
-            std::printf("Restarting xaline.service...\n");
-            int restartRc = runExecvQuiet(systemctlBin, {"restart", "xaline"});
+        auto svc = detectXalineService();
+        if (svc.kind != ServiceMgrKind::None && svc.active) {
+            std::printf("Restarting xaline service (%s)...\n", serviceMgrLabel(svc));
+            bool restartOk = restartXalineService(svc);
             bool healthy = false;
-            if (restartRc == 0) {
+            if (restartOk) {
                 std::string envFile = resolveDefaultEnvPath(opts.envPath);
                 Config cfg = Config::loadFromEnvironment(envFile);
                 for (int attempt = 0; attempt < 10; ++attempt) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                    if (runExecvQuiet(systemctlBin, {"is-active", "--quiet", "xaline"}) == 0 &&
-                        probeLocalHealthz(cfg)) {
+                    if (isXalineServiceActive(svc) && probeLocalHealthz(cfg)) {
                         healthy = true;
                         break;
                     }
                 }
             }
             if (!healthy) {
-                std::fprintf(stderr, "ERROR: upgraded xaline.service failed health check! Rolling back...\n");
+                std::fprintf(stderr, "ERROR: upgraded xaline service failed health check! Rolling back...\n");
                 if (copyFileMode(bakPath, newPath, 0755) && ::rename(newPath.c_str(), exePath.c_str()) == 0) {
-                    runExecvQuiet(systemctlBin, {"restart", "xaline"});
+                    fsyncParentDir(exePath);
+                    restartXalineService(svc);
                     std::fprintf(stderr, "Rollback complete: restored previous binary from %s.\n", bakPath.c_str());
                 } else {
                     std::fprintf(stderr, "CRITICAL: automatic rollback failed; manually restore %s.\n", bakPath.c_str());
                 }
                 return 1;
             }
-            std::printf("xaline.service restarted and passed /healthz check.\n");
+            std::printf("xaline service (%s) restarted and passed /healthz check.\n", serviceMgrLabel(svc));
         }
     }
 
@@ -857,12 +1032,12 @@ int runRollback(const std::string& exePathOverride, bool noRestart) {
     std::printf("Restored previous binary from %s.\n", bakPath.c_str());
 
     if (!noRestart && exePathOverride.empty()) {
-        std::string systemctlBin = findSystemBinary({"/usr/bin/systemctl", "/bin/systemctl"});
-        if (!systemctlBin.empty() && runExecvQuiet(systemctlBin, {"is-active", "--quiet", "xaline"}) == 0) {
-            if (runExecvQuiet(systemctlBin, {"restart", "xaline"}) == 0) {
-                std::printf("Restarted xaline.service successfully.\n");
+        auto svc = detectXalineService();
+        if (svc.kind != ServiceMgrKind::None && svc.active) {
+            if (restartXalineService(svc)) {
+                std::printf("Restarted xaline service (%s) successfully.\n", serviceMgrLabel(svc));
             } else {
-                std::fprintf(stderr, "Warning: failed to restart xaline.service.\n");
+                std::fprintf(stderr, "Warning: failed to restart xaline service (%s).\n", serviceMgrLabel(svc));
                 return 1;
             }
         }
@@ -941,14 +1116,13 @@ int runDoctor(const std::string& envPathArg, const std::string& dbPathOverride) 
     }
 
 #ifndef _WIN32
-    std::string systemctlBin = findSystemBinary({"/usr/bin/systemctl", "/bin/systemctl"});
-    if (!systemctlBin.empty()) {
-        bool active = runExecvQuiet(systemctlBin, {"is-active", "--quiet", "xaline"}) == 0;
-        bool enabled = runExecvQuiet(systemctlBin, {"is-enabled", "--quiet", "xaline"}) == 0;
-        std::printf("[INFO] systemd    : xaline.service (%s, %s)\n",
-                    active ? "active" : "inactive",
-                    enabled ? "enabled" : "disabled");
-        if (active) {
+    auto svc = detectXalineService();
+    if (svc.kind != ServiceMgrKind::None) {
+        std::printf("[INFO] Service    : %s (%s, %s)\n",
+                    serviceMgrLabel(svc),
+                    svc.active ? "active" : "inactive",
+                    svc.enabled ? "enabled" : "disabled");
+        if (svc.active) {
             bool ok = probeLocalHealthz(cfg);
             std::printf("[%s] /healthz   : %s\n", ok ? "PASS" : "WARN",
                         ok ? "healthy (200 OK)" : "not reachable on configured address");
@@ -1024,12 +1198,28 @@ int runImportCli(const std::string& inFile, const std::string& envPathArg, const
     if (!dbPathOverride.empty()) cfg.sqlitePath = dbPathOverride;
 
     try {
+        constexpr uintmax_t kMaxImportFileBytes = 128ULL * 1024ULL * 1024ULL;
+        std::error_code szEc;
+        uintmax_t fileSize = std::filesystem::file_size(inFile, szEc);
+        if (szEc) {
+            std::fprintf(stderr, "Error: cannot stat '%s': %s\n", inFile.c_str(), szEc.message().c_str());
+            return 1;
+        }
+        if (fileSize == 0 || fileSize > kMaxImportFileBytes) {
+            std::fprintf(stderr, "Error: backup file size (%llu bytes) out of allowed bounds (1..128 MiB).\n",
+                         static_cast<unsigned long long>(fileSize));
+            return 1;
+        }
         std::ifstream ifs(inFile, std::ios::binary);
         if (!ifs) {
             std::fprintf(stderr, "Error: cannot open '%s'.\n", inFile.c_str());
             return 1;
         }
-        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::string raw(static_cast<std::size_t>(fileSize), '\0');
+        if (!ifs.read(raw.data(), static_cast<std::streamsize>(fileSize))) {
+            std::fprintf(stderr, "Error: failed reading '%s'.\n", inFile.c_str());
+            return 1;
+        }
         std::string_view view = raw;
         if (view.size() >= 3 && static_cast<unsigned char>(view[0]) == 0xEF &&
             static_cast<unsigned char>(view[1]) == 0xBB && static_cast<unsigned char>(view[2]) == 0xBF) {

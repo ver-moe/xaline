@@ -66,6 +66,7 @@ void printMemoryUsage(const char* tag) {
 struct BenchStats {
     double rps = 0;
     double avgUs = 0;
+    double p50Us = 0;
     double p95Us = 0;
     double p99Us = 0;
     int64_t totalReqs = 0;
@@ -194,6 +195,7 @@ BenchStats runKeepAliveBench(uint16_t port, const std::string& rawReq, int concu
         double sum = 0;
         for (double v : all) sum += v;
         st.avgUs = sum / static_cast<double>(all.size());
+        st.p50Us = all[static_cast<std::size_t>(all.size() * 0.50)];
         st.p95Us = all[static_cast<std::size_t>(all.size() * 0.95)];
         st.p99Us = all[static_cast<std::size_t>(all.size() * 0.99)];
     }
@@ -264,13 +266,25 @@ int main() {
     printMemoryUsage("Idle (seeded)");
 
     auto runCase = [&](const char* name, const std::string& req, int conc, int n) {
-        auto st = runKeepAliveBench(port, req, conc, n);
+        // Explicit warm-up pass before timed measurement (caches, TCP, thread pools, SQLite stmt cache)
+        (void)runKeepAliveBench(port, req, std::min(conc, 4), std::min(n / 10 + 10, 100));
+        // Run 3 measured samples and report median RPS for reproducible statistics
+        std::vector<BenchStats> samples;
+        samples.reserve(3);
+        for (int s = 0; s < 3; ++s) {
+            samples.push_back(runKeepAliveBench(port, req, conc, n));
+        }
+        std::sort(samples.begin(), samples.end(), [](const BenchStats& a, const BenchStats& b) {
+            return a.rps < b.rps;
+        });
+        const BenchStats& med = samples[1];
         std::printf(
-            "[BENCH %-24s] %6lld reqs | %9.1f req/s | avg %6.1f us | p95 %6.1f us | p99 %6.1f us | err %lld\n",
+            "[BENCH %-24s] %6lld reqs | med %9.1f req/s (min %.0f max %.0f) | p50 %6.1f | p95 %6.1f | p99 %6.1f us | err %lld\n",
             name,
-            static_cast<long long>(st.totalReqs),
-            st.rps, st.avgUs, st.p95Us, st.p99Us,
-            static_cast<long long>(st.errors)
+            static_cast<long long>(med.totalReqs),
+            med.rps, samples[0].rps, samples[2].rps,
+            med.p50Us, med.p95Us, med.p99Us,
+            static_cast<long long>(med.errors)
         );
     };
 

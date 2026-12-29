@@ -16,6 +16,7 @@
 #include <sqlite3.h>
 
 #include "db/Database.h"
+#include "util/StringUtil.h"
 
 namespace xaline::db {
 
@@ -26,24 +27,35 @@ class SqliteStore {
     bool mIsMemory = false;
 
     struct PooledConn {
+        struct StmtEntry {
+            sqlite3_stmt* stmt = nullptr;
+            bool inUse = false;
+        };
         sqlite3* db = nullptr;
-        std::unordered_map<std::string, sqlite3_stmt*> stmtCache;
+        std::unordered_map<std::string, StmtEntry, util::TransparentSvHash, std::equal_to<>> stmtCache;
         static constexpr std::size_t kMaxCachedStmts = 64;
 
         ~PooledConn() { close(); }
         operator sqlite3*() const noexcept { return db; }
         void clearCache();
         void close();
-        sqlite3_stmt* acquireStmt(const std::string& sql);
+        StmtEntry* acquireStmt(std::string_view sql);
     };
 
     struct CachedStmt {
+        PooledConn::StmtEntry* entry = nullptr;
         sqlite3_stmt* stmt = nullptr;
-        CachedStmt(PooledConn& c, const std::string& sql) : stmt(c.acquireStmt(sql)) {}
-        ~CachedStmt() {
+        CachedStmt(PooledConn& c, std::string_view sql) {
+            entry = c.acquireStmt(sql);
+            stmt = entry ? entry->stmt : nullptr;
+            if (entry) entry->inUse = true;
+        }
+        ~CachedStmt() noexcept {
             if (stmt) {
                 sqlite3_reset(stmt);
+                sqlite3_clear_bindings(stmt);
             }
+            if (entry) entry->inUse = false;
         }
         CachedStmt(const CachedStmt&) = delete;
         CachedStmt& operator=(const CachedStmt&) = delete;
@@ -54,20 +66,21 @@ class SqliteStore {
     mutable std::mutex mWriteMutex;
 
     // Pooled read connections for concurrent WAL reads (shares write conn if :memory:)
-    // Pre-reserved vector (LIFO) gives hot-cache reuse AND noexcept return in ~ReadLease()
+    // Pre-sized stack array + count gives hot-cache LIFO reuse AND statically-verifiable noexcept ~ReadLease()
     mutable std::mutex mReadPoolMutex;
     std::condition_variable mReadPoolCv;
     std::vector<PooledConn*> mReadPool;
+    std::size_t mReadPoolCount = 0;
     std::vector<std::unique_ptr<PooledConn>> mAllReadConns;
     std::atomic<int> mFreeReadConns{0};
 
-    // Cached known column names & lowercase->canonical column maps per table
+    // Cached known column names & lowercase->canonical column maps per table (transparent lookup)
     mutable std::mutex mSchemaMutex;
-    std::unordered_set<std::string> mCounterCols;
-    std::unordered_set<std::string> mUserCols;
-    std::unordered_map<std::string, std::string> mCommentColMap;
-    std::unordered_map<std::string, std::string> mCounterColMap;
-    std::unordered_map<std::string, std::string> mUserColMap;
+    std::unordered_set<std::string, util::TransparentSvHash, std::equal_to<>> mCounterCols;
+    std::unordered_set<std::string, util::TransparentSvHash, std::equal_to<>> mUserCols;
+    std::unordered_map<std::string, std::string, util::TransparentSvHash, std::equal_to<>> mCommentColMap;
+    std::unordered_map<std::string, std::string, util::TransparentSvHash, std::equal_to<>> mCounterColMap;
+    std::unordered_map<std::string, std::string, util::TransparentSvHash, std::equal_to<>> mUserColMap;
     bool mCounterUrlUnique = false;
 
     // Monotonic write generation counters for strongly-consistent public GET cache invalidation
@@ -286,7 +299,8 @@ private:
     sqlite3* openConnection(bool readOnly);
     void execSql(sqlite3* conn, const std::string& sql);
     void refreshSchemaColumns();
-    const std::unordered_map<std::string, std::string>& canonicalColsForTableLocked(std::string_view logical) const;
+    const std::unordered_map<std::string, std::string, util::TransparentSvHash, std::equal_to<>>&
+    canonicalColsForTableLocked(std::string_view logical) const;
     std::optional<std::string> findUserIdByEmailLocked(std::string_view email);
     std::string importRowJsonLocked(
         std::string_view logicalTable,

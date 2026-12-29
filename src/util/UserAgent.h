@@ -23,7 +23,17 @@ struct FormattedUserAgent {
 };
 
 ParsedUserAgent parseUserAgent(std::string_view ua);
-// Fast thread-local cached UA formatter (zero alloc & zero substring scans on cache hit)
-FormattedUserAgent parseUserAgentCached(std::string_view ua);
+
+namespace detail {
+FormattedUserAgent lookupUserAgentCachedUnsafe(std::string_view ua);
+} // namespace detail
+
+// Safe scoped thread-local cached UA formatter: borrows views strictly for the callback's duration
+// so callers can never retain a dangling string_view across subsequent lookups.
+template <typename Fn>
+decltype(auto) withParsedUserAgent(std::string_view ua, Fn&& fn) {
+    FormattedUserAgent res = detail::lookupUserAgentCachedUnsafe(ua);
+    return fn(res.browser, res.os);
+}
 
 } // namespace xaline::util

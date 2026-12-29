@@ -128,30 +128,30 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 
-    if (auto subRc = xaline::util::tryRunCliSubcommand(argc, argv)) {
-        return *subRc;
-    }
-
-    std::string envPath = ".env";
-    std::string profileOverride;
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg(argv[i]);
-        if (arg == "-v" || arg == "--version") {
-            std::printf("xaline %s (Waline protocol v1.45.0)\n", XALINE_VERSION);
-            return 0;
-        }
-        if (arg == "-h" || arg == "--help") {
-            printUsage();
-            return 0;
-        }
-        if (arg == "--env" && i + 1 < argc) {
-            envPath = argv[++i];
-        } else if (arg == "--profile" && i + 1 < argc) {
-            profileOverride = argv[++i];
-        }
-    }
-
     try {
+        if (auto subRc = xaline::util::tryRunCliSubcommand(argc, argv)) {
+            return *subRc;
+        }
+
+        std::string envPath = ".env";
+        std::string profileOverride;
+        for (int i = 1; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            if (arg == "-v" || arg == "--version") {
+                std::printf("xaline %s (Waline protocol v1.45.0)\n", XALINE_VERSION);
+                return 0;
+            }
+            if (arg == "-h" || arg == "--help") {
+                printUsage();
+                return 0;
+            }
+            if (arg == "--env" && i + 1 < argc) {
+                envPath = argv[++i];
+            } else if (arg == "--profile" && i + 1 < argc) {
+                profileOverride = argv[++i];
+            }
+        }
+
         xaline::Config cfg = xaline::Config::loadFromEnvironment(envPath, profileOverride);
 
         for (int i = 1; i < argc; ++i) {
@@ -299,7 +299,12 @@ int main(int argc, char** argv) {
         io.run();
         return 0;
     } catch (const std::exception& ex) {
-        xaline::log::error("Fatal error: {}", ex.what());
+        try {
+            xaline::log::error("Fatal error: {}", ex.what());
+        } catch (...) {
+        }
+        return 1;
+    } catch (...) {
         return 1;
     }
 }

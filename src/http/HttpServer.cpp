@@ -1,6 +1,7 @@
 #include "http/HttpServer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
 
@@ -194,27 +195,36 @@ void resolveServerOriginInto(const Request& req, bool trustProxy, std::string& o
     out.append(host.data(), host.size());
 }
 
-// Thread-local micro buffer pools on I/O thread: 0 heap allocs on active keep-alive bursts,
-// and 0 bytes of I/O buffer pinned on idle keep-alive connections!
+// Thread-local fixed-capacity micro buffer pools on I/O thread: 0 heap allocs on active
+// keep-alive bursts, 0 bytes pinned on idle connections, and genuinely noexcept return paths!
 constexpr std::size_t kInitialBufSize = 2048;
 constexpr std::size_t kMaxPooledBufs = 16;
 
-std::vector<std::vector<char>>& threadReadBufPool() {
-    thread_local std::vector<std::vector<char>> pool;
+struct ReadBufPool {
+    std::array<std::vector<char>, kMaxPooledBufs> slots;
+    std::size_t count = 0;
+};
+
+struct HdrWirePool {
+    std::array<std::string, kMaxPooledBufs> slots;
+    std::size_t count = 0;
+};
+
+ReadBufPool& threadReadBufPool() noexcept {
+    thread_local ReadBufPool pool;
     return pool;
 }
 
-std::vector<std::string>& threadHdrWirePool() {
-    thread_local std::vector<std::string> pool;
+HdrWirePool& threadHdrWirePool() noexcept {
+    thread_local HdrWirePool pool;
     return pool;
 }
 
 std::vector<char> borrowReadBuf() {
     auto& pool = threadReadBufPool();
-    if (!pool.empty()) {
-        auto b = std::move(pool.back());
-        pool.pop_back();
-        if (b.size() < kInitialBufSize) b.resize(kInitialBufSize);
+    if (pool.count > 0) {
+        auto b = std::move(pool.slots[--pool.count]);
+        if (b.size() != kInitialBufSize) b.resize(kInitialBufSize);
         return b;
     }
     return std::vector<char>(kInitialBufSize);
@@ -226,17 +236,15 @@ void returnReadBuf(std::vector<char>&& b) noexcept {
         return;
     }
     auto& pool = threadReadBufPool();
-    if (pool.size() < kMaxPooledBufs) {
-        if (b.size() != kInitialBufSize) b.resize(kInitialBufSize);
-        pool.push_back(std::move(b));
+    if (pool.count < kMaxPooledBufs) {
+        pool.slots[pool.count++] = std::move(b);
     }
 }
 
 std::string borrowHdrWire() {
     auto& pool = threadHdrWirePool();
-    if (!pool.empty()) {
-        auto s = std::move(pool.back());
-        pool.pop_back();
+    if (pool.count > 0) {
+        auto s = std::move(pool.slots[--pool.count]);
         s.clear();
         return s;
     }
@@ -251,9 +259,9 @@ void returnHdrWire(std::string&& s) noexcept {
         return;
     }
     auto& pool = threadHdrWirePool();
-    if (pool.size() < kMaxPooledBufs) {
+    if (pool.count < kMaxPooledBufs) {
         s.clear();
-        pool.push_back(std::move(s));
+        pool.slots[pool.count++] = std::move(s);
     }
 }
 

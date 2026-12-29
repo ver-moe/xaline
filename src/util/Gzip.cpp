@@ -24,6 +24,7 @@ constexpr std::array<uint32_t, 256> makeCrc32Table() noexcept {
 }
 
 constexpr auto kCrc32Table = makeCrc32Table();
+static_assert(kCrc32Table[0] == 0x00000000u && kCrc32Table[1] == 0x77073096u, "CRC32 table verification");
 
 constexpr uint16_t reverseBits(uint16_t v, int n) noexcept {
     uint16_t r = 0;
@@ -33,6 +34,7 @@ constexpr uint16_t reverseBits(uint16_t v, int n) noexcept {
     }
     return r;
 }
+static_assert(reverseBits(0b10110u, 5) == 0b01101u, "reverseBits verification");
 
 struct FixedLitTable {
     std::array<uint16_t, 288> code{};
@@ -249,8 +251,8 @@ struct HuffTable {
 
         std::array<uint16_t, kMaxBits + 1> offs{};
         for (int len = 1; len < kMaxBits; ++len) {
-            offs[static_cast<std::size_t>(len + 1)] =
-                static_cast<uint16_t>(offs[static_cast<std::size_t>(len)] + count[static_cast<std::size_t>(len)]);
+            const auto uLen = static_cast<std::size_t>(len);
+            offs[uLen + 1u] = static_cast<uint16_t>(offs[uLen] + count[uLen]);
         }
         for (std::size_t sym = 0; sym < numSyms; ++sym) {
             uint8_t l = lengths[sym];
@@ -271,7 +273,7 @@ struct HuffTable {
             code |= static_cast<int>(bit);
             int c = count[static_cast<std::size_t>(len)];
             if (code - c < first) {
-                symOut = symbols[static_cast<std::size_t>(index + (code - first))];
+                symOut = symbols[static_cast<std::size_t>(index) + static_cast<std::size_t>(code - first)];
                 return true;
             }
             index += c;
@@ -300,16 +302,16 @@ bool inflateHuffmanBlock(
             return true;
         } else {
             if (sym > 285) return false;
-            std::size_t lIdx = sym - 257;
+            std::size_t lIdx = static_cast<std::size_t>(sym - 257);
             uint32_t extra = 0;
             if (!br.readBits(kLenExtra[lIdx], extra)) return false;
-            std::size_t length = kLenBase[lIdx] + extra;
+            std::size_t length = static_cast<std::size_t>(kLenBase[lIdx]) + static_cast<std::size_t>(extra);
 
             uint16_t dSym = 0;
             if (!distTable.decode(br, dSym) || dSym >= 30) return false;
             uint32_t dExtra = 0;
             if (!br.readBits(kDistExtra[dSym], dExtra)) return false;
-            std::size_t dist = kDistBase[dSym] + dExtra;
+            std::size_t dist = static_cast<std::size_t>(kDistBase[dSym]) + static_cast<std::size_t>(dExtra);
 
             if (dist == 0 || dist > out.size() || out.size() + length > maxOutBytes) {
                 return false;
@@ -438,37 +440,7 @@ std::optional<std::string> gzipCompress(std::string_view input, bool onlyIfSmall
 std::optional<std::string> gzipDecompress(std::string_view gzipData, std::size_t maxOutBytes) {
     if (gzipData.size() < 18) return std::nullopt;
     const auto* raw = reinterpret_cast<const uint8_t*>(gzipData.data());
-    if (raw[0] != 0x1fu || raw[1] != 0x8bu || raw[2] != 0x08u) return std::nullopt;
-
-    uint8_t flg = raw[3];
-    if (flg & 0xE0u) return std::nullopt; // reserved flags
-    std::size_t pos = 10;
-
-    if (flg & 0x04u) { // FEXTRA
-        if (pos + 2 > gzipData.size()) return std::nullopt;
-        uint16_t xlen = static_cast<uint16_t>(raw[pos] | (raw[pos + 1] << 8));
-        pos += 2 + xlen;
-        if (pos > gzipData.size()) return std::nullopt;
-    }
-    if (flg & 0x08u) { // FNAME
-        while (pos < gzipData.size() && raw[pos] != 0) ++pos;
-        if (pos >= gzipData.size()) return std::nullopt;
-        ++pos;
-    }
-    if (flg & 0x10u) { // FCOMMENT
-        while (pos < gzipData.size() && raw[pos] != 0) ++pos;
-        if (pos >= gzipData.size()) return std::nullopt;
-        ++pos;
-    }
-    if (flg & 0x02u) { // FHCRC
-        if (pos + 2 > gzipData.size()) return std::nullopt;
-        pos += 2;
-    }
-    if (pos + 8 > gzipData.size()) return std::nullopt;
-
-    BitReader br(raw + pos, gzipData.size() - pos - 8);
-    std::string out;
-    out.reserve(std::min<std::size_t>(gzipData.size() * 3, maxOutBytes));
+    const std::size_t totalLen = gzipData.size();
 
     static const HuffTable kDecFixedLit = []() {
         std::array<uint8_t, 288> lens{};
@@ -488,100 +460,150 @@ std::optional<std::string> gzipDecompress(std::string_view gzipData, std::size_t
         return t;
     }();
 
-    while (true) {
-        uint32_t bfinal = 0, btype = 0;
-        if (!br.readBits(1, bfinal) || !br.readBits(2, btype)) return std::nullopt;
+    std::string out;
+    out.reserve(std::min<std::size_t>(totalLen * 3, maxOutBytes));
 
-        if (btype == 0) {
-            uint8_t hdr[4]{};
-            if (!br.readAlignedBytes(hdr, 4)) return std::nullopt;
-            uint16_t len = static_cast<uint16_t>(hdr[0] | (hdr[1] << 8));
-            uint16_t nlen = static_cast<uint16_t>(hdr[2] | (hdr[3] << 8));
-            if (static_cast<uint16_t>(len ^ 0xFFFFu) != nlen) return std::nullopt;
-            if (out.size() + len > maxOutBytes) return std::nullopt;
-            std::size_t oldSz = out.size();
-            out.resize(oldSz + len);
-            if (len > 0 && !br.readAlignedBytes(reinterpret_cast<uint8_t*>(out.data() + oldSz), len)) {
-                return std::nullopt;
-            }
-        } else if (btype == 1) {
-            if (!inflateHuffmanBlock(br, kDecFixedLit, kDecFixedDist, out, maxOutBytes)) {
-                return std::nullopt;
-            }
-        } else if (btype == 2) {
-            uint32_t hlit = 0, hdist = 0, hclen = 0;
-            if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) {
-                return std::nullopt;
-            }
-            hlit += 257;
-            hdist += 1;
-            hclen += 4;
-            if (hlit > 286 || hdist > 30) return std::nullopt;
-
-            static constexpr uint8_t kClOrder[19] = {
-                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
-            };
-            std::array<uint8_t, 19> clLens{};
-            for (uint32_t i = 0; i < hclen; ++i) {
-                uint32_t v = 0;
-                if (!br.readBits(3, v)) return std::nullopt;
-                clLens[kClOrder[i]] = static_cast<uint8_t>(v);
-            }
-            HuffTable clTable;
-            if (!clTable.build(clLens.data(), clLens.size())) return std::nullopt;
-
-            std::array<uint8_t, 320> allLens{};
-            std::size_t total = hlit + hdist;
-            std::size_t idx = 0;
-            while (idx < total) {
-                uint16_t sym = 0;
-                if (!clTable.decode(br, sym)) return std::nullopt;
-                if (sym < 16) {
-                    allLens[idx++] = static_cast<uint8_t>(sym);
-                } else if (sym == 16) {
-                    if (idx == 0) return std::nullopt;
-                    uint32_t rep = 0;
-                    if (!br.readBits(2, rep)) return std::nullopt;
-                    rep += 3;
-                    uint8_t prev = allLens[idx - 1];
-                    if (idx + rep > total) return std::nullopt;
-                    for (uint32_t r = 0; r < rep; ++r) allLens[idx++] = prev;
-                } else if (sym == 17) {
-                    uint32_t rep = 0;
-                    if (!br.readBits(3, rep)) return std::nullopt;
-                    rep += 3;
-                    if (idx + rep > total) return std::nullopt;
-                    for (uint32_t r = 0; r < rep; ++r) allLens[idx++] = 0;
-                } else if (sym == 18) {
-                    uint32_t rep = 0;
-                    if (!br.readBits(7, rep)) return std::nullopt;
-                    rep += 11;
-                    if (idx + rep > total) return std::nullopt;
-                    for (uint32_t r = 0; r < rep; ++r) allLens[idx++] = 0;
-                } else {
-                    return std::nullopt;
-                }
-            }
-            HuffTable litTable, distTable;
-            if (!litTable.build(allLens.data(), hlit) ||
-                !distTable.build(allLens.data() + hlit, hdist)) {
-                return std::nullopt;
-            }
-            if (!inflateHuffmanBlock(br, litTable, distTable, out, maxOutBytes)) {
-                return std::nullopt;
-            }
-        } else {
+    // Support both single-member and valid RFC 1952 concatenated multi-member gzip streams,
+    // while strictly rejecting any unconsumed trailing garbage bytes.
+    std::size_t memberStart = 0;
+    while (memberStart < totalLen) {
+        if (totalLen - memberStart < 18) return std::nullopt;
+        if (raw[memberStart] != 0x1fu || raw[memberStart + 1] != 0x8bu || raw[memberStart + 2] != 0x08u) {
             return std::nullopt;
         }
 
-        if (bfinal) break;
-    }
+        uint8_t flg = raw[memberStart + 3];
+        if (flg & 0xE0u) return std::nullopt; // reserved flags
+        std::size_t pos = memberStart + 10;
 
-    const uint8_t* trailer = raw + gzipData.size() - 8;
-    uint32_t expectedCrc = readLe32(trailer);
-    uint32_t expectedSize = readLe32(trailer + 4);
-    if (crc32(out.data(), out.size()) != expectedCrc) return std::nullopt;
-    if (static_cast<uint32_t>(out.size() & 0xFFFFFFFFu) != expectedSize) return std::nullopt;
+        if (flg & 0x04u) { // FEXTRA
+            if (pos + 2 > totalLen) return std::nullopt;
+            uint16_t xlen = static_cast<uint16_t>(raw[pos] | (raw[pos + 1] << 8));
+            pos += 2 + static_cast<std::size_t>(xlen);
+            if (pos > totalLen) return std::nullopt;
+        }
+        if (flg & 0x08u) { // FNAME
+            while (pos < totalLen && raw[pos] != 0) ++pos;
+            if (pos >= totalLen) return std::nullopt;
+            ++pos;
+        }
+        if (flg & 0x10u) { // FCOMMENT
+            while (pos < totalLen && raw[pos] != 0) ++pos;
+            if (pos >= totalLen) return std::nullopt;
+            ++pos;
+        }
+        if (flg & 0x02u) { // FHCRC
+            if (pos + 2 > totalLen) return std::nullopt;
+            pos += 2;
+        }
+        if (pos + 8 > totalLen) return std::nullopt;
+
+        const std::size_t memberOutStart = out.size();
+        BitReader br(raw + pos, totalLen - pos - 8);
+
+        while (true) {
+            uint32_t bfinal = 0, btype = 0;
+            if (!br.readBits(1, bfinal) || !br.readBits(2, btype)) return std::nullopt;
+
+            if (btype == 0) {
+                uint8_t hdr[4]{};
+                if (!br.readAlignedBytes(hdr, 4)) return std::nullopt;
+                uint16_t len = static_cast<uint16_t>(hdr[0] | (hdr[1] << 8));
+                uint16_t nlen = static_cast<uint16_t>(hdr[2] | (hdr[3] << 8));
+                if (static_cast<uint16_t>(len ^ 0xFFFFu) != nlen) return std::nullopt;
+                if (out.size() + len > maxOutBytes) return std::nullopt;
+                std::size_t oldSz = out.size();
+                out.resize(oldSz + len);
+                if (len > 0 && !br.readAlignedBytes(reinterpret_cast<uint8_t*>(out.data() + oldSz), len)) {
+                    return std::nullopt;
+                }
+            } else if (btype == 1) {
+                if (!inflateHuffmanBlock(br, kDecFixedLit, kDecFixedDist, out, maxOutBytes)) {
+                    return std::nullopt;
+                }
+            } else if (btype == 2) {
+                uint32_t hlit = 0, hdist = 0, hclen = 0;
+                if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) {
+                    return std::nullopt;
+                }
+                hlit += 257;
+                hdist += 1;
+                hclen += 4;
+                if (hlit > 286 || hdist > 30) return std::nullopt;
+
+                static constexpr uint8_t kClOrder[19] = {
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+                };
+                std::array<uint8_t, 19> clLens{};
+                for (uint32_t i = 0; i < hclen; ++i) {
+                    uint32_t v = 0;
+                    if (!br.readBits(3, v)) return std::nullopt;
+                    clLens[kClOrder[i]] = static_cast<uint8_t>(v);
+                }
+                HuffTable clTable;
+                if (!clTable.build(clLens.data(), clLens.size())) return std::nullopt;
+
+                std::array<uint8_t, 320> allLens{};
+                std::size_t total = static_cast<std::size_t>(hlit) + static_cast<std::size_t>(hdist);
+                std::size_t idx = 0;
+                while (idx < total) {
+                    uint16_t sym = 0;
+                    if (!clTable.decode(br, sym)) return std::nullopt;
+                    if (sym < 16) {
+                        allLens[idx++] = static_cast<uint8_t>(sym);
+                    } else if (sym == 16) {
+                        if (idx == 0) return std::nullopt;
+                        uint32_t rep = 0;
+                        if (!br.readBits(2, rep)) return std::nullopt;
+                        rep += 3;
+                        uint8_t prev = allLens[idx - 1];
+                        if (idx + rep > total) return std::nullopt;
+                        for (uint32_t r = 0; r < rep; ++r) allLens[idx++] = prev;
+                    } else if (sym == 17) {
+                        uint32_t rep = 0;
+                        if (!br.readBits(3, rep)) return std::nullopt;
+                        rep += 3;
+                        if (idx + rep > total) return std::nullopt;
+                        for (uint32_t r = 0; r < rep; ++r) allLens[idx++] = 0;
+                    } else if (sym == 18) {
+                        uint32_t rep = 0;
+                        if (!br.readBits(7, rep)) return std::nullopt;
+                        rep += 11;
+                        if (idx + rep > total) return std::nullopt;
+                        for (uint32_t r = 0; r < rep; ++r) allLens[idx++] = 0;
+                    } else {
+                        return std::nullopt;
+                    }
+                }
+                HuffTable litTable, distTable;
+                if (!litTable.build(allLens.data(), hlit) ||
+                    !distTable.build(allLens.data() + hlit, hdist)) {
+                    return std::nullopt;
+                }
+                if (!inflateHuffmanBlock(br, litTable, distTable, out, maxOutBytes)) {
+                    return std::nullopt;
+                }
+            } else {
+                return std::nullopt;
+            }
+
+            if (bfinal) break;
+        }
+
+        br.alignByte();
+        std::size_t deflatedBytes = br.bytesConsumedAligned();
+        std::size_t trailerPos = pos + deflatedBytes;
+        if (trailerPos + 8 > totalLen) return std::nullopt;
+
+        const uint8_t* trailer = raw + trailerPos;
+        uint32_t expectedCrc = readLe32(trailer);
+        uint32_t expectedSize = readLe32(trailer + 4);
+        const std::size_t memberOutLen = out.size() - memberOutStart;
+        if (crc32(out.data() + memberOutStart, memberOutLen) != expectedCrc) return std::nullopt;
+        if (static_cast<uint32_t>(memberOutLen & 0xFFFFFFFFu) != expectedSize) return std::nullopt;
+
+        memberStart = trailerPos + 8;
+    }
     return out;
 }
 

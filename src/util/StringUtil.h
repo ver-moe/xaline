@@ -10,6 +10,20 @@
 
 namespace xaline::util {
 
+// Transparent string_view/string hash for zero-allocation std::unordered_map / unordered_set lookups
+struct TransparentSvHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    std::size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+    std::size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s ? std::string_view(s) : std::string_view{});
+    }
+};
+
 std::string_view trimView(std::string_view s) noexcept;
 std::string trim(std::string_view s);
 std::string toLower(std::string_view s);
@@ -42,11 +56,34 @@ std::string escapeInlineScriptJson(std::string_view json);
 
 // Validation helpers
 bool isValidEmail(std::string_view email) noexcept;
-bool isDigitsOnly(std::string_view s) noexcept;
+constexpr bool isDigitsOnly(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
 bool isValidCounterType(std::string_view type) noexcept;
 bool isValidPublicCounterType(std::string_view type) noexcept;
-bool isValidOAuthProviderName(std::string_view name) noexcept;
-bool isValidSqlIdentifier(std::string_view ident) noexcept;
+constexpr bool isValidOAuthProviderName(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 32) return false;
+    if (!(name[0] >= 'a' && name[0] <= 'z')) return false;
+    for (char c : name) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    return true;
+}
+constexpr bool isValidSqlIdentifier(std::string_view ident) noexcept {
+    if (ident.empty() || ident.size() > 64) return false;
+    for (char c : ident) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+// Zero-allocation noexcept HTTP(S) URL syntax validator
+bool isValidHttpUrlNoAlloc(std::string_view url, bool httpsOnly = false, bool forbidUserinfo = false) noexcept;
 bool isSafeExternalUrl(std::string_view url) noexcept;
 bool isSafeAvatarUrl(std::string_view url) noexcept;
 bool isValidIpAddress(std::string_view ip) noexcept;

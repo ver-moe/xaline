@@ -254,6 +254,7 @@ auto offload(ThreadPool& pool, IoContext& io, Fn&& fn) {
         Ret await_resume() {
             if (ex) std::rethrow_exception(ex);
             if constexpr (!std::is_void_v<Ret>) {
+                if (!result) throw std::logic_error("offload completed without result");
                 return std::move(*result);
             }
         }

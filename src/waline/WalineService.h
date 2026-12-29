@@ -96,14 +96,14 @@ class WalineService {
         };
         mutable std::shared_mutex mutex;
         std::atomic<uint64_t> generation{0};
-        std::size_t maxBytes = 0;
+        std::atomic<std::size_t> maxBytes{0};
         std::size_t totalBytes = 0;
         std::deque<std::string> evictQueue;
         std::unordered_map<std::string, Entry, SvHash, std::equal_to<>> map;
 
         void setMaxBytes(std::size_t bytes) {
             std::unique_lock lock(mutex);
-            maxBytes = bytes;
+            maxBytes.store(bytes, std::memory_order_release);
         }
 
         std::optional<http::Response> get(
@@ -113,7 +113,8 @@ class WalineService {
             bool clientAcceptsGzip = false,
             std::string_view ifNoneMatch = ""
         ) {
-            if (maxBytes == 0 || generation.load(std::memory_order_acquire) != currentGen) {
+            const std::size_t limitBytes = maxBytes.load(std::memory_order_acquire);
+            if (limitBytes == 0 || generation.load(std::memory_order_acquire) != currentGen) {
                 return std::nullopt;
             }
             std::shared_ptr<const std::string> rawCopy;
@@ -181,7 +182,7 @@ class WalineService {
                         if (auto it = map.find(key); it != map.end()) {
                             it->second.gzipTried = true;
                             if (newGz && !it->second.gzipBody &&
-                                totalBytes + newGz->size() <= maxBytes) {
+                                totalBytes + newGz->size() <= limitBytes) {
                                 totalBytes += newGz->size();
                                 it->second.gzipBody = newGz;
                             }
@@ -207,7 +208,7 @@ class WalineService {
                         std::unique_lock lock(mutex);
                         if (generation.load(std::memory_order_relaxed) == currentGen) {
                             if (auto it = map.find(key); it != map.end() && !it->second.rawBody) {
-                                if (newRaw->size() <= maxBytes / 2 && totalBytes + newRaw->size() <= maxBytes) {
+                                if (newRaw->size() <= limitBytes / 2 && totalBytes + newRaw->size() <= limitBytes) {
                                     totalBytes += newRaw->size();
                                     it->second.rawBody = newRaw;
                                 }
@@ -260,43 +261,58 @@ class WalineService {
                     : std::make_shared<const std::string>(bv.data(), bv.size());
             }
 
-            if (maxBytes > 0 && snapGen == nowGen) {
+            const std::size_t limitBytes = maxBytes.load(std::memory_order_acquire);
+            if (limitBytes > 0 && snapGen == nowGen) {
                 std::size_t storedPayload = gzPtr ? gzPtr->size() : rawPtr->size();
                 std::size_t entrySize = key.size() + storedPayload;
-                if (entrySize > 0 && entrySize <= maxBytes / 2) {
+                if (entrySize > 0 && entrySize <= limitBytes / 2) {
                     std::unique_lock lock(mutex);
-                    if (generation.load(std::memory_order_relaxed) != snapGen) {
-                        map.clear();
-                        evictQueue.clear();
-                        totalBytes = 0;
-                        generation.store(snapGen, std::memory_order_release);
-                    }
-                    auto initEntry = [&](Entry& e) {
-                        e.rawBody = rawPtr;
-                        e.gzipBody = gzPtr;
-                        e.etagLen = static_cast<uint8_t>(etagLen);
-                        std::memcpy(e.etag, etagBuf, etagLen + 1);
-                        e.deprecated = deprecated;
-                        e.gzipTried = gzipTried;
-                    };
-                    if (auto it = map.find(key); it != map.end()) {
-                        totalBytes -= (it->first.size() + it->second.payloadBytes());
-                        initEntry(it->second);
-                        totalBytes += entrySize;
+                    uint64_t curGen = generation.load(std::memory_order_relaxed);
+                    if (snapGen < curGen) {
+                        // Never regress cache generation backwards on slow concurrent reads
                     } else {
-                        while (!evictQueue.empty() && (totalBytes + entrySize > maxBytes || map.size() >= 128)) {
-                            auto it2 = map.find(evictQueue.front());
-                            if (it2 != map.end()) {
-                                totalBytes -= (it2->first.size() + it2->second.payloadBytes());
-                                map.erase(it2);
-                            }
-                            evictQueue.pop_front();
+                        if (snapGen > curGen) {
+                            map.clear();
+                            evictQueue.clear();
+                            totalBytes = 0;
+                            generation.store(snapGen, std::memory_order_release);
                         }
-                        Entry e{};
-                        initEntry(e);
-                        evictQueue.push_back(key);
-                        map.emplace(key, std::move(e));
-                        totalBytes += entrySize;
+                        auto initEntry = [&](Entry& e) {
+                            e.rawBody = rawPtr;
+                            e.gzipBody = gzPtr;
+                            e.etagLen = static_cast<uint8_t>(etagLen);
+                            std::memcpy(e.etag, etagBuf, etagLen + 1);
+                            e.deprecated = deprecated;
+                            e.gzipTried = gzipTried;
+                        };
+                        if (auto it = map.find(key); it != map.end()) {
+                            totalBytes -= (it->first.size() + it->second.payloadBytes());
+                            initEntry(it->second);
+                            totalBytes += entrySize;
+                            while (!evictQueue.empty() && totalBytes > limitBytes) {
+                                std::string oldest = std::move(evictQueue.front());
+                                evictQueue.pop_front();
+                                if (oldest == key) continue;
+                                if (auto it2 = map.find(oldest); it2 != map.end()) {
+                                    totalBytes -= (it2->first.size() + it2->second.payloadBytes());
+                                    map.erase(it2);
+                                }
+                            }
+                        } else {
+                            while (!evictQueue.empty() && (totalBytes + entrySize > limitBytes || map.size() >= 128)) {
+                                auto it2 = map.find(evictQueue.front());
+                                if (it2 != map.end()) {
+                                    totalBytes -= (it2->first.size() + it2->second.payloadBytes());
+                                    map.erase(it2);
+                                }
+                                evictQueue.pop_front();
+                            }
+                            Entry e{};
+                            initEntry(e);
+                            evictQueue.push_back(key);
+                            map.emplace(key, std::move(e));
+                            totalBytes += entrySize;
+                        }
                     }
                 }
             }

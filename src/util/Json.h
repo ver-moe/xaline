@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -117,11 +119,9 @@ public:
 
     std::string dump() const {
         std::size_t len = 0;
-        char* rawStr = yyjson_mut_write(mDoc, 0, &len);
+        std::unique_ptr<char, decltype(&std::free)> rawStr(yyjson_mut_write(mDoc, 0, &len), &std::free);
         if (!rawStr) return "{}";
-        std::string result(rawStr, len);
-        std::free(rawStr);
-        return result;
+        return std::string(rawStr.get(), len);
     }
 };
 
@@ -132,8 +132,15 @@ inline std::optional<std::string_view> asString(yyjson_val* v) noexcept {
 }
 
 inline std::optional<int64_t> asInt(yyjson_val* v) noexcept {
-    if (!v || !yyjson_is_int(v)) return std::nullopt;
-    return yyjson_get_sint(v);
+    if (!v) return std::nullopt;
+    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
+    if (yyjson_is_uint(v)) {
+        uint64_t u = yyjson_get_uint(v);
+        if (u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return static_cast<int64_t>(u);
+        }
+    }
+    return std::nullopt;
 }
 
 inline std::optional<bool> asBool(yyjson_val* v) noexcept {
@@ -144,11 +151,9 @@ inline std::optional<bool> asBool(yyjson_val* v) noexcept {
 inline std::string serializeVal(yyjson_val* v) {
     if (!v) return "null";
     std::size_t len = 0;
-    char* s = yyjson_val_write(v, 0, &len);
+    std::unique_ptr<char, decltype(&std::free)> s(yyjson_val_write(v, 0, &len), &std::free);
     if (!s) return "null";
-    std::string out(s, len);
-    std::free(s);
-    return out;
+    return std::string(s.get(), len);
 }
 
 inline std::string quoteString(std::string_view s) {

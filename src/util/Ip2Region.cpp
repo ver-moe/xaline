@@ -55,15 +55,17 @@ Ip2Region::XdbFile::~XdbFile() {
 
 std::unique_ptr<Ip2Region::XdbFile> Ip2Region::openXdb(const std::string& path, uint16_t expectedIpVersion) {
     if (path.empty()) return nullptr;
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    auto closeFile = [](std::FILE* f) noexcept {
+        if (f) std::fclose(f);
+    };
+    std::unique_ptr<std::FILE, decltype(closeFile)> fp(std::fopen(path.c_str(), "rb"), closeFile);
     if (!fp) {
         log::warn("Failed to open ip2region XDB file: {}", path);
         return nullptr;
     }
 
     uint8_t header[kHeaderLength]{};
-    if (std::fread(header, 1, kHeaderLength, fp) != kHeaderLength) {
-        std::fclose(fp);
+    if (std::fread(header, 1, kHeaderLength, fp.get()) != kHeaderLength) {
         log::warn("Invalid ip2region XDB header in {}", path);
         return nullptr;
     }
@@ -71,7 +73,6 @@ std::unique_ptr<Ip2Region::XdbFile> Ip2Region::openXdb(const std::string& path, 
     uint16_t version = readU16LE(header + 0);
     uint16_t indexPolicy = readU16LE(header + 2);
     if ((version != 2 && version != 3) || indexPolicy != 1) {
-        std::fclose(fp);
         log::warn("Unsupported ip2region XDB format (version={}, policy={}) in {}", version, indexPolicy, path);
         return nullptr;
     }
@@ -84,12 +85,11 @@ std::unique_ptr<Ip2Region::XdbFile> Ip2Region::openXdb(const std::string& path, 
         db->ipVersion = expectedIpVersion;
     }
     db->vectorIndex.resize(kVectorIndexBytes);
-    if (std::fread(db->vectorIndex.data(), 1, kVectorIndexBytes, fp) != kVectorIndexBytes) {
-        std::fclose(fp);
+    if (std::fread(db->vectorIndex.data(), 1, kVectorIndexBytes, fp.get()) != kVectorIndexBytes) {
         log::warn("Truncated ip2region vector index in {}", path);
         return nullptr;
     }
-    db->fp = fp;
+    db->fp = fp.release();
     log::info("Loaded ip2region XDB (v{}, IPv{}) from {} (512 KiB vector index)", db->version, db->ipVersion, path);
     return db;
 }

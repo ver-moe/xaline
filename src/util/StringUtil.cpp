@@ -305,13 +305,16 @@ bool isValidEmail(std::string_view email) noexcept {
     return true;
 }
 
-bool isDigitsOnly(std::string_view s) noexcept {
-    if (s.empty()) return false;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-    }
-    return true;
-}
+// Compile-time UB & edge-case probes via constant evaluation
+static_assert(isDigitsOnly("0123456789"));
+static_assert(!isDigitsOnly(""));
+static_assert(!isDigitsOnly("12a3"));
+static_assert(isValidSqlIdentifier("wl_Comment_1"));
+static_assert(!isValidSqlIdentifier(""));
+static_assert(!isValidSqlIdentifier("drop;table"));
+static_assert(isValidOAuthProviderName("github"));
+static_assert(!isValidOAuthProviderName("GitHub"));
+static_assert(!isValidOAuthProviderName("1bad"));
 
 bool isValidCounterType(std::string_view type) noexcept {
     if (type.empty() || type.size() > 64) return false;
@@ -344,21 +347,53 @@ bool isValidPublicCounterType(std::string_view type) noexcept {
     return false;
 }
 
-bool isValidOAuthProviderName(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 32) return false;
-    if (!(name[0] >= 'a' && name[0] <= 'z')) return false;
-    for (char c : name) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+bool isValidHttpUrlNoAlloc(std::string_view url, bool httpsOnly, bool forbidUserinfo) noexcept {
+    auto sep = url.find("://");
+    if (sep == std::string_view::npos) return false;
+    std::string_view scheme = url.substr(0, sep);
+    if (httpsOnly) {
+        if (!iequals(scheme, "https")) return false;
+    } else {
+        if (!iequals(scheme, "http") && !iequals(scheme, "https")) return false;
     }
-    return true;
-}
+    std::string_view rest = url.substr(sep + 3);
+    if (auto hash = rest.find('#'); hash != std::string_view::npos) {
+        rest = rest.substr(0, hash);
+    }
+    std::size_t pathStart = rest.find_first_of("/?");
+    std::string_view authority = (pathStart == std::string_view::npos) ? rest : rest.substr(0, pathStart);
+    if (authority.empty()) return false;
 
-bool isValidSqlIdentifier(std::string_view ident) noexcept {
-    if (ident.empty() || ident.size() > 64) return false;
-    for (char c : ident) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
-            return false;
+    if (auto at = authority.rfind('@'); at != std::string_view::npos) {
+        if (forbidUserinfo) return false;
+        authority.remove_prefix(at + 1);
+    }
+    if (authority.empty()) return false;
+
+    std::string_view host;
+    if (authority.front() == '[') {
+        auto close = authority.find(']');
+        if (close == std::string_view::npos) return false;
+        host = authority.substr(1, close - 1);
+        std::string_view tail = authority.substr(close + 1);
+        if (!tail.empty()) {
+            if (tail.front() != ':') return false;
+            auto p = parsePositiveInt(tail.substr(1), 65535);
+            if (!p) return false;
         }
+    } else {
+        auto colon = authority.rfind(':');
+        if (colon != std::string_view::npos) {
+            host = authority.substr(0, colon);
+            auto p = parsePositiveInt(authority.substr(colon + 1), 65535);
+            if (!p) return false;
+        } else {
+            host = authority;
+        }
+    }
+    if (host.empty()) return false;
+    for (unsigned char c : host) {
+        if (std::isspace(c) || c == '\\' || c < 0x20 || c == 0x7F) return false;
     }
     return true;
 }
@@ -408,8 +443,7 @@ bool isSafeAvatarUrl(std::string_view url) noexcept {
     if (s.front() == '/') {
         return s.size() == 1 || s[1] != '/';
     }
-    auto parsed = parseHttpUrl(s);
-    return parsed.has_value() && parsed->userinfo.empty();
+    return isValidHttpUrlNoAlloc(s, false, true);
 }
 
 bool isValidIpAddress(std::string_view ip) noexcept {
@@ -698,8 +732,9 @@ int64_t parseTimestampMs(std::string_view s) noexcept {
 
     // Numeric timestamp
     if (auto num = parseInt64(s)) {
-        // Heuristic: > 10^11 is ms, else seconds
-        return (*num > 100000000000LL) ? *num : (*num * 1000LL);
+        // Heuristic: |num| > 10^11 is already ms; guard against signed overflow when scaling seconds -> ms
+        if (*num > 100000000000LL || *num < -100000000000LL) return *num;
+        return *num * 1000LL;
     }
 
     // ISO-8601: YYYY-MM-DD[T| ]HH:MM:SS[.sss][Z|+-HH:MM]
@@ -711,6 +746,10 @@ int64_t parseTimestampMs(std::string_view s) noexcept {
         auto min = parseInt64(s.substr(14, 2));
         auto sec = parseInt64(s.substr(17, 2));
         if (!year || !mon || !day || !hour || !min || !sec) return 0;
+        if (*year < 1970 || *year > 9999 || *mon < 1 || *mon > 12 || *day < 1 || *day > 31 ||
+            *hour < 0 || *hour > 23 || *min < 0 || *min > 59 || *sec < 0 || *sec > 60) {
+            return 0;
+        }
         int64_t ms = 0;
         std::size_t idx = 19;
         if (idx < s.size() && s[idx] == '.') {
@@ -753,6 +792,7 @@ std::string renderTemplate(
 ) {
     std::string out;
     out.reserve(tpl.size() + 32);
+    std::string keyBuf;
     std::size_t pos = 0;
     while (pos < tpl.size()) {
         std::size_t open = tpl.find("{{", pos);
@@ -779,7 +819,8 @@ std::string renderTemplate(
             expr = trimView(expr.substr(0, pipe));
         }
 
-        auto it = vars.find(std::string(expr));
+        keyBuf.assign(expr.data(), expr.size());
+        auto it = vars.find(keyBuf);
         if (it != vars.end()) {
             if (escapeHtmlByDefault && !isSafe) {
                 out += escapeHtml(it->second);

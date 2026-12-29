@@ -784,10 +784,15 @@ http::Response WalineService::handleCommentPut(const RequestCtx& ctx, std::strin
                 : -1;
             patch.like = std::max<int64_t>(0, old.like + delta);
         } else if (ctx.isAdmin()) {
-            if (yyjson_is_int(likeVal)) {
-                patch.like = std::max<int64_t>(0, yyjson_get_sint(likeVal));
+            if (auto n = json::asInt(likeVal)) {
+                patch.like = std::max<int64_t>(0, *n);
             } else if (yyjson_is_real(likeVal)) {
-                patch.like = std::max<int64_t>(0, static_cast<int64_t>(yyjson_get_real(likeVal)));
+                double d = yyjson_get_real(likeVal);
+                if (std::isfinite(d) && d >= 0.0 && d <= 1e15) {
+                    patch.like = static_cast<int64_t>(d);
+                } else {
+                    patch.like = 0;
+                }
             }
         }
     }

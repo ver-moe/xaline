@@ -151,7 +151,7 @@ bool AuthRateLimiter::isLimited(std::string_view key, int maxHits, int64_t windo
     if (maxHits <= 0 || windowSec <= 0 || key.empty()) return false;
     if (nowSec < 0) nowSec = util::steadyNowSec();
     std::lock_guard lock(mMutex);
-    auto it = mBuckets.find(std::string(key));
+    auto it = mBuckets.find(key);
     if (it == mBuckets.end() || !it->second.initialized) return false;
     if (nowSec - it->second.windowStartSec >= windowSec) return false;
     return it->second.count >= maxHits;
@@ -171,7 +171,11 @@ bool AuthRateLimiter::allowAndRecord(std::string_view key, int maxHits, int64_t 
         }
         if (mBuckets.size() >= kMaxBuckets) mBuckets.clear();
     }
-    auto& b = mBuckets[std::string(key)];
+    auto it = mBuckets.find(key);
+    if (it == mBuckets.end()) {
+        it = mBuckets.emplace(std::string(key), Bucket{}).first;
+    }
+    auto& b = it->second;
     if (!b.initialized || (nowSec - b.windowStartSec) >= windowSec) {
         b.initialized = true;
         b.windowStartSec = nowSec;
@@ -197,7 +201,11 @@ void AuthRateLimiter::recordFailure(std::string_view key, int64_t windowSec, int
         }
         if (mBuckets.size() >= kMaxBuckets) mBuckets.clear();
     }
-    auto& b = mBuckets[std::string(key)];
+    auto it = mBuckets.find(key);
+    if (it == mBuckets.end()) {
+        it = mBuckets.emplace(std::string(key), Bucket{}).first;
+    }
+    auto& b = it->second;
     if (!b.initialized || (nowSec - b.windowStartSec) >= windowSec) {
         b.initialized = true;
         b.windowStartSec = nowSec;
@@ -210,7 +218,9 @@ void AuthRateLimiter::recordFailure(std::string_view key, int64_t windowSec, int
 void AuthRateLimiter::clear(std::string_view key) {
     if (key.empty()) return;
     std::lock_guard lock(mMutex);
-    mBuckets.erase(std::string(key));
+    if (auto it = mBuckets.find(key); it != mBuckets.end()) {
+        mBuckets.erase(it);
+    }
 }
 
 bool TotpReplayGuard::consumeStep(std::string_view userId, int64_t timeStep) {
@@ -224,12 +234,15 @@ bool TotpReplayGuard::consumeStep(std::string_view userId, int64_t timeStep) {
         }
         if (mLastStepByUser.size() >= kMaxEntries) mLastStepByUser.clear();
     }
-    std::string key(userId);
-    auto it = mLastStepByUser.find(key);
-    if (it != mLastStepByUser.end() && timeStep <= it->second) {
-        return false; // Replayed or older TOTP step rejected!
+    auto it = mLastStepByUser.find(userId);
+    if (it != mLastStepByUser.end()) {
+        if (timeStep <= it->second) {
+            return false; // Replayed or older TOTP step rejected!
+        }
+        it->second = timeStep;
+        return true;
     }
-    mLastStepByUser[std::move(key)] = timeStep;
+    mLastStepByUser.emplace(std::string(userId), timeStep);
     return true;
 }
 

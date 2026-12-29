@@ -12,6 +12,7 @@
 
 #include "config/Config.h"
 #include "db/Database.h"
+#include "util/StringUtil.h"
 
 namespace xaline::waline {
 
@@ -50,7 +51,7 @@ class AuthRateLimiter {
     static constexpr std::size_t kMaxBuckets = 4096;
 
     mutable std::mutex mMutex;
-    std::unordered_map<std::string, Bucket> mBuckets;
+    std::unordered_map<std::string, Bucket, util::TransparentSvHash, std::equal_to<>> mBuckets;
 
 public:
     // Returns true if key is currently rate-limited (count >= maxHits within windowSec)
@@ -68,7 +69,7 @@ class TotpReplayGuard {
     static constexpr std::size_t kMaxEntries = 2048;
 
     std::mutex mMutex;
-    std::unordered_map<std::string, int64_t> mLastStepByUser;
+    std::unordered_map<std::string, int64_t, util::TransparentSvHash, std::equal_to<>> mLastStepByUser;
 
 public:
     // Returns true if this (userId, timeStep) has NOT been used yet and records it; false on replay

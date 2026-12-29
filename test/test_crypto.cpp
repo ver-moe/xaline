@@ -303,6 +303,26 @@ int main() {
         std::string badSumTar = goodTar;
         badSumTar[10] ^= 0x01;
         CHECK(!util::extractSingleFileFromTar(badSumTar, "xaline").has_value());
+
+        // Multi-member RFC 1952 gzip decompression + strict trailing-garbage rejection + std::span overloads
+        auto gz1 = util::gzipCompress("Part One ", false);
+        auto gz2 = util::gzipCompress("Part Two!", false);
+        CHECK(gz1.has_value() && gz2.has_value());
+        std::string multiGz = *gz1 + *gz2;
+        auto multiDec = util::gzipDecompress(multiGz);
+        CHECK(multiDec.has_value() && *multiDec == "Part One Part Two!");
+
+        std::string garbageGz = *gz1 + std::string("JUNK_TRAILING_BYTES");
+        CHECK(!util::gzipDecompress(garbageGz).has_value());
+
+        std::vector<uint8_t> spanBytes{'x', 'a', 'l', 'i', 'n', 'e'};
+        CHECK(crypto::sha256Hex(std::span<const uint8_t>(spanBytes)) == crypto::sha256Hex("xaline"));
+        CHECK(util::crc32(std::span<const uint8_t>(spanBytes)) == util::crc32("xaline", 6));
+
+        // Json::asInt rejects uint64 > INT64_MAX instead of silently wrapping negative
+        auto bigDoc = json::ReadDoc::parse(R"({"big":18446744073709551615,"ok":9223372036854775807})");
+        CHECK(bigDoc && !json::asInt(yyjson_obj_get(bigDoc.root(), "big")).has_value());
+        CHECK(json::asInt(yyjson_obj_get(bigDoc.root(), "ok")) == 9223372036854775807LL);
     }
 
     std::cout << "test_crypto: ALL PASSED\n";

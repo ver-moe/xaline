@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,15 +34,31 @@ std::vector<uint8_t> pbkdf2Sha256Raw(
 
 bool timingSafeEqual(const uint8_t* a, std::size_t aLen, const uint8_t* b, std::size_t bLen) noexcept;
 bool timingSafeEqual(std::string_view a, std::string_view b) noexcept;
+inline bool timingSafeEqual(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept {
+    return timingSafeEqual(a.data(), a.size(), b.data(), b.size());
+}
 
 // Encodings
 std::string base64Encode(const uint8_t* data, std::size_t len);
 std::string base64Encode(std::string_view data);
+inline std::string base64Encode(std::span<const uint8_t> data) {
+    return base64Encode(data.data(), data.size());
+}
 std::optional<std::vector<uint8_t>> base64Decode(std::string_view encoded);
 
 std::string base64UrlEncode(const uint8_t* data, std::size_t len);
 std::string base64UrlEncode(std::string_view data);
+inline std::string base64UrlEncode(std::span<const uint8_t> data) {
+    return base64UrlEncode(data.data(), data.size());
+}
 std::optional<std::vector<uint8_t>> base64UrlDecode(std::string_view encoded);
+
+inline std::string sha256Hex(std::span<const uint8_t> data) {
+    return sha256Hex(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+}
+inline std::string md5Hex(std::span<const uint8_t> data) {
+    return md5Hex(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+}
 
 std::string base32Encode(const uint8_t* data, std::size_t len);
 std::optional<std::vector<uint8_t>> base32Decode(std::string_view encoded);
