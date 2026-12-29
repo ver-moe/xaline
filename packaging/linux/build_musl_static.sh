@@ -19,6 +19,7 @@ case "$UNAME_M" in
 esac
 ARCH="${2:-$DEFAULT_ARCH}"
 YYJSON_VERSION="${YYJSON_VERSION:-0.12.0}"
+YYJSON_COMMIT="${YYJSON_COMMIT:-7871d321ff4cd8068c1f777c97975dc2fb640ab3}"
 BUILD_DIR="$ROOT_DIR/build/musl-${ARCH}-release"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_BASE="$(mktemp -d /tmp/xaline-musl-pkg-XXXXXX)"
@@ -41,11 +42,15 @@ if command -v apk >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
         sqlite-static
 fi
 
-echo "=== [2/5] Preparing static yyjson ${YYJSON_VERSION} ==="
+echo "=== [2/5] Preparing static yyjson ${YYJSON_VERSION} (${YYJSON_COMMIT}) ==="
 YYJSON_PREFIX="${YYJSON_CACHE_DIR:-/tmp/yyjson-musl-install}"
 if [ ! -f "$YYJSON_PREFIX/lib/libyyjson.a" ] && [ ! -f "$YYJSON_PREFIX/lib64/libyyjson.a" ]; then
     rm -rf /tmp/yyjson-src /tmp/yyjson-build
-    git clone --depth 1 --branch "${YYJSON_VERSION}" https://github.com/ibireme/yyjson.git /tmp/yyjson-src
+    git init /tmp/yyjson-src
+    git -C /tmp/yyjson-src remote add origin https://github.com/ibireme/yyjson.git
+    git -C /tmp/yyjson-src fetch --depth 1 origin "${YYJSON_COMMIT}"
+    git -C /tmp/yyjson-src checkout --detach FETCH_HEAD
+    test "$(git -C /tmp/yyjson-src rev-parse HEAD)" = "${YYJSON_COMMIT}"
     cmake -S /tmp/yyjson-src -B /tmp/yyjson-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=OFF \

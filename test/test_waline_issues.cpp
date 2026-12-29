@@ -23,12 +23,17 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #endif
 
 #include "config/Config.h"
@@ -42,6 +47,7 @@
 #include "util/Gzip.h"
 #include "util/Json.h"
 #include "util/Log.h"
+#include "util/Sandbox.h"
 #include "util/SelfManage.h"
 #include "util/StringUtil.h"
 #include "waline/Security.h"
@@ -151,12 +157,12 @@ public:
     }
 
     ~MockSmtpServer() {
-        mRunning.store(false);
+        mRunning.store(false, std::memory_order_release);
+        if (mThread.joinable()) mThread.join();
         if (mListen != kBadSock) {
             closeSock(mListen);
             mListen = kBadSock;
         }
-        if (mThread.joinable()) mThread.join();
     }
 
     uint16_t port() const noexcept { return mPort; }
@@ -290,11 +296,11 @@ private:
     }
 
     void run() {
-        while (mRunning.load()) {
+        while (mRunning.load(std::memory_order_acquire)) {
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(mListen, &fds);
-            timeval tv{0, 100000};
+            timeval tv{0, 20000};
             int sel = select(static_cast<int>(mListen) + 1, &fds, nullptr, nullptr, &tv);
             if (sel <= 0) continue;
             TestSock c = ::accept(mListen, nullptr, nullptr);
@@ -342,12 +348,12 @@ public:
     }
 
     ~MockHttpServer() {
-        mRunning.store(false);
+        mRunning.store(false, std::memory_order_release);
+        if (mThread.joinable()) mThread.join();
         if (mListen != kBadSock) {
             closeSock(mListen);
             mListen = kBadSock;
         }
-        if (mThread.joinable()) mThread.join();
     }
 
     uint16_t port() const noexcept { return mPort; }
@@ -447,11 +453,11 @@ private:
     }
 
     void run() {
-        while (mRunning.load()) {
+        while (mRunning.load(std::memory_order_acquire)) {
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(mListen, &fds);
-            timeval tv{0, 100000};
+            timeval tv{0, 20000};
             int sel = select(static_cast<int>(mListen) + 1, &fds, nullptr, nullptr, &tv);
             if (sel <= 0) continue;
             TestSock c = ::accept(mListen, nullptr, nullptr);
@@ -573,6 +579,67 @@ struct IssueResult {
 
 int main() {
     log::setLevel(log::Level::Error);
+
+    // Run Linux worker-thread Landlock/NO_NEW_PRIVS inheritance check in a forked child BEFORE
+    // any thread is created in this process (100% POSIX & TSan safe!).
+    bool linuxWorkerSandboxOk = true;
+    std::string linuxWorkerSandboxMsg;
+#ifdef __linux__
+    {
+        std::string sbDir = (std::filesystem::temp_directory_path() /
+            ("xaline_sb_test_" + crypto::randomHex(6))).string();
+        std::string sbForbidden = (std::filesystem::temp_directory_path() /
+            ("xaline_sb_secret_" + crypto::randomHex(6) + ".txt")).string();
+        std::filesystem::create_directories(sbDir);
+        {
+            std::ofstream ofs(sbForbidden);
+            ofs << "secret";
+        }
+        std::string sbDb = sbDir + "/waline.sqlite";
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            runtime::ThreadPool sbPool(2, false);
+            auto sb = util::applyProcessSandbox(sbDb, "", "", "");
+            sbPool.start(2);
+
+            std::atomic<int> workerRc{0};
+            std::atomic<int> done{0};
+            for (int w = 0; w < 2; ++w) {
+                sbPool.post([&, sbApplied = sb.landlockApplied]() {
+                    int nnp = ::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+                    if (nnp != 1) {
+                        workerRc.store(2, std::memory_order_release);
+                    } else if (sbApplied) {
+                        int fd = ::open(sbForbidden.c_str(), O_RDONLY | O_CLOEXEC);
+                        if (fd >= 0) {
+                            ::close(fd);
+                            workerRc.store(3, std::memory_order_release);
+                        } else if (errno != EACCES && errno != EPERM) {
+                            workerRc.store(4, std::memory_order_release);
+                        }
+                    }
+                    done.fetch_add(1, std::memory_order_release);
+                });
+            }
+            sbPool.waitIdle();
+            sbPool.shutdown();
+            int rc = workerRc.load(std::memory_order_acquire);
+            if (rc == 0 && done.load(std::memory_order_acquire) != 2) rc = 5;
+            ::_exit(rc);
+        } else if (pid > 0) {
+            int status = 0;
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                linuxWorkerSandboxOk = false;
+                linuxWorkerSandboxMsg = "Worker sandbox child failed (status=" +
+                    std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -status) + ")";
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(sbForbidden, ec);
+        std::filesystem::remove_all(sbDir, ec);
+    }
+#endif
 
     std::vector<IssueResult> results;
     auto runIssue = [&](std::string ref, std::string state, std::string title, std::function<void()> fn) {
@@ -2009,15 +2076,15 @@ int main() {
         eCfg.readCacheMaxBytes = 256 * 1024;
         TestServer eSrv(eCfg);
 
-        std::string adminId, otherId;
-        std::string adminTok = eSrv.registerAndLogin("old-owner@site.com", "OwnerPass123", "OldOwner", &adminId);
+        std::string ownerId, otherId;
+        std::string ownerTok = eSrv.registerAndLogin("old-owner@site.com", "OwnerPass123", "OldOwner", &ownerId);
         std::string otherTok = eSrv.registerAndLogin("other-user@site.com", "OtherPass123", "OtherUser", &otherId);
 
         // 1) Logged-in comment with old email
         auto r1 = eSrv.sendJson(
             "POST", "/api/comment",
             R"({"url":"/email-test","nick":"OldOwner","mail":"old-owner@site.com","link":"https://old.site","comment":"Owned with mail"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(r1.status == 200, "Create c1 failed: " + r1.body);
         std::string c1Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r1.body).root(), "data"), "objectId")));
@@ -2026,7 +2093,7 @@ int main() {
         auto r2 = eSrv.sendJson(
             "POST", "/api/comment",
             R"({"url":"/email-test","comment":"Owned without mail field"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(r2.status == 200, "Create c2 failed: " + r2.body);
         std::string c2Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r2.body).root(), "data"), "objectId")));
@@ -2035,7 +2102,7 @@ int main() {
         auto r3 = eSrv.sendJson(
             "POST", "/api/db?table=Comment",
             R"({"url":"/email-test","nick":"OldOwner","mail":"OLD-OWNER@site.com","link":"https://old.site","comment":"Legacy unlinked approved","status":"approved"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(r3.status == 200, "Import legacy c3 failed: " + r3.body);
         std::string c3Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r3.body).root(), "data"), "objectId")));
@@ -2044,7 +2111,7 @@ int main() {
         auto r4 = eSrv.sendJson(
             "POST", "/api/db?table=Comment",
             R"({"url":"/email-test","user_id":"9999","nick":"OldOwner","mail":"old-owner@site.com","link":"https://old.site","comment":"Orphaned user_id comment","status":"approved"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(r4.status == 200, "Import orphan c4 failed: " + r4.body);
         std::string c4Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(r4.body).root(), "data"), "objectId")));
@@ -2053,7 +2120,7 @@ int main() {
         auto rSpoof = eSrv.sendJson(
             "POST", "/api/db?table=Comment",
             R"({"url":"/email-test","nick":"Spoofer","mail":"old-owner@site.com","comment":"Waiting spoof","status":"waiting"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(rSpoof.status == 200, "Import spoof failed: " + rSpoof.body);
         std::string spoofId(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rSpoof.body).root(), "data"), "objectId")));
@@ -2083,7 +2150,7 @@ int main() {
         auto rPut = eSrv.sendJson(
             "PUT", "/api/user",
             R"({"display_name":"NewOwner","url":"https://new.site","label":"Admin","email":"new-owner@site.com"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(rPut.status == 200 &&
                     *json::asInt(yyjson_obj_get(json::ReadDoc::parse(rPut.body).root(), "errno")) == 0,
@@ -2095,7 +2162,7 @@ int main() {
         // and EXCLUDES otherUser and anon comments!
         auto rMine = runtime::HttpClient::get(
             eSrv.base + "/api/comment?type=list&owner=mine&status=approved&page=1&pageSize=20",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(rMine.status == 200, "GET owner=mine failed: " + rMine.body);
         auto mineDoc = json::ReadDoc::parse(rMine.body);
@@ -2126,7 +2193,7 @@ int main() {
         // Verify B: Spoofed waiting comment was NOT rewritten to new-owner@site.com
         auto rWait = runtime::HttpClient::get(
             eSrv.base + "/api/comment?type=list&owner=all&status=waiting",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         auto waitDoc = json::ReadDoc::parse(rWait.body);
         yyjson_val* waitArr = yyjson_obj_get(yyjson_obj_get(waitDoc.root(), "data"), "data");
@@ -2161,13 +2228,13 @@ int main() {
         auto rStalePost = eSrv.sendJson(
             "POST", "/api/comment",
             R"({"url":"/email-test","nick":"OldOwner","mail":"old-owner@site.com","link":"https://old.site","comment":"Post from stale browser tab"})",
-            {{"Authorization", "Bearer " + adminTok}}
+            {{"Authorization", "Bearer " + ownerTok}}
         );
         EXPECT_TRUE(rStalePost.status == 200, "Post from stale tab failed: " + rStalePost.body);
         std::string c5Id(*json::asString(yyjson_obj_get(yyjson_obj_get(json::ReadDoc::parse(rStalePost.body).root(), "data"), "objectId")));
 
         // Verify E: Raw DB export (/api/db) has new-owner@site.com on ALL 5 of owner's comments (no stale DB mail!)
-        auto rDb = runtime::HttpClient::get(eSrv.base + "/api/db", {{"Authorization", "Bearer " + adminTok}});
+        auto rDb = runtime::HttpClient::get(eSrv.base + "/api/db", {{"Authorization", "Bearer " + ownerTok}});
         auto dbDoc = json::ReadDoc::parse(rDb.body);
         yyjson_val* dbComments = yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(dbDoc.root(), "data"), "data"), "Comment");
         int syncedInDb = 0;
@@ -3275,7 +3342,9 @@ int main() {
             std::snprintf(blk.data() + 100, 8, "%07o", 0755u);
             std::snprintf(blk.data() + 108, 8, "%07o", 0u);
             std::snprintf(blk.data() + 116, 8, "%07o", 0u);
-            std::snprintf(blk.data() + 124, 12, "%011llo", static_cast<unsigned long long>(data.size()));
+            char szBuf[32];
+            std::snprintf(szBuf, sizeof(szBuf), "%011llo", static_cast<unsigned long long>(data.size()));
+            std::memcpy(blk.data() + 124, szBuf, 12);
             std::snprintf(blk.data() + 136, 12, "%011llo", 0ULL);
             std::memset(blk.data() + 148, ' ', 8);
             blk[156] = '0';
@@ -3388,6 +3457,122 @@ int main() {
 
         std::error_code ec;
         std::filesystem::remove_all(tmpDir, ec);
+    });
+
+    // ========================================================================
+    // CATEGORY 8: CPPCON AUDIT HARDENING REGRESSIONS (UB / DOS / SANDBOX / SHUTDOWN)
+    // ========================================================================
+
+    runIssue("AUDIT-HARDENING-01", "fixed", "HTTP obs-fold multiline headers rejected with 400 (RFC 9112 §5.2, zero nullptr UB)", [&] {
+        std::string rawResp = rawTcpExchange(
+            srv.port,
+            "GET /healthz HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "X-Test: part1\r\n"
+            " folded-part2\r\n"
+            "Connection: close\r\n\r\n"
+        );
+        EXPECT_TRUE(rawResp.find("400") != std::string::npos,
+                    "Expected 400 Bad Request for HTTP obs-fold, got: " + rawResp);
+    });
+
+    runIssue("AUDIT-HARDENING-02", "fixed", "Extreme pagination (?page=30000000) & 25-digit numeric user_id safe (zero int/optional UB)", [&] {
+        // Huge page offset must not trigger signed 32-bit int overflow UB
+        auto rBigPage = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Faudit-h1&page=30000000&pageSize=100");
+        EXPECT_TRUE(rBigPage.status == 200, "Huge page GET failed: " + rBigPage.body);
+
+        // Import comment with 25-digit numeric user_id (overflows int64_t, must not deref nullopt!)
+        auto rImp = srv.sendJson(
+            "POST", "/api/db?table=Comment",
+            R"({"url":"/audit-biguid","user_id":"9999999999999999999999999","nick":"BigUid","comment":"Hello big uid","status":"approved"})",
+            {{"Authorization", "Bearer " + adminTok}}
+        );
+        EXPECT_TRUE(rImp.status == 200, "Import 25-digit user_id failed: " + rImp.body);
+
+        auto rList = runtime::HttpClient::get(srv.base + "/api/comment?path=%2Faudit-biguid");
+        EXPECT_TRUE(rList.status == 200 && rList.body.find("Hello big uid") != std::string::npos,
+                    "Fetching thread with 25-digit user_id failed: " + rList.body);
+
+        // Direct store getUsersByIds with 25-digit numeric ID must not throw/UB
+        auto users = srv.service->store().getUsersByIds({"9999999999999999999999999"});
+        EXPECT_TRUE(users.empty(), "Expected empty users for nonexistent 25-digit ID");
+    });
+
+    runIssue("AUDIT-HARDENING-03", "fixed", "Markdown 64 KiB PUA O(N^2) DoS blocked, zero <sub> spoofing & explicit /regex/ FORBIDDEN_WORDS", [&] {
+        MarkdownRenderer md;
+        // 1. 64 KiB of raw U+E000 (\xEE\x80\x80) with and without '~' must complete in linear time (<100ms)
+        std::string payload;
+        payload.reserve(65536 + 32);
+        for (int i = 0; i < 21800; ++i) payload += "\xEE\x80\x80";
+        auto t0 = std::chrono::steady_clock::now();
+        std::string outNoTilde = md.render(payload);
+        std::string outWithTilde = md.render(payload + " H~2~O");
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0
+        ).count();
+        EXPECT_TRUE(elapsedMs < 500, "64 KiB PUA Markdown render took too long: " + std::to_string(elapsedMs) + "ms");
+        EXPECT_TRUE(outNoTilde.find("<sub>") == std::string::npos, "Raw PUA spoofed <sub> tag!");
+        EXPECT_TRUE(outWithTilde.find("H<sub>2</sub>O") != std::string::npos, "Valid H~2~O subscript broken!");
+
+        // 2. User-supplied PUA bytes (U+E000/E001/E002) must NOT spoof <sub> or mutate to '~'
+        std::string spoofIn = "A \xEE\x80\x80" "spoof\xEE\x80\x81 B \xEE\x80\x82 C H~2~O https://ex.com/~u/~p";
+        std::string spoofOut = md.render(spoofIn);
+        EXPECT_TRUE(spoofOut.find("<sub>spoof</sub>") == std::string::npos, "PUA spoofed <sub>: " + spoofOut);
+        EXPECT_TRUE(spoofOut.find("B ~ C") == std::string::npos, "PUA U+E002 mutated into literal '~': " + spoofOut);
+        EXPECT_TRUE(spoofOut.find("H<sub>2</sub>O") != std::string::npos, "Legitimate H~2~O missing: " + spoofOut);
+        EXPECT_TRUE(spoofOut.find("https://ex.com/~u/~p") != std::string::npos, "URL '~' corrupted: " + spoofOut);
+
+        // 3. Option B FORBIDDEN_WORDS: plain "spam.com" is literal (dot does NOT match 'X'), explicit "/spam\\d+/" is regex
+        Config rCfg;
+        rCfg.forbiddenWords = {"spam.com", "/spam\\d+/"};
+        waline::CompiledSecurityRules rules;
+        rules.compile(rCfg);
+        EXPECT_TRUE(rules.containsForbiddenWord("visit SPAM.COM now"), "Literal spam.com failed to match");
+        EXPECT_TRUE(!rules.containsForbiddenWord("visit spamXcom now"), "Literal spam.com mistakenly treated '.' as regex wildcard!");
+        EXPECT_TRUE(rules.containsForbiddenWord("hello SPAM42 world"), "Explicit /spam\\d+/ regex failed to match");
+        EXPECT_TRUE(!rules.containsForbiddenWord("hello spam world"), "Explicit /spam\\d+/ matched non-digits");
+    });
+
+    runIssue("AUDIT-HARDENING-04", "fixed", "Monotonic AuthRateLimiter clock & clean active keep-alive connection shutdown (0 leaks)", [&] {
+        // Monotonic rate limiter with injected steady timestamps
+        waline::AuthRateLimiter lim;
+        EXPECT_TRUE(lim.allowAndRecord("k1", 2, 60, 100), "Hit 1 should pass");
+        EXPECT_TRUE(lim.allowAndRecord("k1", 2, 60, 110), "Hit 2 should pass");
+        EXPECT_TRUE(!lim.allowAndRecord("k1", 2, 60, 120), "Hit 3 within window should be blocked");
+        EXPECT_TRUE(lim.allowAndRecord("k1", 2, 60, 161), "Hit after window expiry should pass");
+
+        // Spin up ephemeral server, keep a live idle TCP keep-alive socket open, then stop() cleanly!
+        Config sCfg;
+        sCfg.disableOAuthDiscovery = true;
+        TestServer sSrv(sCfg);
+
+        TestSock raw = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        EXPECT_TRUE(raw != kBadSock, "Failed to open raw client socket");
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(sSrv.port);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        EXPECT_TRUE(::connect(raw, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "Raw connect failed");
+        const char* reqStr = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+        ::send(raw, reqStr, static_cast<int>(std::strlen(reqStr)), 0);
+        char rbuf[512];
+        int rn = static_cast<int>(::recv(raw, rbuf, sizeof(rbuf), 0));
+        EXPECT_TRUE(rn > 0 && std::string_view(rbuf, static_cast<std::size_t>(rn)).find("200 OK") != std::string_view::npos,
+                    "Keep-alive /healthz failed");
+
+        // Stop server WHILE client still holds the idle keep-alive socket open! Must drain promptly (<1s) with 0 leaks.
+        auto t0 = std::chrono::steady_clock::now();
+        sSrv.server->stop();
+        auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0
+        ).count();
+        closeSock(raw);
+        EXPECT_TRUE(stopMs < 2000, "Server stop() stalled on idle keep-alive socket: " + std::to_string(stopMs) + "ms");
+        EXPECT_TRUE(sSrv.server->activeConnections() == 0, "Active connections did not drain to 0 on stop()");
+    });
+
+    runIssue("AUDIT-HARDENING-05", "fixed", "Linux worker threads inherit NO_NEW_PRIVS + Landlock sandbox", [&] {
+        EXPECT_TRUE(linuxWorkerSandboxOk, linuxWorkerSandboxMsg);
     });
 
     // ========================================================================

@@ -4,6 +4,10 @@ project(xaline VERSION 0.2.0 LANGUAGES C CXX)
 option(XALINE_PORTABLE_LINUX "Link libstdc++/libgcc statically and embed $ORIGIN RPATH for portable Linux releases" OFF)
 option(XALINE_STATIC_LINUX "Build a fully static Linux executable (musl) with zero runtime shared library dependencies" OFF)
 option(XALINE_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) in Release builds" ON)
+option(XALINE_USE_MIMALLOC "Link mimalloc when available (auto-disabled for static musl and sanitizers)" ON)
+option(XALINE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (/WX or -Werror)" OFF)
+option(XALINE_BUILD_FUZZER "Build optional LibFuzzer parser harness (Clang only)" OFF)
+set(XALINE_SANITIZERS "" CACHE STRING "Semicolon-separated sanitizers for GCC/Clang (e.g. address;undefined or thread)")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 17)
@@ -41,9 +45,9 @@ else()
     set(XALINE_YYJSON_TARGET PkgConfig::YYJSON)
 endif()
 
-# mimalloc: optional on minimal distros; skipped on static musl where musl's mallocng is ultra-lean
+# mimalloc: optional on minimal distros; skipped on static musl and sanitizer builds
 set(XALINE_MIMALLOC_TARGET "")
-if(NOT XALINE_STATIC_LINUX)
+if(XALINE_USE_MIMALLOC AND NOT XALINE_STATIC_LINUX AND NOT XALINE_SANITIZERS)
     find_package(mimalloc CONFIG QUIET)
     if(TARGET mimalloc-static)
         set(XALINE_MIMALLOC_TARGET mimalloc-static)
@@ -54,7 +58,8 @@ endif()
 
 set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory(external/md4c)
+# EXCLUDE_FROM_ALL avoids building unused md4c-html / entity.c (349 KiB) on every build
+add_subdirectory(external/md4c EXCLUDE_FROM_ALL)
 add_subdirectory(external)
 
 add_library(xaline-common INTERFACE)
@@ -64,13 +69,12 @@ if(MSVC)
         /utf-8
         /Zc:__cplusplus
         /W4
-        /wd4100 # unreferenced formal parameter
-        /wd4267 # size_t narrowing in third-party interfaces
+        $<$<BOOL:${XALINE_WARNINGS_AS_ERRORS}>:/WX>
         $<$<CONFIG:Release>:/Gw>
         $<$<CONFIG:Release>:/Gy>
     )
     if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-        target_compile_options(xaline-common INTERFACE /Zc:preprocessor)
+        target_compile_options(xaline-common INTERFACE /Zc:preprocessor /external:W0)
     endif()
     target_compile_definitions(xaline-common INTERFACE
         NOMINMAX
@@ -85,11 +89,27 @@ else()
     target_compile_options(xaline-common INTERFACE
         -Wall
         -Wextra
+        -Wshadow
         -Wno-unused-parameter
+        $<$<BOOL:${XALINE_WARNINGS_AS_ERRORS}>:-Werror>
+        $<$<CONFIG:Debug>:-D_GLIBCXX_ASSERTIONS>
         $<$<CONFIG:Release>:-ffunction-sections>
         $<$<CONFIG:Release>:-fdata-sections>
         $<$<CONFIG:Release>:-fvisibility=hidden>
     )
+    if(XALINE_SANITIZERS)
+        string(REPLACE ";" "," XALINE_SAN_FLAGS "${XALINE_SANITIZERS}")
+        target_compile_options(xaline-common INTERFACE
+            "-fsanitize=${XALINE_SAN_FLAGS}"
+            -fno-omit-frame-pointer
+            -D_GLIBCXX_ASSERTIONS
+        )
+        # GCC 15 libstdc++ <regex> emits false-positive -Wmaybe-uninitialized inside std::function under ASan
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(xaline-common INTERFACE -Wno-error=maybe-uninitialized)
+        endif()
+        target_link_options(xaline-common INTERFACE "-fsanitize=${XALINE_SAN_FLAGS}")
+    endif()
     if(WIN32)
         target_compile_definitions(xaline-common INTERFACE
             NOMINMAX
@@ -142,6 +162,8 @@ target_link_libraries(xaline-common INTERFACE
 
 target_include_directories(xaline-common INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_include_directories(xaline-common SYSTEM INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/external/md4c/src
     ${CMAKE_CURRENT_SOURCE_DIR}/external/picohttpparser
 )
@@ -192,8 +214,8 @@ elseif(UNIX AND NOT APPLE)
     )
 endif()
 
-# Enable Release LTO globally (skip clang-cl + MSVC link.exe which requires lld-link for bitcode)
-if(XALINE_ENABLE_LTO AND NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND MSVC))
+# Enable Release LTO globally (skip clang-cl + MSVC link.exe and sanitizer builds)
+if(XALINE_ENABLE_LTO AND NOT XALINE_SANITIZERS AND NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND MSVC))
     include(CheckIPOSupported)
     check_ipo_supported(RESULT XALINE_IPO_SUPPORTED OUTPUT XALINE_IPO_ERR)
     if(XALINE_IPO_SUPPORTED)

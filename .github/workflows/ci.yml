@@ -13,6 +13,7 @@ concurrency:
 
 env:
   YYJSON_VERSION: "0.12.0"
+  YYJSON_COMMIT: "7871d321ff4cd8068c1f777c97975dc2fb640ab3"
 
 jobs:
   linux:
@@ -49,12 +50,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/yyjson-install
-          key: yyjson-${{ env.YYJSON_VERSION }}-${{ matrix.os }}-${{ matrix.arch }}
+          key: yyjson-${{ env.YYJSON_VERSION }}-${{ env.YYJSON_COMMIT }}-${{ matrix.os }}-${{ matrix.arch }}
 
-      - name: Build & install yyjson (static)
+      - name: Build & install yyjson (static, pinned commit)
         run: |
           if [ "${{ steps.cache-yyjson.outputs.cache-hit }}" != "true" ]; then
-            git clone --depth 1 --branch "${YYJSON_VERSION}" https://github.com/ibireme/yyjson.git "${RUNNER_TEMP}/yyjson-src"
+            git init "${RUNNER_TEMP}/yyjson-src"
+            git -C "${RUNNER_TEMP}/yyjson-src" remote add origin https://github.com/ibireme/yyjson.git
+            git -C "${RUNNER_TEMP}/yyjson-src" fetch --depth 1 origin "${YYJSON_COMMIT}"
+            git -C "${RUNNER_TEMP}/yyjson-src" checkout --detach FETCH_HEAD
+            test "$(git -C "${RUNNER_TEMP}/yyjson-src" rev-parse HEAD)" = "${YYJSON_COMMIT}"
             cmake -S "${RUNNER_TEMP}/yyjson-src" -B "${RUNNER_TEMP}/yyjson-build" -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=OFF \
@@ -80,11 +85,69 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_CXX_COMPILER=g++ \
-            -DXALINE_PORTABLE_LINUX=ON
+            -DXALINE_PORTABLE_LINUX=ON \
+            -DXALINE_WARNINGS_AS_ERRORS=ON
           cmake --build build/release
 
       - name: Run tests
         run: ctest --test-dir build/release --output-on-failure
+
+  linux-sanitizers:
+    name: Linux Sanitizers (ASan+UBSan+LSan & TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libssl-dev \
+            libsqlite3-dev
+
+      - name: Cache yyjson static build
+        id: cache-yyjson
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/yyjson-install
+          key: yyjson-${{ env.YYJSON_VERSION }}-${{ env.YYJSON_COMMIT }}-ubuntu-24.04-amd64
+
+      - name: Build & install yyjson (static, pinned commit)
+        run: |
+          if [ "${{ steps.cache-yyjson.outputs.cache-hit }}" != "true" ]; then
+            git init "${RUNNER_TEMP}/yyjson-src"
+            git -C "${RUNNER_TEMP}/yyjson-src" remote add origin https://github.com/ibireme/yyjson.git
+            git -C "${RUNNER_TEMP}/yyjson-src" fetch --depth 1 origin "${YYJSON_COMMIT}"
+            git -C "${RUNNER_TEMP}/yyjson-src" checkout --detach FETCH_HEAD
+            test "$(git -C "${RUNNER_TEMP}/yyjson-src" rev-parse HEAD)" = "${YYJSON_COMMIT}"
+            cmake -S "${RUNNER_TEMP}/yyjson-src" -B "${RUNNER_TEMP}/yyjson-build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/yyjson-install"
+            cmake --build "${RUNNER_TEMP}/yyjson-build"
+            cmake --install "${RUNNER_TEMP}/yyjson-build"
+          fi
+          sudo cp -a "${RUNNER_TEMP}/yyjson-install/." /usr/local/
+
+      - name: Build & test ASan + UBSan + LSan
+        run: |
+          cmake --preset linux-asan-ubsan
+          cmake --build --preset linux-asan-ubsan
+          ctest --preset linux-asan-ubsan
+
+      - name: Build & test ThreadSanitizer
+        run: |
+          cmake --preset linux-tsan
+          cmake --build --preset linux-tsan
+          ctest --preset linux-tsan
 
   linux-musl:
     name: Linux Static musl (${{ matrix.arch }})
@@ -109,6 +172,7 @@ jobs:
             -v "$PWD:/work" \
             -w /work \
             -e YYJSON_VERSION="${{ env.YYJSON_VERSION }}" \
+            -e YYJSON_COMMIT="${{ env.YYJSON_COMMIT }}" \
             alpine:3.21 \
             sh packaging/linux/build_musl_static.sh 0.2.0 "${{ matrix.arch }}"
 
@@ -172,6 +236,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=cl `
             -DCMAKE_CXX_COMPILER=cl `
+            -DXALINE_WARNINGS_AS_ERRORS=ON `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_MANIFEST_DIR="$PWD/packaging/windows" `
             -DVCPKG_INSTALLED_DIR="$PWD/build/vcpkg_installed" `

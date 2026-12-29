@@ -2,7 +2,7 @@ add_library(picohttpparser
     ${CMAKE_CURRENT_SOURCE_DIR}/picohttpparser/picohttpparser.c
 )
 
-target_include_directories(picohttpparser PUBLIC
+target_include_directories(picohttpparser SYSTEM PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/picohttpparser
 )
 

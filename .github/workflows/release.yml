@@ -9,6 +9,7 @@ permissions:
 
 env:
   YYJSON_VERSION: "0.12.0"
+  YYJSON_COMMIT: "7871d321ff4cd8068c1f777c97975dc2fb640ab3"
 
 jobs:
   linux:
@@ -53,12 +54,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/yyjson-install
-          key: yyjson-${{ env.YYJSON_VERSION }}-${{ matrix.os }}-${{ matrix.arch }}
+          key: yyjson-${{ env.YYJSON_VERSION }}-${{ env.YYJSON_COMMIT }}-${{ matrix.os }}-${{ matrix.arch }}
 
-      - name: Build & install yyjson (static)
+      - name: Build & install yyjson (static, pinned commit)
         run: |
           if [ "${{ steps.cache-yyjson.outputs.cache-hit }}" != "true" ]; then
-            git clone --depth 1 --branch "${YYJSON_VERSION}" https://github.com/ibireme/yyjson.git "${RUNNER_TEMP}/yyjson-src"
+            git init "${RUNNER_TEMP}/yyjson-src"
+            git -C "${RUNNER_TEMP}/yyjson-src" remote add origin https://github.com/ibireme/yyjson.git
+            git -C "${RUNNER_TEMP}/yyjson-src" fetch --depth 1 origin "${YYJSON_COMMIT}"
+            git -C "${RUNNER_TEMP}/yyjson-src" checkout --detach FETCH_HEAD
+            test "$(git -C "${RUNNER_TEMP}/yyjson-src" rev-parse HEAD)" = "${YYJSON_COMMIT}"
             cmake -S "${RUNNER_TEMP}/yyjson-src" -B "${RUNNER_TEMP}/yyjson-build" -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=OFF \
@@ -113,6 +118,7 @@ jobs:
             -v "$PWD:/work" \
             -w /work \
             -e YYJSON_VERSION="${{ env.YYJSON_VERSION }}" \
+            -e YYJSON_COMMIT="${{ env.YYJSON_COMMIT }}" \
             alpine:3.21 \
             sh packaging/linux/build_musl_static.sh "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
 
@@ -230,18 +236,49 @@ jobs:
     needs: [linux, linux-musl, windows]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout release tag (for SBOM metadata)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt & upload to Release
+      - name: Generate SPDX 2.3 SBOM, SHA256SUMS.txt & upload to Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          MD4C_SHA="$(git -C external/md4c rev-parse HEAD)"
+          PICO_SHA="$(git -C external/picohttpparser rev-parse HEAD)"
+          CREATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          VER="${RELEASE_TAG#[vV]}"
+          cat > "release-assets/xaline-${VER}.spdx.json" <<EOF
+          {
+            "spdxVersion": "SPDX-2.3",
+            "dataLicense": "CC0-1.0",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": "xaline-${VER}",
+            "documentNamespace": "https://github.com/${GH_REPO}/releases/tag/${RELEASE_TAG}",
+            "creationInfo": {
+              "created": "${CREATED_UTC}",
+              "creators": ["Tool: xaline-release-workflow"]
+            },
+            "packages": [
+              {"SPDXID": "SPDXRef-xaline", "name": "xaline", "versionInfo": "${VER}", "downloadLocation": "https://github.com/${GH_REPO}", "licenseConcluded": "MIT"},
+              {"SPDXID": "SPDXRef-yyjson", "name": "yyjson", "versionInfo": "${YYJSON_VERSION}", "downloadLocation": "https://github.com/ibireme/yyjson/commit/${YYJSON_COMMIT}", "licenseConcluded": "MIT"},
+              {"SPDXID": "SPDXRef-md4c", "name": "md4c", "versionInfo": "${MD4C_SHA}", "downloadLocation": "https://github.com/mity/md4c/commit/${MD4C_SHA}", "licenseConcluded": "MIT"},
+              {"SPDXID": "SPDXRef-picohttpparser", "name": "picohttpparser", "versionInfo": "${PICO_SHA}", "downloadLocation": "https://github.com/h2o/picohttpparser/commit/${PICO_SHA}", "licenseConcluded": "MIT"},
+              {"SPDXID": "SPDXRef-openssl", "name": "OpenSSL", "versionInfo": "3.x", "downloadLocation": "https://www.openssl.org/", "licenseConcluded": "Apache-2.0"},
+              {"SPDXID": "SPDXRef-sqlite3", "name": "SQLite", "versionInfo": "3.x", "downloadLocation": "https://www.sqlite.org/", "licenseConcluded": "blessing"},
+              {"SPDXID": "SPDXRef-mimalloc", "name": "mimalloc", "versionInfo": "2.x", "downloadLocation": "https://github.com/microsoft/mimalloc", "licenseConcluded": "MIT"}
+            ]
+          }
+          EOF
           cd release-assets
           rm -f SHA256SUMS*.txt
           LC_ALL=C sha256sum * > SHA256SUMS.txt

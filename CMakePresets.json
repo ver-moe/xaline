@@ -72,6 +72,36 @@
         "CMAKE_C_COMPILER": "gcc",
         "CMAKE_CXX_COMPILER": "g++"
       }
+    },
+    {
+      "name": "linux-asan-ubsan",
+      "displayName": "Linux GCC ASan + UBSan + LSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "XALINE_SANITIZERS": "address;undefined",
+        "XALINE_USE_MIMALLOC": "OFF",
+        "XALINE_ENABLE_LTO": "OFF",
+        "XALINE_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "displayName": "Linux GCC ThreadSanitizer",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "XALINE_SANITIZERS": "thread",
+        "XALINE_USE_MIMALLOC": "OFF",
+        "XALINE_ENABLE_LTO": "OFF",
+        "XALINE_WARNINGS_AS_ERRORS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -94,6 +124,37 @@
     {
       "name": "linux-gcc-debug",
       "configurePreset": "linux-gcc-debug"
+    },
+    {
+      "name": "linux-asan-ubsan",
+      "configurePreset": "linux-asan-ubsan"
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-asan-ubsan",
+      "configurePreset": "linux-asan-ubsan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:abort_on_error=0",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1"
+      }
     }
   ]
 }

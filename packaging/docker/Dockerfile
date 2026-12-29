@@ -6,6 +6,7 @@
 FROM alpine:3.21 AS builder
 
 ARG YYJSON_VERSION=0.12.0
+ARG YYJSON_COMMIT=7871d321ff4cd8068c1f777c97975dc2fb640ab3
 
 RUN apk add --no-cache \
         build-base \
@@ -21,7 +22,11 @@ RUN apk add --no-cache \
         sqlite-dev \
         sqlite-static
 
-RUN git clone --depth 1 --branch "${YYJSON_VERSION}" https://github.com/ibireme/yyjson.git /tmp/yyjson-src \
+RUN git init /tmp/yyjson-src \
+    && git -C /tmp/yyjson-src remote add origin https://github.com/ibireme/yyjson.git \
+    && git -C /tmp/yyjson-src fetch --depth 1 origin "${YYJSON_COMMIT}" \
+    && git -C /tmp/yyjson-src checkout --detach FETCH_HEAD \
+    && test "$(git -C /tmp/yyjson-src rev-parse HEAD)" = "${YYJSON_COMMIT}" \
     && cmake -S /tmp/yyjson-src -B /tmp/yyjson-build -G Ninja \
          -DCMAKE_BUILD_TYPE=Release \
          -DBUILD_SHARED_LIBS=OFF \
