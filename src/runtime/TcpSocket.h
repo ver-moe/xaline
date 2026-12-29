@@ -38,11 +38,13 @@ class TcpSocket {
     SOCKET mSock = INVALID_SOCKET;
     LPFN_ACCEPTEX mAcceptEx = nullptr;
     LPFN_GETACCEPTEXSOCKADDRS mGetAcceptExSockaddrs = nullptr;
+    bool mSkipCompletionOnSuccess = false;
 #else
     int mFd = -1;
     bool mIsUnix = false;
     std::string mUnixPath;
 #endif
+    bool mCancelled = false;
     IoContext* mIo = nullptr;
     std::string mPeerIp;
     uint16_t mLocalPort = 0;
@@ -106,11 +108,15 @@ public:
         IoContext* io = nullptr;
         WSABUF wsaBuf{};
         int timeoutMs = 0;
+        bool skipOnSuccess = false;
+        bool preCancelled = false;
+        bool timerArmed = false;
         IoTimerNode timerNode{};
 
         ~DirectRecvAwaiter() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
         }
 
@@ -126,16 +132,28 @@ public:
                 errorCode = WSAEINVAL;
                 return false;
             }
+            if (preCancelled) {
+                errorCode = WSA_OPERATION_ABORTED;
+                return false;
+            }
             continuation = h;
             DWORD flags = 0;
             int rc = WSARecv(sock, &wsaBuf, 1, &bytesTransferred, &flags, this, nullptr);
             if (rc == 0) {
-                errorCode = ERROR_SUCCESS;
-                return false;
+                if (skipOnSuccess) {
+                    errorCode = ERROR_SUCCESS;
+                    return false;
+                }
+                if (timeoutMs > 0) {
+                    timerArmed = true;
+                    io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
+                }
+                return true;
             }
             int err = WSAGetLastError();
             if (err == WSA_IO_PENDING) {
                 if (timeoutMs > 0) {
+                    timerArmed = true;
                     io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                 }
                 return true;
@@ -145,8 +163,9 @@ public:
         }
 
         IoResult await_resume() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
             return IoResult{bytesTransferred, static_cast<int>(errorCode)};
         }
@@ -158,11 +177,15 @@ public:
         WSABUF bufs[2]{};
         DWORD bufCount = 0;
         int timeoutMs = 15000;
+        bool skipOnSuccess = false;
+        bool preCancelled = false;
+        bool timerArmed = false;
         IoTimerNode timerNode{};
 
         ~DirectSendvAwaiter() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
         }
 
@@ -178,6 +201,10 @@ public:
                 errorCode = WSAEINVAL;
                 return false;
             }
+            if (preCancelled) {
+                errorCode = WSA_OPERATION_ABORTED;
+                return false;
+            }
             if (bufCount == 0) {
                 errorCode = ERROR_SUCCESS;
                 bytesTransferred = 0;
@@ -186,12 +213,20 @@ public:
             continuation = h;
             int rc = WSASend(sock, bufs, bufCount, &bytesTransferred, 0, this, nullptr);
             if (rc == 0) {
-                errorCode = ERROR_SUCCESS;
-                return false;
+                if (skipOnSuccess) {
+                    errorCode = ERROR_SUCCESS;
+                    return false;
+                }
+                if (timeoutMs > 0) {
+                    timerArmed = true;
+                    io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
+                }
+                return true;
             }
             int err = WSAGetLastError();
             if (err == WSA_IO_PENDING) {
                 if (timeoutMs > 0) {
+                    timerArmed = true;
                     io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                 }
                 return true;
@@ -201,8 +236,9 @@ public:
         }
 
         IoResult await_resume() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
             return IoResult{bytesTransferred, static_cast<int>(errorCode)};
         }
@@ -215,6 +251,8 @@ public:
         aw.wsaBuf.buf = static_cast<CHAR*>(buf);
         aw.wsaBuf.len = static_cast<ULONG>(std::min<std::size_t>(len, 1u << 24));
         aw.timeoutMs = timeoutMs;
+        aw.skipOnSuccess = mSkipCompletionOnSuccess;
+        aw.preCancelled = mCancelled;
         return aw;
     }
 
@@ -227,6 +265,8 @@ public:
         aw.sock = mSock;
         aw.io = mIo;
         aw.timeoutMs = timeoutMs;
+        aw.skipOnSuccess = mSkipCompletionOnSuccess;
+        aw.preCancelled = mCancelled;
         if (len1 > 0) {
             aw.bufs[aw.bufCount].buf = const_cast<CHAR*>(static_cast<const char*>(buf1));
             aw.bufs[aw.bufCount].len = static_cast<ULONG>(std::min<std::size_t>(len1, 1u << 24));
@@ -243,6 +283,7 @@ public:
     // Non-blocking immediate fast path on Linux epoll (zero coroutine alloc when socket is ready)
     bool tryRecvNow(void* buf, std::size_t len, IoResult& out) noexcept {
         if (!mIo || mFd < 0) { out = IoResult{0, EINVAL}; return true; }
+        if (mCancelled || mIo->isStopping()) { out = IoResult{0, ECANCELED}; return true; }
         while (true) {
             ssize_t n = ::recv(mFd, buf, std::min<std::size_t>(len, 1u << 24), MSG_DONTWAIT);
             if (n >= 0) { out = IoResult{static_cast<std::size_t>(n), 0}; return true; }
@@ -262,6 +303,7 @@ public:
     ) noexcept {
         sentOut = 0;
         if (!mIo || mFd < 0) return EINVAL;
+        if (mCancelled || mIo->isStopping()) return ECANCELED;
         if (len1 == 0 && len2 == 0) return 0;
         iovec iov[2]{};
         std::size_t iovCnt = 0;

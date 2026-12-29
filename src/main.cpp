@@ -30,10 +30,12 @@
 namespace {
 
 std::atomic<xaline::runtime::IoContext*> gIoCtx{nullptr};
+static_assert(std::atomic<xaline::runtime::IoContext*>::is_always_lock_free,
+              "atomic<IoContext*> must be lock-free for signal safety");
 
 void requestShutdown() noexcept {
     if (auto* io = gIoCtx.load(std::memory_order_acquire)) {
-        io->stop();
+        io->requestGracefulStop();
     }
 }
 
@@ -50,6 +52,38 @@ void posixSignalHandler(int) {
     requestShutdown();
 }
 #endif
+
+struct SignalHandlerGuard {
+    explicit SignalHandlerGuard(xaline::runtime::IoContext* io) noexcept {
+        gIoCtx.store(io, std::memory_order_release);
+#ifdef _WIN32
+        SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
+        struct sigaction sa{};
+        sa.sa_handler = posixSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+#endif
+    }
+
+    ~SignalHandlerGuard() noexcept {
+#ifdef _WIN32
+        SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
+#else
+        struct sigaction sa{};
+        sa.sa_handler = SIG_DFL;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+#endif
+        gIoCtx.store(nullptr, std::memory_order_release);
+    }
+
+    SignalHandlerGuard(const SignalHandlerGuard&) = delete;
+    SignalHandlerGuard& operator=(const SignalHandlerGuard&) = delete;
+};
 
 void printUsage() {
     std::printf(
@@ -173,14 +207,7 @@ int main(int argc, char** argv) {
             xaline::log::error("Failed to initialize event loop");
             return 1;
         }
-        gIoCtx.store(&io, std::memory_order_release);
-
-#ifdef _WIN32
-        SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
-#else
-        std::signal(SIGINT, posixSignalHandler);
-        std::signal(SIGTERM, posixSignalHandler);
-#endif
+        SignalHandlerGuard signalGuard(&io);
 
         // Defer worker thread creation until AFTER applyProcessSandbox() so every worker inherits
         // Linux Landlock + PR_SET_NO_NEW_PRIVS (landlock_restrict_self only affects calling thread & children).
@@ -207,6 +234,32 @@ int main(int argc, char** argv) {
         );
         server.setFastSyncHandler([&waline](const xaline::http::Request& req) {
             return waline.tryFastPublicCacheHit(req);
+        });
+
+        // RAII shutdown guard: guarantees server stops and worker pool drains strictly BEFORE
+        // ~WalineService() and ~HttpServer() even if an exception unwinds out of start() or io.run().
+        struct ShutdownGuard {
+            xaline::http::HttpServer& server;
+            xaline::runtime::IoContext& io;
+            xaline::runtime::ThreadPool& pool;
+            ~ShutdownGuard() noexcept {
+                try { server.stop(); } catch (...) {}
+                io.stop();
+                pool.waitIdle();
+                pool.shutdown();
+            }
+        } shutdownGuard{server, io, pool};
+
+        xaline::runtime::TimerHandle shutdownFallbackTimer;
+        io.setGracefulStopHandler([&] {
+            xaline::log::info("Shutting down xaline gracefully...");
+            shutdownFallbackTimer = io.addTimer(std::chrono::seconds(5), [&io] {
+                io.stop();
+            });
+            server.stopAsync([&io, &shutdownFallbackTimer] {
+                shutdownFallbackTimer.cancel();
+                io.stop();
+            });
         });
 
         int err = server.start();
@@ -244,12 +297,6 @@ int main(int argc, char** argv) {
 
         // Event loop enters 0-Hz tickless sleep when idle (WalineService arms one-shot idle reclaim only on activity)
         io.run();
-
-        xaline::log::info("Shutting down xaline gracefully...");
-        server.stop();
-        pool.waitIdle();
-        pool.shutdown();
-        gIoCtx.store(nullptr, std::memory_order_release);
         return 0;
     } catch (const std::exception& ex) {
         xaline::log::error("Fatal error: {}", ex.what());

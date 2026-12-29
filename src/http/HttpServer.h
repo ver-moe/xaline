@@ -36,13 +36,25 @@ public:
     using FastSyncHandler = std::function<std::optional<Response>(const Request&)>;
 
 private:
+    struct ActiveConnNode {
+        runtime::TcpSocket* sock = nullptr;
+        ActiveConnNode* prev = nullptr;
+        ActiveConnNode* next = nullptr;
+    };
+
     runtime::IoContext& mIo;
     ServerOptions mOpts;
     RequestHandler mHandler;
     FastSyncHandler mFastSyncHandler;
     runtime::TcpSocket mListener;
     coro::TrackedScope mConnScope;
+    ActiveConnNode* mActiveConnsHead = nullptr;
+    std::atomic<std::size_t> mActiveConnCount{0};
     std::atomic<bool> mRunning{false};
+
+    void registerActiveConn(ActiveConnNode& node) noexcept;
+    void unregisterActiveConn(ActiveConnNode& node) noexcept;
+    void stopOnIoThread() noexcept;
 
 public:
     HttpServer(runtime::IoContext& io, ServerOptions opts, RequestHandler handler);
@@ -56,8 +68,10 @@ public:
 
     int start();
     void stop();
+    // Initiate non-blocking structured shutdown on the I/O thread; invokes onDrained once all connections finish.
+    void stopAsync(std::function<void()> onDrained);
     uint16_t boundPort() const noexcept { return mListener.localPort(); }
-    std::size_t activeConnections() const noexcept { return mConnScope.active.load(std::memory_order_relaxed); }
+    std::size_t activeConnections() const noexcept { return mActiveConnCount.load(std::memory_order_relaxed); }
 
 private:
     coro::Task<void> acceptLoop();

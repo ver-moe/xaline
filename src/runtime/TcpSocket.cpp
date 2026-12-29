@@ -41,11 +41,13 @@ TcpSocket::TcpSocket(TcpSocket&& o) noexcept
     : mSock(std::exchange(o.mSock, INVALID_SOCKET)),
       mAcceptEx(std::exchange(o.mAcceptEx, nullptr)),
       mGetAcceptExSockaddrs(std::exchange(o.mGetAcceptExSockaddrs, nullptr)),
+      mSkipCompletionOnSuccess(std::exchange(o.mSkipCompletionOnSuccess, false)),
 #else
     : mFd(std::exchange(o.mFd, -1)),
       mIsUnix(std::exchange(o.mIsUnix, false)),
       mUnixPath(std::move(o.mUnixPath)),
 #endif
+      mCancelled(std::exchange(o.mCancelled, false)),
       mIo(std::exchange(o.mIo, nullptr)),
       mPeerIp(std::move(o.mPeerIp)),
       mLocalPort(std::exchange(o.mLocalPort, 0)) {}
@@ -57,11 +59,13 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept {
         mSock = std::exchange(o.mSock, INVALID_SOCKET);
         mAcceptEx = std::exchange(o.mAcceptEx, nullptr);
         mGetAcceptExSockaddrs = std::exchange(o.mGetAcceptExSockaddrs, nullptr);
+        mSkipCompletionOnSuccess = std::exchange(o.mSkipCompletionOnSuccess, false);
 #else
         mFd = std::exchange(o.mFd, -1);
         mIsUnix = std::exchange(o.mIsUnix, false);
         mUnixPath = std::move(o.mUnixPath);
 #endif
+        mCancelled = std::exchange(o.mCancelled, false);
         mIo = std::exchange(o.mIo, nullptr);
         mPeerIp = std::move(o.mPeerIp);
         mLocalPort = std::exchange(o.mLocalPort, 0);
@@ -75,6 +79,7 @@ void TcpSocket::close() noexcept {
         closesocket(mSock);
         mSock = INVALID_SOCKET;
     }
+    mSkipCompletionOnSuccess = false;
 #else
     if (mFd >= 0) {
         if (mIo) mIo->removeFd(mFd);
@@ -87,9 +92,11 @@ void TcpSocket::close() noexcept {
     }
     mIsUnix = false;
 #endif
+    mCancelled = false;
 }
 
 void TcpSocket::cancelIo() noexcept {
+    mCancelled = true;
 #ifdef _WIN32
     if (mSock != INVALID_SOCKET) {
         CancelIoEx(reinterpret_cast<HANDLE>(mSock), nullptr);
@@ -105,6 +112,7 @@ int TcpSocket::openTcpV4(IoContext& io) {
     WinsockGuard::ensureInit();
     close();
     mIo = &io;
+    mCancelled = false;
 #ifdef _WIN32
     mSock = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (mSock == INVALID_SOCKET) return WSAGetLastError();
@@ -113,10 +121,10 @@ int TcpSocket::openTcpV4(IoContext& io) {
         close();
         return err;
     }
-    SetFileCompletionNotificationModes(
+    mSkipCompletionOnSuccess = (SetFileCompletionNotificationModes(
         reinterpret_cast<HANDLE>(mSock),
         FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
-    );
+    ) != FALSE);
     BOOL nodelay = TRUE;
     setsockopt(mSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     return 0;
@@ -297,6 +305,7 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
         SOCKET listener;
         SOCKET client;
         LPFN_ACCEPTEX fnAcceptEx;
+        bool skipOnSuccess = false;
         char addrBuf[kAddrLen * 2]{};
 
         bool await_ready() const noexcept { return false; }
@@ -306,8 +315,11 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
             DWORD bytes = 0;
             BOOL ok = fnAcceptEx(listener, client, addrBuf, 0, kAddrLen, kAddrLen, &bytes, this);
             if (ok) {
-                errorCode = ERROR_SUCCESS;
-                return false;
+                if (skipOnSuccess) {
+                    errorCode = ERROR_SUCCESS;
+                    return false;
+                }
+                return true;
             }
             int err = WSAGetLastError();
             if (err == WSA_IO_PENDING) return true;
@@ -318,10 +330,15 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
         int await_resume() const noexcept { return static_cast<int>(errorCode); }
     };
 
+    if (mCancelled) {
+        clientOut.close();
+        co_return WSA_OPERATION_ABORTED;
+    }
     AcceptAwaiter aw{};
     aw.listener = mSock;
     aw.client = clientOut.mSock;
     aw.fnAcceptEx = mAcceptEx;
+    aw.skipOnSuccess = mSkipCompletionOnSuccess;
 
     int err = co_await aw;
     if (err != 0) {
@@ -364,7 +381,7 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
     if (!mIo || mFd < 0) co_return EINVAL;
 
     while (true) {
-        if (mIo->isStopping() || mFd < 0) co_return ECANCELED;
+        if (mCancelled || mIo->isStopping() || mFd < 0) co_return ECANCELED;
 
         sockaddr_storage ss{};
         socklen_t ssLen = sizeof(ss);
@@ -378,6 +395,7 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
             clientOut.mIo = mIo;
             clientOut.mFd = cfd;
             clientOut.mIsUnix = mIsUnix;
+            clientOut.mCancelled = false;
             clientOut.mPeerIp.clear();
             if (mIsUnix || ss.ss_family == AF_UNIX) {
                 clientOut.mPeerIp = "127.0.0.1";
@@ -418,17 +436,21 @@ coro::Task<int> TcpSocket::accept(TcpSocket& clientOut) {
 coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) {
 #ifdef _WIN32
     if (!mIo || mSock == INVALID_SOCKET) co_return IoResult{0, WSAEINVAL};
+    if (mCancelled) co_return IoResult{0, WSA_OPERATION_ABORTED};
 
     struct RecvAwaiter : IoOperation {
         SOCKET sock;
         IoContext* io;
         WSABUF wsaBuf;
         int timeoutMs;
+        bool skipOnSuccess = false;
+        bool timerArmed = false;
         IoTimerNode timerNode;
 
         ~RecvAwaiter() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
         }
 
@@ -444,12 +466,20 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
             DWORD flags = 0;
             int rc = WSARecv(sock, &wsaBuf, 1, &bytesTransferred, &flags, this, nullptr);
             if (rc == 0) {
-                errorCode = ERROR_SUCCESS;
-                return false;
+                if (skipOnSuccess) {
+                    errorCode = ERROR_SUCCESS;
+                    return false;
+                }
+                if (timeoutMs > 0 && io) {
+                    timerArmed = true;
+                    io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
+                }
+                return true;
             }
             int err = WSAGetLastError();
             if (err == WSA_IO_PENDING) {
                 if (timeoutMs > 0 && io) {
+                    timerArmed = true;
                     io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                 }
                 return true;
@@ -459,8 +489,9 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
         }
 
         IoResult await_resume() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
             return IoResult{bytesTransferred, static_cast<int>(errorCode)};
         }
@@ -472,12 +503,13 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
     aw.wsaBuf.buf = static_cast<CHAR*>(buf);
     aw.wsaBuf.len = static_cast<ULONG>(std::min<std::size_t>(len, 1u << 24));
     aw.timeoutMs = timeoutMs;
+    aw.skipOnSuccess = mSkipCompletionOnSuccess;
     co_return co_await aw;
 #else
     if (!mIo || mFd < 0) co_return IoResult{0, EINVAL};
 
     while (true) {
-        if (mIo->isStopping() || mFd < 0) co_return IoResult{0, ECANCELED};
+        if (mCancelled || mIo->isStopping() || mFd < 0) co_return IoResult{0, ECANCELED};
 
         ssize_t n = ::recv(mFd, buf, std::min<std::size_t>(len, 1u << 24), MSG_DONTWAIT);
         if (n >= 0) {
@@ -491,11 +523,13 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
                 int fd;
                 int timeoutMs;
                 IoTimerNode timerNode;
+                bool timerArmed = false;
                 bool timedOut = false;
 
                 ~WaitReadTimeout() noexcept {
-                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                    if (timerArmed && io) {
                         io->cancelIoTimer(timerNode);
+                        timerArmed = false;
                     }
                 }
 
@@ -512,13 +546,15 @@ coro::Task<IoResult> TcpSocket::recv(void* buf, std::size_t len, int timeoutMs) 
                 void await_suspend(std::coroutine_handle<> h) {
                     io->watchRead(fd, h);
                     if (timeoutMs > 0) {
+                        timerArmed = true;
                         io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                     }
                 }
 
                 bool await_resume() noexcept {
-                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                    if (timerArmed && io) {
                         io->cancelIoTimer(timerNode);
+                        timerArmed = false;
                     }
                     return timedOut;
                 }
@@ -548,6 +584,7 @@ coro::Task<int> TcpSocket::sendvAll(
 ) {
 #ifdef _WIN32
     if (!mIo || mSock == INVALID_SOCKET) co_return WSAEINVAL;
+    if (mCancelled) co_return WSA_OPERATION_ABORTED;
 
     const char* p1 = static_cast<const char*>(buf1);
     const char* p2 = static_cast<const char*>(buf2);
@@ -555,17 +592,21 @@ coro::Task<int> TcpSocket::sendvAll(
     std::size_t rem2 = len2;
 
     while (rem1 > 0 || rem2 > 0) {
+        if (mCancelled) co_return WSA_OPERATION_ABORTED;
         struct SendAwaiter : IoOperation {
             SOCKET sock;
             IoContext* io;
             WSABUF bufs[2];
             DWORD bufCount;
             int timeoutMs;
+            bool skipOnSuccess = false;
+            bool timerArmed = false;
             IoTimerNode timerNode;
 
             ~SendAwaiter() noexcept {
-                if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                if (timerArmed && io) {
                     io->cancelIoTimer(timerNode);
+                    timerArmed = false;
                 }
             }
 
@@ -580,12 +621,20 @@ coro::Task<int> TcpSocket::sendvAll(
                 continuation = h;
                 int rc = WSASend(sock, bufs, bufCount, &bytesTransferred, 0, this, nullptr);
                 if (rc == 0) {
-                    errorCode = ERROR_SUCCESS;
-                    return false;
+                    if (skipOnSuccess) {
+                        errorCode = ERROR_SUCCESS;
+                        return false;
+                    }
+                    if (timeoutMs > 0 && io) {
+                        timerArmed = true;
+                        io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
+                    }
+                    return true;
                 }
                 int err = WSAGetLastError();
                 if (err == WSA_IO_PENDING) {
                     if (timeoutMs > 0 && io) {
+                        timerArmed = true;
                         io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                     }
                     return true;
@@ -595,8 +644,9 @@ coro::Task<int> TcpSocket::sendvAll(
             }
 
             IoResult await_resume() noexcept {
-                if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                if (timerArmed && io) {
                     io->cancelIoTimer(timerNode);
+                    timerArmed = false;
                 }
                 return IoResult{bytesTransferred, static_cast<int>(errorCode)};
             }
@@ -606,6 +656,7 @@ coro::Task<int> TcpSocket::sendvAll(
         aw.sock = mSock;
         aw.io = mIo;
         aw.timeoutMs = timeoutMs;
+        aw.skipOnSuccess = mSkipCompletionOnSuccess;
         aw.bufCount = 0;
         if (rem1 > 0) {
             aw.bufs[aw.bufCount].buf = const_cast<CHAR*>(p1);
@@ -645,7 +696,7 @@ coro::Task<int> TcpSocket::sendvAll(
     std::size_t rem2 = len2;
 
     while (rem1 > 0 || rem2 > 0) {
-        if (mIo->isStopping() || mFd < 0) co_return ECANCELED;
+        if (mCancelled || mIo->isStopping() || mFd < 0) co_return ECANCELED;
 
         iovec iov[2]{};
         std::size_t iovCnt = 0;
@@ -690,11 +741,13 @@ coro::Task<int> TcpSocket::sendvAll(
                 int fd;
                 int timeoutMs;
                 IoTimerNode timerNode;
+                bool timerArmed = false;
                 bool timedOut = false;
 
                 ~WaitWriteTimeout() noexcept {
-                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                    if (timerArmed && io) {
                         io->cancelIoTimer(timerNode);
+                        timerArmed = false;
                     }
                 }
 
@@ -711,13 +764,15 @@ coro::Task<int> TcpSocket::sendvAll(
                 void await_suspend(std::coroutine_handle<> h) {
                     io->watchWrite(fd, h);
                     if (timeoutMs > 0) {
+                        timerArmed = true;
                         io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
                     }
                 }
 
                 bool await_resume() noexcept {
-                    if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+                    if (timerArmed && io) {
                         io->cancelIoTimer(timerNode);
+                        timerArmed = false;
                     }
                     return timedOut;
                 }
@@ -740,18 +795,20 @@ coro::Task<int> TcpSocket::sendvAll(
 #ifndef _WIN32
 coro::Task<int> TcpSocket::waitReadable(int timeoutMs) {
     if (!mIo || mFd < 0) co_return EINVAL;
-    if (mIo->isStopping()) co_return ECANCELED;
+    if (mCancelled || mIo->isStopping()) co_return ECANCELED;
 
     struct WaitReadOnly {
         IoContext* io;
         int fd;
         int timeoutMs;
         IoTimerNode timerNode;
+        bool timerArmed = false;
         bool timedOut = false;
 
         ~WaitReadOnly() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
         }
 
@@ -768,13 +825,15 @@ coro::Task<int> TcpSocket::waitReadable(int timeoutMs) {
         void await_suspend(std::coroutine_handle<> h) {
             io->watchRead(fd, h);
             if (timeoutMs > 0) {
+                timerArmed = true;
                 io->armIoTimer(timerNode, std::chrono::milliseconds(timeoutMs), &onTimeout, this);
             }
         }
 
         bool await_resume() noexcept {
-            if (io && timerNode.heapIndex != IoTimerNode::kNotInHeap) {
+            if (timerArmed && io) {
                 io->cancelIoTimer(timerNode);
+                timerArmed = false;
             }
             return timedOut;
         }
@@ -786,7 +845,7 @@ coro::Task<int> TcpSocket::waitReadable(int timeoutMs) {
     waitAw.timeoutMs = timeoutMs;
     bool timedOut = co_await waitAw;
     if (timedOut) co_return ETIMEDOUT;
-    if (mIo->isStopping() || mFd < 0) co_return ECANCELED;
+    if (mCancelled || mIo->isStopping() || mFd < 0) co_return ECANCELED;
     co_return 0;
 }
 #endif

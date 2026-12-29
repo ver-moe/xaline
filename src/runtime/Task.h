@@ -1,10 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <coroutine>
 #include <exception>
+#include <functional>
+#include <mutex>
 #include <optional>
-#include <semaphore>
+#include <stdexcept>
 #include <utility>
 
 namespace xaline::coro {
@@ -54,6 +58,7 @@ public:
 
         T&& takeValue() {
             if (mException) std::rethrow_exception(mException);
+            if (!mValue) throw std::logic_error("Task completed without value");
             return std::move(*mValue);
         }
     };
@@ -88,7 +93,10 @@ public:
                 mHandle.promise().mContinuation = caller;
                 return mHandle;
             }
-            T await_resume() { return mHandle.promise().takeValue(); }
+            T await_resume() {
+                if (!mHandle) throw std::logic_error("co_await on empty Task");
+                return mHandle.promise().takeValue();
+            }
         };
         return Awaiter{mHandle};
     }
@@ -102,7 +110,9 @@ public:
                 return mHandle;
             }
             T& await_resume() {
+                if (!mHandle) throw std::logic_error("co_await on empty Task");
                 if (mHandle.promise().mException) std::rethrow_exception(mHandle.promise().mException);
+                if (!mHandle.promise().mValue) throw std::logic_error("Task completed without value");
                 return *mHandle.promise().mValue;
             }
         };
@@ -156,7 +166,10 @@ public:
                 mHandle.promise().mContinuation = caller;
                 return mHandle;
             }
-            void await_resume() { mHandle.promise().checkException(); }
+            void await_resume() {
+                if (!mHandle) throw std::logic_error("co_await on empty Task<void>");
+                mHandle.promise().checkException();
+            }
         };
         return Awaiter{mHandle};
     }
@@ -165,13 +178,16 @@ private:
     Handle mHandle{};
 };
 
-// Tracked fire-and-forget task that self-destroys upon completion and updates an active counter
+// Tracked structured scope for spawned coroutines:
+// - Mutex + CV synchronization eliminates C++20 atomic::notify_all() destruction UAF
+// - Intrusive promise list allows safe orphan destruction if the event loop stopped abnormally
+// - Static member coroutine avoids immediately-invoked coroutine lambda lifetime hazards (CP.51)
 struct TrackedScope {
-    std::atomic<std::size_t> active{0};
-
     struct SpawnedTask {
         struct promise_type {
             TrackedScope* mScope = nullptr;
+            promise_type* mPrev = nullptr;
+            promise_type* mNext = nullptr;
 
             SpawnedTask get_return_object() noexcept {
                 return SpawnedTask{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -179,44 +195,135 @@ struct TrackedScope {
             std::suspend_always initial_suspend() const noexcept { return {}; }
             auto final_suspend() const noexcept {
                 struct DestroyAwaiter {
-                    TrackedScope* scope;
                     bool await_ready() const noexcept { return false; }
                     void await_suspend(std::coroutine_handle<promise_type> h) const noexcept {
-                        TrackedScope* s = scope;
+                        TrackedScope* s = h.promise().mScope;
+                        if (s) {
+                            std::lock_guard lock(s->mMutex);
+                            s->unlinkLocked(&h.promise());
+                            h.promise().mScope = nullptr;
+                        }
                         h.destroy();
                         if (s) {
-                            s->active.fetch_sub(1, std::memory_order_release);
-                            s->active.notify_all();
+                            std::function<void()> onIdleCb;
+                            {
+                                std::lock_guard lock(s->mMutex);
+                                std::size_t rem = s->active.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                                if (rem == 0) {
+                                    onIdleCb = std::move(s->mOnIdle);
+                                    s->mIdleCv.notify_all();
+                                }
+                            }
+                            if (onIdleCb) {
+                                try {
+                                    onIdleCb();
+                                } catch (...) {
+                                }
+                            }
                         }
                     }
                     void await_resume() const noexcept {}
                 };
-                return DestroyAwaiter{mScope};
+                return DestroyAwaiter{};
             }
             void return_void() const noexcept {}
             void unhandled_exception() const noexcept {}
         };
 
-        std::coroutine_handle<promise_type> mHandle;
+        std::coroutine_handle<promise_type> mHandle{};
     };
 
+    std::atomic<std::size_t> active{0};
+    mutable std::mutex mMutex;
+    mutable std::condition_variable mIdleCv;
+    SpawnedTask::promise_type* mHead = nullptr;
+    SpawnedTask::promise_type* mTail = nullptr;
+    std::function<void()> mOnIdle;
+
+    TrackedScope() = default;
+    TrackedScope(const TrackedScope&) = delete;
+    TrackedScope& operator=(const TrackedScope&) = delete;
+
+    ~TrackedScope() noexcept {
+        destroyOrphans();
+    }
+
+    void linkLocked(SpawnedTask::promise_type* p) noexcept {
+        p->mPrev = mTail;
+        p->mNext = nullptr;
+        if (mTail) mTail->mNext = p;
+        else mHead = p;
+        mTail = p;
+    }
+
+    void unlinkLocked(SpawnedTask::promise_type* p) noexcept {
+        if (p->mPrev) p->mPrev->mNext = p->mNext;
+        else if (mHead == p) mHead = p->mNext;
+        if (p->mNext) p->mNext->mPrev = p->mPrev;
+        else if (mTail == p) mTail = p->mPrev;
+        p->mPrev = nullptr;
+        p->mNext = nullptr;
+    }
+
+    static SpawnedTask runTask(Task<void> t) {
+        try {
+            co_await std::move(t);
+        } catch (...) {
+        }
+    }
+
     void spawn(Task<void> task) {
-        active.fetch_add(1, std::memory_order_acq_rel);
-        auto runner = [](Task<void> t) -> SpawnedTask {
-            try {
-                co_await std::move(t);
-            } catch (...) {
-            }
-        }(std::move(task));
-        runner.mHandle.promise().mScope = this;
+        // Allocate coroutine frame BEFORE incrementing active so bad_alloc never leaks active count
+        SpawnedTask runner = runTask(std::move(task));
+        {
+            std::lock_guard lock(mMutex);
+            auto& p = runner.mHandle.promise();
+            p.mScope = this;
+            linkLocked(&p);
+            active.fetch_add(1, std::memory_order_acq_rel);
+        }
         runner.mHandle.resume();
     }
 
     void waitIdle() const noexcept {
-        std::size_t cur = active.load(std::memory_order_acquire);
-        while (cur > 0) {
-            active.wait(cur, std::memory_order_acquire);
-            cur = active.load(std::memory_order_acquire);
+        std::unique_lock lock(mMutex);
+        mIdleCv.wait(lock, [this] { return active.load(std::memory_order_acquire) == 0; });
+    }
+
+    bool waitIdleFor(std::chrono::milliseconds timeout) const noexcept {
+        std::unique_lock lock(mMutex);
+        return mIdleCv.wait_for(lock, timeout, [this] {
+            return active.load(std::memory_order_acquire) == 0;
+        });
+    }
+
+    void notifyWhenIdle(std::function<void()> cb) {
+        std::function<void()> fireNow;
+        {
+            std::lock_guard lock(mMutex);
+            if (active.load(std::memory_order_acquire) == 0) {
+                fireNow = std::move(cb);
+            } else {
+                mOnIdle = std::move(cb);
+            }
+        }
+        if (fireNow) fireNow();
+    }
+
+    // Only call when the owning event loop is no longer running (e.g. destructor fallback)
+    void destroyOrphans() noexcept {
+        while (true) {
+            std::coroutine_handle<SpawnedTask::promise_type> h{};
+            {
+                std::lock_guard lock(mMutex);
+                if (!mHead) break;
+                auto* p = mHead;
+                unlinkLocked(p);
+                p->mScope = nullptr;
+                active.fetch_sub(1, std::memory_order_acq_rel);
+                h = std::coroutine_handle<SpawnedTask::promise_type>::from_promise(*p);
+            }
+            if (h) h.destroy();
         }
     }
 };

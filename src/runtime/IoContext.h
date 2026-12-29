@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <coroutine>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -91,6 +93,8 @@ class IoContext {
     static constexpr ULONG_PTR kKeyStop = 1;
     static constexpr ULONG_PTR kKeyWakeTimer = 2;
     static constexpr ULONG_PTR kKeyResumeCoro = 3;
+    static constexpr ULONG_PTR kKeyRunCallbacks = 4;
+    static constexpr ULONG_PTR kKeyGracefulStop = 5;
 #else
     struct FdWatch {
         std::coroutine_handle<> readWaiter{};
@@ -98,6 +102,13 @@ class IoContext {
         uint32_t readGen = 0;
         uint32_t writeGen = 0;
         bool registered = false;
+    };
+
+    struct PendingUringSqe {
+        uint8_t opcode = 0;
+        int fd = -1;
+        uint32_t events = 0;
+        uint64_t userData = 0;
     };
 
     int mEpollFd = -1;
@@ -123,6 +134,7 @@ class IoContext {
         void* cqesPtr = nullptr;
         bool wakeArmed = false;
         std::mutex sqMutex;
+        std::deque<PendingUringSqe> pendingSqes;
     };
     UringRing mUring;
 
@@ -133,23 +145,35 @@ class IoContext {
 
     bool initIoUring() noexcept;
     void destroyIoUring() noexcept;
-    void uringQueuePollAdd(int fd, uint32_t events, uint64_t userData) noexcept;
-    void uringQueuePollRemove(uint64_t targetUserData) noexcept;
+    bool uringPushSqeLocked(const PendingUringSqe& req) noexcept;
+    void uringDrainPendingLocked() noexcept;
+    void uringQueuePollAdd(int fd, uint32_t events, uint64_t userData);
+    void uringQueuePollRemove(uint64_t targetUserData);
     void runIoUring();
     void wakeLoop() noexcept;
     void ensureRegisteredLocked(int fd, FdWatch& w) noexcept;
     FdWatch& getWatchLocked(int fd);
 #endif
 
+    std::mutex mCallbackMutex;
+    std::vector<std::function<void()>> mCallbacks;
     std::mutex mTimerMutex;
+    std::condition_variable mTimerDoneCv;
+    IoTimerNode* mFiringTimer = nullptr;
     std::vector<IoTimerNode*> mFastHeap;
     std::priority_queue<
         std::shared_ptr<TimerHandle::State>,
         std::vector<std::shared_ptr<TimerHandle::State>>,
         TimerPred>
         mTimers;
+    std::atomic<bool> mRunning{false};
     std::atomic<bool> mStopRequested{false};
+    std::atomic<bool> mGracefulStopRequested{false};
+    std::function<void()> mGracefulStopHandler;
 
+    static_assert(std::atomic<bool>::is_always_lock_free, "atomic<bool> must be lock-free for signal safety");
+
+    void drainCallbacks();
     void fastHeapSiftUpLocked(std::size_t idx) noexcept;
     void fastHeapSiftDownLocked(std::size_t idx) noexcept;
     void fastHeapRemoveLocked(std::size_t idx) noexcept;
@@ -175,12 +199,19 @@ public:
 #endif
 
     void post(std::coroutine_handle<> h) noexcept;
+    void postCallback(std::function<void()> cb);
     TimerHandle addTimer(std::chrono::milliseconds delay, std::function<void()> cb);
     void armIoTimer(IoTimerNode& node, std::chrono::milliseconds delay, void (*cb)(void*) noexcept, void* user);
     void cancelIoTimer(IoTimerNode& node) noexcept;
 
+    void setGracefulStopHandler(std::function<void()> cb) { mGracefulStopHandler = std::move(cb); }
+    // Async-signal-safe on POSIX (lock-free atomic + eventfd write)
+    void requestGracefulStop() noexcept;
+
     void run();
     void stop() noexcept;
+    bool isRunning() const noexcept { return mRunning.load(std::memory_order_acquire); }
+    bool isOnIoThread() const noexcept;
     bool isStopping() const noexcept { return mStopRequested.load(std::memory_order_acquire); }
 
 private:

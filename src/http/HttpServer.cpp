@@ -38,12 +38,71 @@ int HttpServer::start() {
     return 0;
 }
 
+void HttpServer::registerActiveConn(ActiveConnNode& node) noexcept {
+    node.prev = nullptr;
+    node.next = mActiveConnsHead;
+    if (mActiveConnsHead) mActiveConnsHead->prev = &node;
+    mActiveConnsHead = &node;
+    mActiveConnCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void HttpServer::unregisterActiveConn(ActiveConnNode& node) noexcept {
+    if (node.prev) node.prev->next = node.next;
+    else if (mActiveConnsHead == &node) mActiveConnsHead = node.next;
+    if (node.next) node.next->prev = node.prev;
+    node.prev = nullptr;
+    node.next = nullptr;
+    mActiveConnCount.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void HttpServer::stopOnIoThread() noexcept {
+    mListener.cancelIo();
+    mListener.close();
+    for (ActiveConnNode* cur = mActiveConnsHead; cur != nullptr; ) {
+        ActiveConnNode* next = cur->next;
+        if (cur->sock) cur->sock->cancelIo();
+        cur = next;
+    }
+}
+
 void HttpServer::stop() {
     bool wasRunning = mRunning.exchange(false, std::memory_order_acq_rel);
-    if (wasRunning) {
-        mListener.cancelIo();
-        mListener.close();
+    if (!wasRunning) return;
+
+    if (mIo.isOnIoThread()) {
+        stopOnIoThread();
+        return;
     }
+
+    if (mIo.isRunning()) {
+        // Dispatch socket cancel/close onto the I/O thread so TcpSocket state is never mutated cross-thread
+        // (eliminates TSan data race on mListener) and drain all active connection coroutines (0 LSan leaks).
+        mIo.postCallback([this] { stopOnIoThread(); });
+        while (mIo.isRunning() && !mConnScope.waitIdleFor(std::chrono::milliseconds(20))) {
+        }
+    }
+
+    if (!mIo.isRunning()) {
+        // Event loop already stopped: safe to close listener directly on caller thread
+        stopOnIoThread();
+    }
+}
+
+void HttpServer::stopAsync(std::function<void()> onDrained) {
+    bool wasRunning = mRunning.exchange(false, std::memory_order_acq_rel);
+    if (!wasRunning) {
+        mConnScope.notifyWhenIdle(std::move(onDrained));
+        return;
+    }
+    if (mIo.isOnIoThread() || !mIo.isRunning()) {
+        stopOnIoThread();
+        mConnScope.notifyWhenIdle(std::move(onDrained));
+        return;
+    }
+    mIo.postCallback([this, cb = std::move(onDrained)]() mutable {
+        stopOnIoThread();
+        mConnScope.notifyWhenIdle(std::move(cb));
+    });
 }
 
 std::string_view HttpServer::cachedDateHeaderView() {
@@ -67,7 +126,7 @@ coro::Task<void> HttpServer::acceptLoop() {
             continue;
         }
         if (mOpts.maxConnections > 0 &&
-            mConnScope.active.load(std::memory_order_relaxed) >= mOpts.maxConnections) {
+            mActiveConnCount.load(std::memory_order_relaxed) >= mOpts.maxConnections) {
             client.close();
             continue;
         }
@@ -404,6 +463,22 @@ bool isCompressibleContentType(const Response& resp) noexcept {
 } // namespace
 
 coro::Task<void> HttpServer::handleConnection(runtime::TcpSocket sock) {
+    struct ConnRegGuard {
+        HttpServer* server;
+        ActiveConnNode node{};
+        ConnRegGuard(HttpServer* s, runtime::TcpSocket* sk) noexcept : server(s) {
+            node.sock = sk;
+            server->registerActiveConn(node);
+        }
+        ~ConnRegGuard() noexcept {
+            server->unregisterActiveConn(node);
+        }
+    } connReg(this, &sock);
+
+    if (!mRunning.load(std::memory_order_acquire) || mIo.isStopping()) {
+        co_return;
+    }
+
     PooledReadBuf readBuf;
     std::size_t dataLen = 0;
 #ifndef _WIN32

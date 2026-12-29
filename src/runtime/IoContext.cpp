@@ -123,7 +123,19 @@ bool IoContext::attach(HANDLE handle) const noexcept {
 bool IoContext::initIoUring() noexcept {
 #ifdef XALINE_HAS_IO_URING
     struct io_uring_params params{};
-    long rfd = ::syscall(__NR_io_uring_setup, 256u, &params);
+    long rfd = -1;
+#ifdef IORING_SETUP_CQSIZE
+    // Request larger CQ (1024) than SQ (256) so burst POLL_REMOVE completions never overflow CQ (-EBUSY)
+    params.flags = IORING_SETUP_CQSIZE;
+    params.cq_entries = 1024u;
+    rfd = ::syscall(__NR_io_uring_setup, 256u, &params);
+    if (rfd < 0) {
+        std::memset(&params, 0, sizeof(params));
+        rfd = ::syscall(__NR_io_uring_setup, 256u, &params);
+    }
+#else
+    rfd = ::syscall(__NR_io_uring_setup, 256u, &params);
+#endif
     if (rfd < 0) return false;
     if ((params.features & IORING_FEAT_EXT_ARG) == 0) {
         ::close(static_cast<int>(rfd));
@@ -223,32 +235,68 @@ void IoContext::destroyIoUring() noexcept {
         mUring.fd = -1;
     }
     mUring.wakeArmed = false;
+    mUring.pendingSqes.clear();
 #endif
 }
 
-void IoContext::uringQueuePollAdd(int fd, uint32_t events, uint64_t userData) noexcept {
+bool IoContext::uringPushSqeLocked(const PendingUringSqe& req) noexcept {
 #ifdef XALINE_HAS_IO_URING
-    std::lock_guard lock(mUring.sqMutex);
-    if (mUring.fd < 0) return;
+    if (mUring.fd < 0) return false;
     uint32_t tail = *mUring.sqTail;
     uint32_t head = __atomic_load_n(mUring.sqHead, __ATOMIC_ACQUIRE);
     if (tail - head >= mUring.sqEntries) {
-        uint32_t toFlush = tail - head;
-        if (toFlush > 0) {
-            ::syscall(__NR_io_uring_enter, mUring.fd, toFlush, 0u, 0u, nullptr, 0u);
-            head = __atomic_load_n(mUring.sqHead, __ATOMIC_ACQUIRE);
-        }
-        if (tail - head >= mUring.sqEntries) return;
+        return false;
     }
     uint32_t idx = tail & *mUring.sqMask;
     auto* sqe = static_cast<struct io_uring_sqe*>(mUring.sqesPtr) + idx;
     std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_POLL_ADD;
-    sqe->fd = fd;
-    sqe->poll_events = static_cast<uint16_t>(events);
-    sqe->user_data = userData;
+    sqe->opcode = req.opcode;
+    if (req.opcode == IORING_OP_POLL_ADD) {
+        sqe->fd = req.fd;
+        sqe->poll_events = static_cast<uint16_t>(req.events);
+        sqe->user_data = req.userData;
+    } else {
+        sqe->addr = req.userData;
+        sqe->user_data = kUringTagCancel;
+    }
     mUring.sqArray[idx] = idx;
     __atomic_store_n(mUring.sqTail, tail + 1u, __ATOMIC_RELEASE);
+    return true;
+#else
+    (void)req;
+    return false;
+#endif
+}
+
+void IoContext::uringDrainPendingLocked() noexcept {
+#ifdef XALINE_HAS_IO_URING
+    while (!mUring.pendingSqes.empty()) {
+        if (!uringPushSqeLocked(mUring.pendingSqes.front())) break;
+        mUring.pendingSqes.pop_front();
+    }
+#endif
+}
+
+void IoContext::uringQueuePollAdd(int fd, uint32_t events, uint64_t userData) {
+#ifdef XALINE_HAS_IO_URING
+    PendingUringSqe req{};
+    req.opcode = IORING_OP_POLL_ADD;
+    req.fd = fd;
+    req.events = events;
+    req.userData = userData;
+    bool needWake = false;
+    {
+        std::lock_guard lock(mUring.sqMutex);
+        if (mUring.fd < 0) return;
+        // Single-writer SQ submission: only push directly to SQ ring on the I/O thread when overflow queue is empty.
+        // Never invoke io_uring_enter outside runIoUring(), and never silently drop SQEs when the ring is full!
+        if (tCurrentIo == this && mUring.pendingSqes.empty() && uringPushSqeLocked(req)) {
+            return;
+        }
+        mUring.pendingSqes.push_back(req);
+        needWake = (tCurrentIo != this);
+    }
+    if (needWake) wakeLoop();
 #else
     (void)fd;
     (void)events;
@@ -256,28 +304,22 @@ void IoContext::uringQueuePollAdd(int fd, uint32_t events, uint64_t userData) no
 #endif
 }
 
-void IoContext::uringQueuePollRemove(uint64_t targetUserData) noexcept {
+void IoContext::uringQueuePollRemove(uint64_t targetUserData) {
 #ifdef XALINE_HAS_IO_URING
-    std::lock_guard lock(mUring.sqMutex);
-    if (mUring.fd < 0) return;
-    uint32_t tail = *mUring.sqTail;
-    uint32_t head = __atomic_load_n(mUring.sqHead, __ATOMIC_ACQUIRE);
-    if (tail - head >= mUring.sqEntries) {
-        uint32_t toFlush = tail - head;
-        if (toFlush > 0) {
-            ::syscall(__NR_io_uring_enter, mUring.fd, toFlush, 0u, 0u, nullptr, 0u);
-            head = __atomic_load_n(mUring.sqHead, __ATOMIC_ACQUIRE);
+    PendingUringSqe req{};
+    req.opcode = IORING_OP_POLL_REMOVE;
+    req.userData = targetUserData;
+    bool needWake = false;
+    {
+        std::lock_guard lock(mUring.sqMutex);
+        if (mUring.fd < 0) return;
+        if (tCurrentIo == this && mUring.pendingSqes.empty() && uringPushSqeLocked(req)) {
+            return;
         }
-        if (tail - head >= mUring.sqEntries) return;
+        mUring.pendingSqes.push_back(req);
+        needWake = (tCurrentIo != this);
     }
-    uint32_t idx = tail & *mUring.sqMask;
-    auto* sqe = static_cast<struct io_uring_sqe*>(mUring.sqesPtr) + idx;
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_POLL_REMOVE;
-    sqe->addr = targetUserData;
-    sqe->user_data = kUringTagCancel;
-    mUring.sqArray[idx] = idx;
-    __atomic_store_n(mUring.sqTail, tail + 1u, __ATOMIC_RELEASE);
+    if (needWake) wakeLoop();
 #else
     (void)targetUserData;
 #endif
@@ -470,6 +512,47 @@ void IoContext::post(std::coroutine_handle<> h) noexcept {
 #endif
 }
 
+void IoContext::postCallback(std::function<void()> cb) {
+    if (!cb) return;
+    {
+        std::lock_guard lock(mCallbackMutex);
+        mCallbacks.push_back(std::move(cb));
+    }
+    if (tCurrentIo != this) {
+#ifdef _WIN32
+        if (mIocp) PostQueuedCompletionStatus(mIocp, 0, kKeyRunCallbacks, nullptr);
+#else
+        wakeLoop();
+#endif
+    }
+}
+
+void IoContext::drainCallbacks() {
+    std::vector<std::function<void()>> cbs;
+    {
+        std::lock_guard lock(mCallbackMutex);
+        if (mCallbacks.empty()) return;
+        cbs.swap(mCallbacks);
+    }
+    for (auto& cb : cbs) {
+        if (cb) cb();
+    }
+}
+
+bool IoContext::isOnIoThread() const noexcept {
+    return tCurrentIo == this;
+}
+
+void IoContext::requestGracefulStop() noexcept {
+    if (!mGracefulStopRequested.exchange(true, std::memory_order_acq_rel)) {
+#ifdef _WIN32
+        if (mIocp) PostQueuedCompletionStatus(mIocp, 0, kKeyGracefulStop, nullptr);
+#else
+        wakeLoop();
+#endif
+    }
+}
+
 void IoContext::fastHeapSiftUpLocked(std::size_t idx) noexcept {
     IoTimerNode* node = mFastHeap[idx];
     while (idx > 0) {
@@ -555,9 +638,14 @@ void IoContext::armIoTimer(
 }
 
 void IoContext::cancelIoTimer(IoTimerNode& node) noexcept {
-    std::lock_guard lock(mTimerMutex);
+    std::unique_lock lock(mTimerMutex);
     if (node.heapIndex != IoTimerNode::kNotInHeap) {
         fastHeapRemoveLocked(node.heapIndex);
+        return;
+    }
+    // Wait for an in-flight callback of this node on the I/O thread when cancelled cross-thread
+    if (mFiringTimer == &node && tCurrentIo != this) {
+        mTimerDoneCv.wait(lock, [this, &node] { return mFiringTimer != &node; });
     }
 }
 
@@ -629,12 +717,15 @@ uint32_t IoContext::processTimersAndNextTimeoutMs() {
         auto cb = top->callback;
         void* user = top->user;
         fastHeapRemoveLocked(0);
+        mFiringTimer = top;
         anyFired = true;
         if (cb) {
             lock.unlock();
             cb(user);
             lock.lock();
         }
+        mFiringTimer = nullptr;
+        mTimerDoneCv.notify_all();
     }
 
     // 2. Collect expired legacy timers
@@ -696,7 +787,16 @@ void IoContext::runIoUring() {
     readyCoros.reserve(64);
 
     while (!mStopRequested.load(std::memory_order_acquire)) {
-        // 1. Drain posted coroutine resumes
+        if (mGracefulStopRequested.exchange(false, std::memory_order_acq_rel)) {
+            if (mGracefulStopHandler) mGracefulStopHandler();
+            else stop();
+            if (mStopRequested.load(std::memory_order_acquire)) break;
+        }
+
+        // 1. Drain posted callbacks and coroutine resumes
+        drainCallbacks();
+        if (mStopRequested.load(std::memory_order_acquire)) break;
+
         batch.clear();
         {
             std::lock_guard lock(mPostMutex);
@@ -716,7 +816,10 @@ void IoContext::runIoUring() {
             std::lock_guard lock(mPostMutex);
             hasMorePosted = !mPosted.empty();
         }
-        uint32_t timeoutMs = hasMorePosted ? 0u : timerTimeoutMs;
+        if (!hasMorePosted) {
+            std::lock_guard lock(mCallbackMutex);
+            hasMorePosted = !mCallbacks.empty();
+        }
 
         // 3. Ensure eventfd wake poll is armed
         if (!mUring.wakeArmed) {
@@ -724,14 +827,19 @@ void IoContext::runIoUring() {
             uringQueuePollAdd(mWakeFd, POLLIN, kUringTagWake);
         }
 
-        // 4. Batch-submit all queued SQEs (exact sqTail - sqHead) and wait for CQEs in ONE syscall
+        // 4. Drain userspace overflow SQEs into SQ ring, batch-submit and wait for CQEs in ONE syscall
         uint32_t toSubmit = 0;
+        bool hasPendingOverflow = false;
         {
             std::lock_guard lock(mUring.sqMutex);
+            uringDrainPendingLocked();
             uint32_t tail = *mUring.sqTail;
             uint32_t head = __atomic_load_n(mUring.sqHead, __ATOMIC_ACQUIRE);
             toSubmit = tail - head;
+            hasPendingOverflow = !mUring.pendingSqes.empty();
         }
+
+        uint32_t timeoutMs = (hasMorePosted || hasPendingOverflow) ? 0u : timerTimeoutMs;
 
         long enterRc = 0;
         if (timeoutMs == 0u) {
@@ -758,7 +866,8 @@ void IoContext::runIoUring() {
 
         if (enterRc < 0) {
             int err = errno;
-            if (err != EINTR && err != ETIME && err != EAGAIN) {
+            // EBUSY indicates CQ overflow pressure; always reap CQEs below instead of exiting the event loop!
+            if (err != EINTR && err != ETIME && err != EAGAIN && err != EBUSY) {
                 break;
             }
         }
@@ -820,16 +929,41 @@ void IoContext::runIoUring() {
 #endif
 
 void IoContext::run() {
-    CurrentIoGuard guard(this);
+    struct RunStateGuard {
+        IoContext* self;
+        CurrentIoGuard current;
+        explicit RunStateGuard(IoContext* s) noexcept : self(s), current(s) {
+            self->mRunning.store(true, std::memory_order_release);
+        }
+        ~RunStateGuard() noexcept {
+            self->mRunning.store(false, std::memory_order_release);
+        }
+    } runGuard(this);
 #ifdef _WIN32
     if (!mIocp) return;
 
     std::array<OVERLAPPED_ENTRY, 64> entries{};
 
     while (!mStopRequested.load(std::memory_order_acquire)) {
+        if (mGracefulStopRequested.exchange(false, std::memory_order_acq_rel)) {
+            if (mGracefulStopHandler) mGracefulStopHandler();
+            else stop();
+            if (mStopRequested.load(std::memory_order_acquire)) break;
+        }
+        drainCallbacks();
+        if (mStopRequested.load(std::memory_order_acquire)) break;
+
         uint32_t nextMs = processTimersAndNextTimeoutMs();
         if (mStopRequested.load(std::memory_order_acquire)) break;
-        DWORD timeoutMs = (nextMs == kInfiniteTimeout) ? INFINITE : static_cast<DWORD>(nextMs);
+
+        bool hasMoreCallbacks = false;
+        {
+            std::lock_guard lock(mCallbackMutex);
+            hasMoreCallbacks = !mCallbacks.empty();
+        }
+        DWORD timeoutMs = hasMoreCallbacks
+            ? 0u
+            : ((nextMs == kInfiniteTimeout) ? INFINITE : static_cast<DWORD>(nextMs));
 
         ULONG count = 0;
         BOOL ok = GetQueuedCompletionStatusEx(
@@ -841,6 +975,17 @@ void IoContext::run() {
                 const OVERLAPPED_ENTRY& e = entries[i];
                 if (e.lpCompletionKey == kKeyStop) {
                     mStopRequested.store(true, std::memory_order_release);
+                    continue;
+                }
+                if (e.lpCompletionKey == kKeyGracefulStop) {
+                    if (mGracefulStopRequested.exchange(false, std::memory_order_acq_rel)) {
+                        if (mGracefulStopHandler) mGracefulStopHandler();
+                        else stop();
+                    }
+                    continue;
+                }
+                if (e.lpCompletionKey == kKeyRunCallbacks) {
+                    drainCallbacks();
                     continue;
                 }
                 if (e.lpCompletionKey == kKeyWakeTimer) {
@@ -861,6 +1006,11 @@ void IoContext::run() {
                     if (cont) cont.resume();
                 }
             }
+        } else {
+            DWORD err = GetLastError();
+            if (err != WAIT_TIMEOUT) {
+                break;
+            }
         }
     }
 #else
@@ -876,7 +1026,16 @@ void IoContext::run() {
     batch.reserve(64);
 
     while (!mStopRequested.load(std::memory_order_acquire)) {
-        // 1. Drain posted coroutine resumes
+        if (mGracefulStopRequested.exchange(false, std::memory_order_acq_rel)) {
+            if (mGracefulStopHandler) mGracefulStopHandler();
+            else stop();
+            if (mStopRequested.load(std::memory_order_acquire)) break;
+        }
+
+        // 1. Drain posted callbacks and coroutine resumes
+        drainCallbacks();
+        if (mStopRequested.load(std::memory_order_acquire)) break;
+
         batch.clear();
         {
             std::lock_guard lock(mPostMutex);
@@ -895,6 +1054,10 @@ void IoContext::run() {
         {
             std::lock_guard lock(mPostMutex);
             hasMorePosted = !mPosted.empty();
+        }
+        if (!hasMorePosted) {
+            std::lock_guard lock(mCallbackMutex);
+            hasMorePosted = !mCallbacks.empty();
         }
         int timeoutMs = hasMorePosted
             ? 0
