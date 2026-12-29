@@ -6,7 +6,7 @@
 FROM alpine:3.21 AS builder
 
 ARG YYJSON_VERSION=0.12.0
-ARG YYJSON_COMMIT=7871d321ff4cd8068c1f777c97975dc2fb640ab3
+ARG YYJSON_COMMIT=8b4a38dc994a110abaec8a400615567bd996105f
 
 RUN apk add --no-cache \
         build-base \

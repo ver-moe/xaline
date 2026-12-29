@@ -60,7 +60,7 @@ wsl bash -lc "cd /mnt/d/documents/code/C-C++cmake/xaline && cmake --preset linux
    - **Privacy**: Private `@qq.com` email does NOT leak plaintext QQ number in avatar URLs by default (`XALINE_QQ_AVATAR_FROM_MAIL=false`); raw 2FA secrets never returned in user JSON (`"2fa": true` for self only); `verify:<token>:<exp>` sanitized to `"verify"` (admin) / `"guest"` (public); `orig` restricted to admin or comment author; `Cache-Control: no-store` on sensitive endpoints; SMTP TLS verifies peer cert + hostname.
    - `listCommentsForAdmin` (`owner=mine`) matches `CAST(user_id AS TEXT) = ?` OR unlinked/orphaned approved case-insensitive email; `wl_Users.email` lookups & uniqueness checks are case-insensitive (`LOWER("email") = LOWER(?)`).
 6. **CI/Packaging pitfalls already solved**:
-   - `ubuntu-24.04` / `ubuntu-24.04-arm` lack `libyyjson-dev` in apt -> CI builds `yyjson 0.12.0` statically (`-DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON`) pinned to verified commit `7871d321ff4cd8068c1f777c97975dc2fb640ab3`.
+   - `ubuntu-24.04` / `ubuntu-24.04-arm` lack `libyyjson-dev` in apt -> CI builds `yyjson 0.12.0` statically (`-DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON`) pinned to verified commit `8b4a38dc994a110abaec8a400615567bd996105f`.
    - `packaging/ubuntu/build_ubuntu.sh` resolves shared runtime libs (`libmimalloc.so.*`, `libyyjson.so.*`) via `ldd` and bundles them under `/usr/lib/xaline` (`.deb`) and `lib/` (`.tar.gz`) matching `INSTALL_RPATH "$ORIGIN/../lib/xaline:$ORIGIN/lib"`.
    - `windows-latest` uses Visual Studio's bundled `ninja.exe` (via `$env:VSINSTALLDIR`) and bundled git-less `vcpkg`, which **requires** `"builtin-baseline"` in `packaging/windows/vcpkg.json`.
 
