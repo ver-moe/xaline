@@ -30,72 +30,129 @@ const std::unordered_map<std::string_view, std::string_view>& getEmojiMap() {
     return kEmoji;
 }
 
-void appendHtmlEscaped(std::string& out, std::string_view s) {
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if (static_cast<unsigned char>(s[i]) == 0xEE && i + 2 < s.size() &&
-            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
-            static_cast<unsigned char>(s[i + 2]) == 0x82) {
-            out.push_back('~');
-            i += 2;
-            continue;
+// Escape-encoded internal protection prefix (U+E000) used ONLY when single '~' tokens need
+// protection from md4c's GFM strikethrough pass. Any literal U+E000 in user input is escaped as
+// "\xEE\x80\x80E" so arbitrary UTF-8/PUA user input can NEVER spoof <sub>, corrupt to '~', or trigger O(N^2)!
+constexpr std::string_view kProtEsc = "\xEE\x80\x80"; // Followed by 'E' (literal U+E000), 'S' (<sub>), 'C' (</sub>), 'T' ('~')
+
+bool isProtPrefixAt(std::string_view s, std::size_t i) noexcept {
+    return i + 3 < s.size() &&
+           static_cast<unsigned char>(s[i]) == 0xEE &&
+           static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+           static_cast<unsigned char>(s[i + 2]) == 0x80;
+}
+
+std::string decodeProtectedPlain(std::string_view s, bool hasProtections) {
+    if (!hasProtections) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ) {
+        if (isProtPrefixAt(s, i)) {
+            char tag = s[i + 3];
+            if (tag == 'E') { out.append(kProtEsc); i += 4; continue; }
+            if (tag == 'T') { out.push_back('~'); i += 4; continue; }
+            if (tag == 'S' || tag == 'C') { out.push_back('~'); i += 4; continue; }
         }
-        switch (s[i]) {
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+void appendHtmlEscaped(std::string& out, std::string_view s, bool hasProtections = false) {
+    for (std::size_t i = 0; i < s.size(); ) {
+        if (hasProtections && isProtPrefixAt(s, i)) {
+            char tag = s[i + 3];
+            if (tag == 'E') { out.append(kProtEsc); i += 4; continue; }
+            if (tag == 'T') { out.push_back('~'); i += 4; continue; }
+            if (tag == 'S' || tag == 'C') { out.push_back('~'); i += 4; continue; }
+        }
+        char c = s[i++];
+        switch (c) {
         case '&': out += "&amp;"; break;
         case '<': out += "&lt;"; break;
         case '>': out += "&gt;"; break;
         case '"': out += "&quot;"; break;
         case '\'': out += "&#39;"; break;
-        default: out.push_back(s[i]); break;
+        default: out.push_back(c); break;
         }
     }
 }
 
-void appendAttrSafe(std::string& out, const MD_ATTRIBUTE& attr) {
+void appendAttrSafe(std::string& out, const MD_ATTRIBUTE& attr, bool hasProtections = false) {
     if (!attr.text || attr.size == 0) return;
-    appendHtmlEscaped(out, std::string_view(attr.text, attr.size));
+    appendHtmlEscaped(out, std::string_view(attr.text, attr.size), hasProtections);
 }
 
-constexpr std::string_view kSubOpen = "\xEE\x80\x80";      // U+E000
-constexpr std::string_view kSubClose = "\xEE\x80\x81";     // U+E001
-constexpr std::string_view kLiteralTilde = "\xEE\x80\x82"; // U+E002
-
-// Preserve single ~sub~ before md4c parses ~ as GFM strikethrough, while leaving ~~del~~,
-// fenced code blocks (``` / ~~~), inline code, and URLs (http(s)://.../~a/~b) untouched.
+// Preserve single ~sub~ and URL '~' before md4c parses '~' as GFM strikethrough, while leaving
+// ~~del~~, fenced code blocks (``` / ~~~), inline code, and arbitrary user UTF-8/PUA bytes lossless.
+// Returns non-empty string ONLY when at least one protection token was actually emitted.
 std::string protectSubscriptTokens(std::string_view md) {
     if (md.find('~') == std::string_view::npos) return {};
     std::string out;
     out.reserve(md.size() + 16);
     const std::size_t n = md.size();
+    bool usedProtection = false;
     bool inInlineCode = false;
     std::size_t codeTickLen = 0;
-    bool inTildeFence = false;
-    std::size_t tildeFenceLen = 0;
+    bool inFence = false;
+    char fenceChar = 0;
+    std::size_t fenceLen = 0;
     bool atLineStart = true;
+
+    auto appendEscapingUserPrefix = [&](std::string_view chunk) {
+        std::size_t p = 0;
+        while (p < chunk.size()) {
+            auto hit = chunk.find(kProtEsc, p);
+            if (hit == std::string_view::npos) {
+                out.append(chunk.substr(p));
+                break;
+            }
+            out.append(chunk.substr(p, hit - p));
+            out.append(kProtEsc);
+            out.push_back('E');
+            p = hit + kProtEsc.size();
+        }
+    };
 
     for (std::size_t i = 0; i < n; ) {
         if (atLineStart && !inInlineCode) {
             std::size_t sp = i;
             while (sp < n && sp - i < 3 && md[sp] == ' ') ++sp;
-            if (sp + 2 < n && md[sp] == '~' && md[sp + 1] == '~' && md[sp + 2] == '~') {
+            if (sp + 2 < n &&
+                ((md[sp] == '~' && md[sp + 1] == '~' && md[sp + 2] == '~') ||
+                 (md[sp] == '`' && md[sp + 1] == '`' && md[sp + 2] == '`'))) {
+                char ch = md[sp];
                 std::size_t j = sp;
-                while (j < n && md[j] == '~') ++j;
+                while (j < n && md[j] == ch) ++j;
                 std::size_t len = j - sp;
-                if (!inTildeFence) {
-                    inTildeFence = true;
-                    tildeFenceLen = len;
-                } else if (len >= tildeFenceLen) {
-                    inTildeFence = false;
-                    tildeFenceLen = 0;
+                if (!inFence) {
+                    inFence = true;
+                    fenceChar = ch;
+                    fenceLen = len;
+                } else if (ch == fenceChar && len >= fenceLen) {
+                    inFence = false;
+                    fenceChar = 0;
+                    fenceLen = 0;
                 }
                 std::size_t eol = md.find('\n', j);
                 std::size_t endLine = (eol == std::string_view::npos) ? n : (eol + 1);
-                out.append(md.substr(i, endLine - i));
+                appendEscapingUserPrefix(md.substr(i, endLine - i));
                 i = endLine;
                 atLineStart = true;
                 continue;
             }
         }
-        if (inTildeFence) {
+        if (inFence) {
+            if (i + 2 < n &&
+                static_cast<unsigned char>(md[i]) == 0xEE &&
+                static_cast<unsigned char>(md[i + 1]) == 0x80 &&
+                static_cast<unsigned char>(md[i + 2]) == 0x80) {
+                out.append(kProtEsc);
+                out.push_back('E');
+                i += 3;
+                atLineStart = false;
+                continue;
+            }
             char c = md[i++];
             out.push_back(c);
             atLineStart = (c == '\n');
@@ -122,9 +179,21 @@ std::string protectSubscriptTokens(std::string_view md) {
             std::size_t j = i;
             while (j < n && !std::isspace(static_cast<unsigned char>(md[j])) &&
                    md[j] != ')' && md[j] != '>' && md[j] != '"' && md[j] != '\'') {
-                if (md[j] == '~') out.append(kLiteralTilde);
-                else out.push_back(md[j]);
-                ++j;
+                if (md[j] == '~') {
+                    out.append(kProtEsc);
+                    out.push_back('T');
+                    usedProtection = true;
+                    ++j;
+                } else if (j + 2 < n &&
+                           static_cast<unsigned char>(md[j]) == 0xEE &&
+                           static_cast<unsigned char>(md[j + 1]) == 0x80 &&
+                           static_cast<unsigned char>(md[j + 2]) == 0x80) {
+                    out.append(kProtEsc);
+                    out.push_back('E');
+                    j += 3;
+                } else {
+                    out.push_back(md[j++]);
+                }
             }
             i = j;
             atLineStart = false;
@@ -146,63 +215,104 @@ std::string protectSubscriptTokens(std::string_view md) {
                     ++end;
                 }
                 if (end < n && md[end] == '~' && (end + 1 >= n || md[end + 1] != '~') && end > i + 1) {
-                    out.append(kSubOpen);
-                    out.append(md.substr(i + 1, end - (i + 1)));
-                    out.append(kSubClose);
+                    out.append(kProtEsc);
+                    out.push_back('S');
+                    appendEscapingUserPrefix(md.substr(i + 1, end - (i + 1)));
+                    out.append(kProtEsc);
+                    out.push_back('C');
+                    usedProtection = true;
                     i = end + 1;
                     atLineStart = false;
                     continue;
                 }
             }
         }
+        if (i + 2 < n &&
+            static_cast<unsigned char>(md[i]) == 0xEE &&
+            static_cast<unsigned char>(md[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(md[i + 2]) == 0x80) {
+            out.append(kProtEsc);
+            out.push_back('E');
+            i += 3;
+            atLineStart = false;
+            continue;
+        }
         char c = md[i++];
         out.push_back(c);
         atLineStart = (c == '\n');
     }
+    if (!usedProtection) return {};
     return out;
 }
 
-// Render inline Waline extensions (!!spoiler!!, ~sub~, ^sup^, :emoji:) on plain text nodes
-void appendTextWithInlineExtensions(std::string& out, std::string_view text, const MarkdownOptions& opts) {
+// Render inline Waline extensions (!!spoiler!!, ~sub~, ^sup^, :emoji:) on plain text nodes in strict O(N) time
+void appendTextWithInlineExtensions(
+    std::string& out,
+    std::string_view text,
+    const MarkdownOptions& opts,
+    bool hasProtections,
+    int& subDepth
+) {
     const std::size_t n = text.size();
     std::size_t i = 0;
+    bool spoilerExhausted = false;
 
     while (i < n) {
-        // Protected subscript marker from pre-pass
-        if (opts.enableSub && text.substr(i).starts_with(kSubOpen)) {
-            auto end = text.find(kSubClose, i + kSubOpen.size());
-            if (end != std::string_view::npos) {
+        // O(1) decoding of escape-protected tokens from pre-pass (zero lookahead / zero O(N^2)!)
+        if (hasProtections && isProtPrefixAt(text, i)) {
+            char tag = text[i + 3];
+            if (tag == 'E') {
+                out.append(kProtEsc);
+                i += 4;
+                continue;
+            }
+            if (tag == 'T') {
+                out.push_back('~');
+                i += 4;
+                continue;
+            }
+            if (tag == 'S' && opts.enableSub) {
                 out += "<sub>";
-                appendHtmlEscaped(out, text.substr(i + kSubOpen.size(), end - (i + kSubOpen.size())));
-                out += "</sub>";
-                i = end + kSubClose.size();
+                ++subDepth;
+                i += 4;
+                continue;
+            }
+            if (tag == 'C' && opts.enableSub) {
+                if (subDepth > 0) {
+                    out += "</sub>";
+                    --subDepth;
+                }
+                i += 4;
                 continue;
             }
         }
-        // !!spoiler!!
-        if (opts.enableSpoiler && i + 4 < n && text[i] == '!' && text[i + 1] == '!') {
+
+        // !!spoiler!! (strictly O(N): once no closing "!!" exists in remainder, never scan again)
+        if (opts.enableSpoiler && !spoilerExhausted && i + 4 < n && text[i] == '!' && text[i + 1] == '!') {
             auto end = text.find("!!", i + 2);
-            if (end != std::string_view::npos && end > i + 2) {
+            if (end == std::string_view::npos) {
+                spoilerExhausted = true;
+            } else if (end > i + 2) {
                 out += "<span class=\"wl-spoiler\" tabindex=\"0\">";
-                appendHtmlEscaped(out, text.substr(i + 2, end - (i + 2)));
+                appendHtmlEscaped(out, text.substr(i + 2, end - (i + 2)), hasProtections);
                 out += "</span>";
                 i = end + 2;
                 continue;
             }
         }
 
-        // ^sup^
+        // ^sup^ (strictly O(N): scan stops at first whitespace/newline or '^')
         if (opts.enableSup && text[i] == '^' && i + 2 < n && !std::isspace(static_cast<unsigned char>(text[i + 1]))) {
-            auto end = text.find('^', i + 1);
-            if (end != std::string_view::npos && end > i + 1) {
-                std::string_view inner = text.substr(i + 1, end - (i + 1));
-                if (inner.find(' ') == std::string_view::npos && inner.find('\n') == std::string_view::npos) {
-                    out += "<sup>";
-                    appendHtmlEscaped(out, inner);
-                    out += "</sup>";
-                    i = end + 1;
-                    continue;
-                }
+            std::size_t end = i + 1;
+            while (end < n && text[end] != '^' && !std::isspace(static_cast<unsigned char>(text[end]))) {
+                ++end;
+            }
+            if (end < n && text[end] == '^' && end > i + 1) {
+                out += "<sup>";
+                appendHtmlEscaped(out, text.substr(i + 1, end - (i + 1)), hasProtections);
+                out += "</sup>";
+                i = end + 1;
+                continue;
             }
         }
 
@@ -213,25 +323,25 @@ void appendTextWithInlineExtensions(std::string& out, std::string_view text, con
                    text[j] != ')' && text[j] != '>' && text[j] != '"' && text[j] != '\'') {
                 ++j;
             }
-            appendHtmlEscaped(out, text.substr(i, j - i));
+            appendHtmlEscaped(out, text.substr(i, j - i), hasProtections);
             i = j;
             continue;
         }
 
-        // ~sub~ (single tilde; ~~del~~ is already parsed by md4c as MD_SPAN_DEL)
+        // ~sub~ (strictly O(N): scan stops at first whitespace/newline or '~')
         if (opts.enableSub && text[i] == '~' && (i == 0 || text[i - 1] != '/') &&
             (i + 1 < n && text[i + 1] != '~') &&
             !std::isspace(static_cast<unsigned char>(text[i + 1]))) {
-            auto end = text.find('~', i + 1);
-            if (end != std::string_view::npos && end > i + 1) {
-                std::string_view inner = text.substr(i + 1, end - (i + 1));
-                if (inner.find(' ') == std::string_view::npos && inner.find('\n') == std::string_view::npos) {
-                    out += "<sub>";
-                    appendHtmlEscaped(out, inner);
-                    out += "</sub>";
-                    i = end + 1;
-                    continue;
-                }
+            std::size_t end = i + 1;
+            while (end < n && text[end] != '~' && !std::isspace(static_cast<unsigned char>(text[end]))) {
+                ++end;
+            }
+            if (end < n && text[end] == '~' && end > i + 1) {
+                out += "<sub>";
+                appendHtmlEscaped(out, text.substr(i + 1, end - (i + 1)), hasProtections);
+                out += "</sub>";
+                i = end + 1;
+                continue;
             }
         }
 
@@ -256,13 +366,6 @@ void appendTextWithInlineExtensions(std::string& out, std::string_view text, con
                     continue;
                 }
             }
-        }
-
-        // Restore protected literal '~' from URLs
-        if (text.substr(i).starts_with(kLiteralTilde)) {
-            out.push_back('~');
-            i += kLiteralTilde.size();
-            continue;
         }
 
         // Normal char (HTML escaped)
@@ -391,10 +494,19 @@ bool trySanitizeEmojiImgTag(std::string_view raw, std::string& out) {
 struct RenderState {
     const MarkdownOptions& opts;
     std::string html;
+    bool hasProtections = false;
     int imgDepth = 0;
     int codeDepth = 0;
     int mathDepth = 0;
+    int subDepth = 0;
     std::vector<bool> safeLinkStack;
+
+    void closeStraySub() {
+        while (subDepth > 0) {
+            html += "</sub>";
+            --subDepth;
+        }
+    }
 
     static int onEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         auto* self = static_cast<RenderState*>(userdata);
@@ -481,6 +593,7 @@ struct RenderState {
 
     static int onLeaveBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         auto* self = static_cast<RenderState*>(userdata);
+        self->closeStraySub();
         auto& out = self->html;
         switch (type) {
         case MD_BLOCK_DOC: break;
@@ -531,17 +644,23 @@ struct RenderState {
             break;
         case MD_SPAN_A: {
             auto* d = static_cast<MD_SPAN_A_DETAIL*>(detail);
-            std::string_view href = (d && d->href.text) ? std::string_view(d->href.text, d->href.size) : "";
+            std::string_view rawHref = (d && d->href.text) ? std::string_view(d->href.text, d->href.size) : "";
+            std::string decodedHref;
+            std::string_view href = rawHref;
+            if (self->hasProtections) {
+                decodedHref = decodeProtectedPlain(rawHref, true);
+                href = decodedHref;
+            }
             bool safe = MarkdownRenderer::isSafeUrl(href);
             self->safeLinkStack.push_back(safe);
             if (safe) {
                 auto trimmedHref = util::trimView(href);
                 out += "<a href=\"";
-                appendHtmlEscaped(out, trimmedHref);
+                appendHtmlEscaped(out, trimmedHref, false);
                 out += "\"";
                 if (d && d->title.text && d->title.size > 0) {
                     out += " title=\"";
-                    appendAttrSafe(out, d->title);
+                    appendAttrSafe(out, d->title, self->hasProtections);
                     out += "\"";
                 }
                 if (!trimmedHref.starts_with('#')) {
@@ -556,15 +675,21 @@ struct RenderState {
         case MD_SPAN_IMG: {
             ++self->imgDepth;
             auto* d = static_cast<MD_SPAN_IMG_DETAIL*>(detail);
-            std::string_view src = (d && d->src.text) ? std::string_view(d->src.text, d->src.size) : "";
+            std::string_view rawSrc = (d && d->src.text) ? std::string_view(d->src.text, d->src.size) : "";
+            std::string decodedSrc;
+            std::string_view src = rawSrc;
+            if (self->hasProtections) {
+                decodedSrc = decodeProtectedPlain(rawSrc, true);
+                src = decodedSrc;
+            }
             out += "<img src=\"";
             if (isSafeImageUrl(src)) {
-                appendHtmlEscaped(out, src);
+                appendHtmlEscaped(out, src, false);
             }
             out += "\" loading=\"lazy\"";
             if (d && d->title.text && d->title.size > 0) {
                 out += " title=\"";
-                appendAttrSafe(out, d->title);
+                appendAttrSafe(out, d->title, self->hasProtections);
                 out += "\"";
             }
             out += " alt=\"";
@@ -629,7 +754,7 @@ struct RenderState {
         std::string_view sv(text, size);
         if (self->imgDepth > 0) {
             if (type != MD_TEXT_BR && type != MD_TEXT_SOFTBR) {
-                appendHtmlEscaped(self->html, sv);
+                appendHtmlEscaped(self->html, sv, self->hasProtections);
             }
             return 0;
         }
@@ -642,28 +767,35 @@ struct RenderState {
             break;
         case MD_TEXT_CODE:
         case MD_TEXT_LATEXMATH:
-            appendHtmlEscaped(self->html, sv);
+            appendHtmlEscaped(self->html, sv, self->hasProtections);
             break;
-        case MD_TEXT_HTML:
+        case MD_TEXT_HTML: {
             // Allow only strictly sanitized Waline emoji <img> tags; escape all other raw HTML
+            std::string decodedHtml;
+            std::string_view htmlSv = sv;
+            if (self->hasProtections) {
+                decodedHtml = decodeProtectedPlain(sv, true);
+                htmlSv = decodedHtml;
+            }
             if (self->codeDepth == 0 && self->mathDepth == 0 &&
-                trySanitizeEmojiImgTag(sv, self->html)) {
+                trySanitizeEmojiImgTag(htmlSv, self->html)) {
                 break;
             }
-            appendHtmlEscaped(self->html, sv);
+            appendHtmlEscaped(self->html, htmlSv, false);
             break;
+        }
         case MD_TEXT_ENTITY:
             // Pass safe named/numeric HTML entities through after escaping < >
-            appendHtmlEscaped(self->html, sv);
+            appendHtmlEscaped(self->html, sv, self->hasProtections);
             break;
         case MD_TEXT_NULLCHAR:
             self->html += "\xEF\xBF\xBD"; // U+FFFD
             break;
         default:
             if (self->codeDepth > 0 || self->mathDepth > 0) {
-                appendHtmlEscaped(self->html, sv);
+                appendHtmlEscaped(self->html, sv, self->hasProtections);
             } else {
-                appendTextWithInlineExtensions(self->html, sv, self->opts);
+                appendTextWithInlineExtensions(self->html, sv, self->opts, self->hasProtections, self->subDepth);
             }
             break;
         }
@@ -698,12 +830,16 @@ std::string MarkdownRenderer::renderUncached(std::string_view markdown) const {
 
     std::string preprocessed;
     std::string_view input = markdown;
+    bool hasProtections = false;
     if (mOpts.enableSub) {
         preprocessed = protectSubscriptTokens(markdown);
-        if (!preprocessed.empty()) input = preprocessed;
+        if (!preprocessed.empty()) {
+            input = preprocessed;
+            hasProtections = true;
+        }
     }
 
-    RenderState state{mOpts, {}, 0, 0, 0, {}};
+    RenderState state{mOpts, {}, hasProtections, 0, 0, 0, 0, {}};
     state.html.reserve(input.size() + 64);
 
     MD_PARSER parser{};

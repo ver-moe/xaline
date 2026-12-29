@@ -74,9 +74,11 @@ struct ParsedUrl {
 
 std::optional<ParsedUrl> parseHttpUrl(std::string_view url);
 
-// Timestamps
+// Timestamps (wall-clock UTC for persisted timestamps/JWTs; monotonic steady_clock for internal timers/rate-limits)
 int64_t nowEpochMs() noexcept;
 int64_t nowEpochSec() noexcept;
+int64_t steadyNowMs() noexcept;
+int64_t steadyNowSec() noexcept;
 std::string formatIso8601Utc(int64_t epochMs);
 std::string formatRfc1123Utc(int64_t epochMs);
 // Parses ISO-8601 ("2026-01-02T03:04:05.678Z" / "2026-01-02 03:04:05") or numeric ms/sec into epoch ms

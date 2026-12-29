@@ -54,10 +54,12 @@ class SqliteStore {
     mutable std::mutex mWriteMutex;
 
     // Pooled read connections for concurrent WAL reads (shares write conn if :memory:)
+    // Pre-reserved vector (LIFO) gives hot-cache reuse AND noexcept return in ~ReadLease()
     mutable std::mutex mReadPoolMutex;
     std::condition_variable mReadPoolCv;
-    std::deque<PooledConn*> mReadPool;
+    std::vector<PooledConn*> mReadPool;
     std::vector<std::unique_ptr<PooledConn>> mAllReadConns;
+    std::atomic<int> mFreeReadConns{0};
 
     // Cached known column names & lowercase->canonical column maps per table
     mutable std::mutex mSchemaMutex;
@@ -77,10 +79,24 @@ class SqliteStore {
         PooledConn* conn = nullptr;
         bool lockedWrite = false;
 
-        ReadLease(SqliteStore* s);
-        ~ReadLease();
+        explicit ReadLease(SqliteStore* s);
+        ~ReadLease() noexcept;
         ReadLease(const ReadLease&) = delete;
         ReadLease& operator=(const ReadLease&) = delete;
+    };
+
+    // RAII SQLite write transaction: checks sqlite3_step on BOTH BEGIN IMMEDIATE and COMMIT,
+    // and automatically executes ROLLBACK on destruction if not explicitly committed.
+    struct WriteTxnGuard {
+        PooledConn* conn = nullptr;
+        bool active = false;
+
+        explicit WriteTxnGuard(PooledConn& c);
+        void commit();
+        void rollback() noexcept;
+        ~WriteTxnGuard() noexcept;
+        WriteTxnGuard(const WriteTxnGuard&) = delete;
+        WriteTxnGuard& operator=(const WriteTxnGuard&) = delete;
     };
 
 public:
@@ -94,6 +110,10 @@ public:
     const std::string& tablePrefix() const noexcept { return mPrefix; }
     uint64_t commentGeneration() const noexcept { return mCommentGen.load(std::memory_order_acquire); }
     uint64_t counterGeneration() const noexcept { return mCounterGen.load(std::memory_order_acquire); }
+    // Lock-free hint used by I/O thread to avoid stalling on ReadLease when all readers are busy
+    bool hasIdleReadConn() const noexcept {
+        return !mIsMemory && mFreeReadConns.load(std::memory_order_acquire) > 0;
+    }
     void releaseMemory();
 
     struct DbHealthInfo {

@@ -11,50 +11,114 @@
 
 namespace xaline::waline {
 
+namespace {
+
+constexpr std::size_t kMaxRegexPatternLen = 256;
+constexpr std::size_t kMaxRegexInputLen = 32768;
+
+// Recognizes explicit JS-style regex literals: /pattern/ or /pattern/i (optional i/g/m/u/s flags)
+bool parseExplicitRegexLiteral(std::string_view raw, std::string_view& patternOut) noexcept {
+    if (raw.size() < 2 || raw.front() != '/') return false;
+    auto lastSlash = raw.rfind('/');
+    if (lastSlash == 0 || lastSlash == std::string_view::npos) return false;
+    std::string_view flags = raw.substr(lastSlash + 1);
+    for (char c : flags) {
+        if (c != 'i' && c != 'g' && c != 'm' && c != 's' && c != 'u') return false;
+    }
+    patternOut = raw.substr(1, lastSlash - 1);
+    return !patternOut.empty() && patternOut.size() <= kMaxRegexPatternLen;
+}
+
+} // namespace
+
+struct CompiledSecurityRules::Impl {
+    struct DomainRule {
+        std::string raw;
+        bool isRegex = false;
+        std::optional<std::regex> re;
+    };
+    struct WordRule {
+        std::string lowerLiteral;
+        bool isRegex = false;
+        std::optional<std::regex> re;
+    };
+
+    std::vector<DomainRule> secureDomains;
+    std::vector<WordRule> forbiddenWords;
+    bool hasRegexDomains = false;
+    bool hasRegexWords = false;
+};
+
+CompiledSecurityRules::CompiledSecurityRules() : mImpl(std::make_unique<Impl>()) {}
+CompiledSecurityRules::~CompiledSecurityRules() = default;
+CompiledSecurityRules::CompiledSecurityRules(CompiledSecurityRules&&) noexcept = default;
+CompiledSecurityRules& CompiledSecurityRules::operator=(CompiledSecurityRules&&) noexcept = default;
+
+bool CompiledSecurityRules::hasRegexSecureDomains() const noexcept {
+    return mImpl && mImpl->hasRegexDomains;
+}
+
+bool CompiledSecurityRules::hasRegexForbiddenWords() const noexcept {
+    return mImpl && mImpl->hasRegexWords;
+}
+
 void CompiledSecurityRules::compile(const Config& cfg) {
-    secureDomains.clear();
-    secureDomains.reserve(cfg.secureDomains.size());
+    if (!mImpl) mImpl = std::make_unique<Impl>();
+    mImpl->secureDomains.clear();
+    mImpl->secureDomains.reserve(cfg.secureDomains.size());
+    mImpl->hasRegexDomains = false;
     for (const auto& rule : cfg.secureDomains) {
         if (rule.empty()) continue;
-        DomainRule dr;
+        Impl::DomainRule dr;
         dr.raw = rule;
-        if (rule.size() >= 2 && rule.front() == '/' && rule.back() == '/') {
+        std::string_view pat;
+        if (parseExplicitRegexLiteral(rule, pat)) {
             dr.isRegex = true;
             try {
-                dr.re.emplace(rule.substr(1, rule.size() - 2), std::regex::ECMAScript);
+                dr.re.emplace(pat.data(), pat.size(), std::regex::ECMAScript);
+                mImpl->hasRegexDomains = true;
             } catch (...) {
                 dr.re.reset();
             }
         }
-        secureDomains.push_back(std::move(dr));
+        mImpl->secureDomains.push_back(std::move(dr));
     }
 
-    forbiddenWords.clear();
-    forbiddenWords.reserve(cfg.forbiddenWords.size());
+    mImpl->forbiddenWords.clear();
+    mImpl->forbiddenWords.reserve(cfg.forbiddenWords.size());
+    mImpl->hasRegexWords = false;
     for (const auto& word : cfg.forbiddenWords) {
         if (word.empty()) continue;
-        WordRule wr;
+        Impl::WordRule wr;
         wr.lowerLiteral = util::toLower(word);
-        if (word.find_first_of(".*+?^$()[]{}|\\") != std::string::npos) {
+        // Only compile explicit /pattern/ rules as ECMAScript regex; plain words (e.g. "spam.com", "c++")
+        // are always matched as fast O(N) case-insensitive literals without regex backtracking risk.
+        std::string_view pat;
+        if (parseExplicitRegexLiteral(word, pat)) {
             try {
-                wr.re.emplace(word, std::regex::ECMAScript | std::regex::icase);
+                wr.re.emplace(pat.data(), pat.size(), std::regex::ECMAScript | std::regex::icase);
                 wr.isRegex = true;
+                mImpl->hasRegexWords = true;
             } catch (...) {
                 wr.isRegex = false;
             }
         }
-        forbiddenWords.push_back(std::move(wr));
+        mImpl->forbiddenWords.push_back(std::move(wr));
     }
 }
 
 bool CompiledSecurityRules::matchesSecureDomainHost(std::string_view hostname) const {
-    if (hostname.empty()) return false;
+    if (!mImpl || hostname.empty()) return false;
+    if (hostname.size() > 255) return false;
     std::string hostStr;
-    for (const auto& rule : secureDomains) {
+    for (const auto& rule : mImpl->secureDomains) {
         if (rule.isRegex) {
             if (rule.re) {
                 if (hostStr.empty()) hostStr.assign(hostname);
-                if (std::regex_search(hostStr, *rule.re)) return true;
+                try {
+                    if (std::regex_search(hostStr, *rule.re)) return true;
+                } catch (...) {
+                }
             }
         } else if (util::iequals(rule.raw, hostname)) {
             return true;
@@ -64,11 +128,17 @@ bool CompiledSecurityRules::matchesSecureDomainHost(std::string_view hostname) c
 }
 
 bool CompiledSecurityRules::containsForbiddenWord(std::string_view content) const {
-    if (forbiddenWords.empty() || content.empty()) return false;
+    if (!mImpl || mImpl->forbiddenWords.empty() || content.empty()) return false;
     std::string lowContent;
-    for (const auto& rule : forbiddenWords) {
+    std::string_view bounded = (content.size() > kMaxRegexInputLen)
+        ? content.substr(0, kMaxRegexInputLen)
+        : content;
+    for (const auto& rule : mImpl->forbiddenWords) {
         if (rule.isRegex && rule.re) {
-            if (std::regex_search(content.begin(), content.end(), *rule.re)) return true;
+            try {
+                if (std::regex_search(bounded.begin(), bounded.end(), *rule.re)) return true;
+            } catch (...) {
+            }
         } else {
             if (lowContent.empty()) lowContent = util::toLower(content);
             if (lowContent.find(rule.lowerLiteral) != std::string::npos) return true;
@@ -79,27 +149,31 @@ bool CompiledSecurityRules::containsForbiddenWord(std::string_view content) cons
 
 bool AuthRateLimiter::isLimited(std::string_view key, int maxHits, int64_t windowSec, int64_t nowSec) const {
     if (maxHits <= 0 || windowSec <= 0 || key.empty()) return false;
-    if (nowSec < 0) nowSec = util::nowEpochSec();
+    if (nowSec < 0) nowSec = util::steadyNowSec();
     std::lock_guard lock(mMutex);
     auto it = mBuckets.find(std::string(key));
-    if (it == mBuckets.end()) return false;
+    if (it == mBuckets.end() || !it->second.initialized) return false;
     if (nowSec - it->second.windowStartSec >= windowSec) return false;
     return it->second.count >= maxHits;
 }
 
 bool AuthRateLimiter::allowAndRecord(std::string_view key, int maxHits, int64_t windowSec, int64_t nowSec) {
     if (maxHits <= 0 || windowSec <= 0 || key.empty()) return true;
-    if (nowSec < 0) nowSec = util::nowEpochSec();
+    if (nowSec < 0) nowSec = util::steadyNowSec();
     std::lock_guard lock(mMutex);
     if (mBuckets.size() >= kMaxBuckets) {
         for (auto it = mBuckets.begin(); it != mBuckets.end(); ) {
-            if (nowSec - it->second.windowStartSec >= windowSec) it = mBuckets.erase(it);
-            else ++it;
+            if (!it->second.initialized || nowSec - it->second.windowStartSec >= windowSec) {
+                it = mBuckets.erase(it);
+            } else {
+                ++it;
+            }
         }
         if (mBuckets.size() >= kMaxBuckets) mBuckets.clear();
     }
     auto& b = mBuckets[std::string(key)];
-    if (b.windowStartSec == 0 || (nowSec - b.windowStartSec) >= windowSec) {
+    if (!b.initialized || (nowSec - b.windowStartSec) >= windowSec) {
+        b.initialized = true;
         b.windowStartSec = nowSec;
         b.count = 1;
         return true;
@@ -111,17 +185,21 @@ bool AuthRateLimiter::allowAndRecord(std::string_view key, int maxHits, int64_t 
 
 void AuthRateLimiter::recordFailure(std::string_view key, int64_t windowSec, int64_t nowSec) {
     if (windowSec <= 0 || key.empty()) return;
-    if (nowSec < 0) nowSec = util::nowEpochSec();
+    if (nowSec < 0) nowSec = util::steadyNowSec();
     std::lock_guard lock(mMutex);
     if (mBuckets.size() >= kMaxBuckets) {
         for (auto it = mBuckets.begin(); it != mBuckets.end(); ) {
-            if (nowSec - it->second.windowStartSec >= windowSec) it = mBuckets.erase(it);
-            else ++it;
+            if (!it->second.initialized || nowSec - it->second.windowStartSec >= windowSec) {
+                it = mBuckets.erase(it);
+            } else {
+                ++it;
+            }
         }
         if (mBuckets.size() >= kMaxBuckets) mBuckets.clear();
     }
     auto& b = mBuckets[std::string(key)];
-    if (b.windowStartSec == 0 || (nowSec - b.windowStartSec) >= windowSec) {
+    if (!b.initialized || (nowSec - b.windowStartSec) >= windowSec) {
+        b.initialized = true;
         b.windowStartSec = nowSec;
         b.count = 1;
     } else {
@@ -156,10 +234,11 @@ bool TotpReplayGuard::consumeStep(std::string_view userId, int64_t timeStep) {
 }
 
 bool matchesSecureDomain(std::string_view rule, std::string_view hostname) {
-    if (hostname.empty() || rule.empty()) return false;
-    if (rule.size() >= 2 && rule.front() == '/' && rule.back() == '/') {
+    if (hostname.empty() || rule.empty() || hostname.size() > 255) return false;
+    std::string_view pat;
+    if (parseExplicitRegexLiteral(rule, pat)) {
         try {
-            std::regex re(std::string(rule.substr(1, rule.size() - 2)), std::regex::ECMAScript);
+            std::regex re(pat.data(), pat.size(), std::regex::ECMAScript);
             return std::regex_search(std::string(hostname), re);
         } catch (...) {
             return false;
@@ -254,19 +333,22 @@ bool isIpDisallowed(const Config& cfg, std::string_view ip) noexcept {
 
 bool containsForbiddenWord(const Config& cfg, std::string_view content) {
     if (cfg.forbiddenWords.empty() || content.empty()) return false;
-    std::string lowContent = util::toLower(content);
+    std::string lowContent;
+    std::string_view bounded = (content.size() > kMaxRegexInputLen)
+        ? content.substr(0, kMaxRegexInputLen)
+        : content;
     for (const auto& word : cfg.forbiddenWords) {
         if (word.empty()) continue;
-        // Fast case-insensitive literal check first; fall back to regex if word looks like a regex pattern
-        if (word.find_first_of(".*+?^$()[]{}|\\") == std::string::npos) {
-            if (lowContent.find(util::toLower(word)) != std::string::npos) return true;
-        } else {
+        std::string_view pat;
+        if (parseExplicitRegexLiteral(word, pat)) {
             try {
-                std::regex re(word, std::regex::ECMAScript | std::regex::icase);
-                if (std::regex_search(content.begin(), content.end(), re)) return true;
+                std::regex re(pat.data(), pat.size(), std::regex::ECMAScript | std::regex::icase);
+                if (std::regex_search(bounded.begin(), bounded.end(), re)) return true;
             } catch (...) {
-                if (lowContent.find(util::toLower(word)) != std::string::npos) return true;
             }
+        } else {
+            if (lowContent.empty()) lowContent = util::toLower(content);
+            if (lowContent.find(util::toLower(word)) != std::string::npos) return true;
         }
     }
     return false;

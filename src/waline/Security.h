@@ -2,9 +2,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,32 +20,32 @@ struct OAuthServiceInfo {
     std::string origin;
 };
 
-// Precompiled security matchers (compiled once at startup; zero per-request regex compilation!)
-struct CompiledSecurityRules {
-    struct DomainRule {
-        std::string raw;
-        bool isRegex = false;
-        std::optional<std::regex> re;
-    };
-    struct WordRule {
-        std::string lowerLiteral;
-        bool isRegex = false;
-        std::optional<std::regex> re;
-    };
+// Precompiled security matchers (compiled once at startup; <regex> strictly Pimpl-isolated in Security.cpp!)
+class CompiledSecurityRules {
+    struct Impl;
+    std::unique_ptr<Impl> mImpl;
 
-    std::vector<DomainRule> secureDomains;
-    std::vector<WordRule> forbiddenWords;
+public:
+    CompiledSecurityRules();
+    ~CompiledSecurityRules();
+    CompiledSecurityRules(CompiledSecurityRules&&) noexcept;
+    CompiledSecurityRules& operator=(CompiledSecurityRules&&) noexcept;
+    CompiledSecurityRules(const CompiledSecurityRules&) = delete;
+    CompiledSecurityRules& operator=(const CompiledSecurityRules&) = delete;
 
     void compile(const Config& cfg);
     bool matchesSecureDomainHost(std::string_view hostname) const;
     bool containsForbiddenWord(std::string_view content) const;
+    bool hasRegexSecureDomains() const noexcept;
+    bool hasRegexForbiddenWords() const noexcept;
 };
 
-// Bounded-memory per-key fixed-window rate limiter for auth / abuse protection
+// Bounded-memory per-key fixed-window rate limiter for auth / abuse protection (monotonic steady_clock)
 class AuthRateLimiter {
     struct Bucket {
         int64_t windowStartSec = 0;
         int count = 0;
+        bool initialized = false;
     };
     static constexpr std::size_t kMaxBuckets = 4096;
 

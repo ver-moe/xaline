@@ -625,6 +625,18 @@ int64_t nowEpochSec() noexcept {
     ).count();
 }
 
+int64_t steadyNowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
+int64_t steadyNowSec() noexcept {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
 std::string formatIso8601Utc(int64_t epochMs) {
     int64_t sec = epochMs / 1000;
     int64_t ms = epochMs % 1000;

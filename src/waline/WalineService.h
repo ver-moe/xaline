@@ -60,10 +60,11 @@ class WalineService {
     runtime::ThreadPool& mPool;
     runtime::IoContext& mIo;
 
-    // Cached OAuth provider list (10 min TTL)
+    // Cached OAuth provider list (10 min TTL, monotonic steady_clock)
     mutable std::mutex mOAuthCacheMutex;
     mutable std::vector<OAuthServiceInfo> mOAuthServicesCache;
     mutable int64_t mOAuthCacheExpireSec = 0;
+    mutable bool mOAuthCacheValid = false;
 
     // Strongly-consistent, zero-copy bounded cache for anonymous public GET responses.
     // Stores pre-compressed Gzip payloads (4-5x higher cache density, 0 per-request compression CPU)
@@ -326,7 +327,7 @@ class WalineService {
     mutable PublicReadCache mCounterCache;
 
     // Event-driven 0-Hz tickless idle memory reclamation (arms once per traffic burst, disarms when idle)
-    mutable std::atomic<int64_t> mLastActivityMs{0};
+    mutable std::atomic<int64_t> mLastActivityMs{-1};
     mutable std::atomic<bool> mIdleReclaimed{true};
     mutable std::atomic<bool> mIdleTimerArmed{false};
     mutable runtime::IoTimerNode mIdleTimer{};

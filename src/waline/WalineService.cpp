@@ -51,17 +51,21 @@ WalineService::~WalineService() {
 }
 
 void WalineService::markActivity() const noexcept {
-    mLastActivityMs.store(util::nowEpochMs(), std::memory_order_relaxed);
+    mLastActivityMs.store(util::steadyNowMs(), std::memory_order_relaxed);
     if (mIdleReclaimed.load(std::memory_order_relaxed)) {
         mIdleReclaimed.store(false, std::memory_order_release);
     }
     if (!mIdleTimerArmed.exchange(true, std::memory_order_acq_rel)) {
-        mIo.armIoTimer(
-            mIdleTimer,
-            std::chrono::milliseconds(mIdleThresholdMs),
-            &WalineService::onIdleTimer,
-            const_cast<WalineService*>(this)
-        );
+        try {
+            mIo.armIoTimer(
+                mIdleTimer,
+                std::chrono::milliseconds(mIdleThresholdMs),
+                &WalineService::onIdleTimer,
+                const_cast<WalineService*>(this)
+            );
+        } catch (...) {
+            mIdleTimerArmed.store(false, std::memory_order_release);
+        }
     }
 }
 
@@ -71,27 +75,38 @@ void WalineService::onIdleTimer(void* user) noexcept {
         if (self) self->mIdleTimerArmed.store(false, std::memory_order_release);
         return;
     }
-    int64_t nowMs = util::nowEpochMs();
+    int64_t nowMs = util::steadyNowMs();
     int64_t lastMs = self->mLastActivityMs.load(std::memory_order_relaxed);
     int64_t elapsed = nowMs - lastMs;
-    if (lastMs > 0 && elapsed < self->mIdleThresholdMs) {
+    if (lastMs >= 0 && elapsed < self->mIdleThresholdMs) {
         int64_t rem = std::max<int64_t>(50, self->mIdleThresholdMs - elapsed);
-        self->mIo.armIoTimer(self->mIdleTimer, std::chrono::milliseconds(rem), &WalineService::onIdleTimer, self);
-        return;
+        try {
+            self->mIo.armIoTimer(self->mIdleTimer, std::chrono::milliseconds(rem), &WalineService::onIdleTimer, self);
+            return;
+        } catch (...) {
+            self->mIdleTimerArmed.store(false, std::memory_order_release);
+            return;
+        }
     }
     // Disarm completely -> event loop enters 0-Hz tickless sleep until the next request arrives!
     self->mIdleTimerArmed.store(false, std::memory_order_release);
-    self->maybeReclaimIdleMemory(0);
+    try {
+        self->maybeReclaimIdleMemory(0);
+    } catch (...) {
+    }
 }
 
 bool WalineService::isFastInlineReadRoute(const http::Request& req) const noexcept {
     // Only pure read routes run inline on the epoll loop; disk writes ALWAYS run on the background
     // worker so slow-SSD fdatasync/WAL checkpoints never stall concurrent readers!
     if (req.method != "GET") return false;
-    if (!mCfg.secureDomains.empty() && !mCfg.disableOAuthDiscovery) {
-        return false;
+    if (!mCfg.secureDomains.empty()) {
+        if (!mCfg.disableOAuthDiscovery || mSecurityRules.hasRegexSecureDomains()) {
+            return false;
+        }
     }
-    if (req.path == "/" || req.path.empty() || req.path == "/ui" || req.path == "/favicon.ico") {
+    if (req.path == "/" || req.path.empty() || req.path == "/ui" ||
+        req.path == "/favicon.ico" || req.path == "/healthz") {
         return true;
     }
     if (req.path.starts_with("/ui/")) {
@@ -100,14 +115,26 @@ bool WalineService::isFastInlineReadRoute(const http::Request& req) const noexce
     std::string_view sub = req.path;
     if (sub == "/api" || sub.starts_with("/api/")) sub.remove_prefix(4);
     while (sub.size() > 1 && sub.back() == '/') sub.remove_suffix(1);
-    return sub == "/article" || sub == "/comment" || sub == "/comment/rss" ||
-           sub == "/pow" || sub == "/token";
+    if (sub == "/pow") return true;
+    // Never run heavy admin listing scans inline on the I/O thread
+    if (sub == "/comment" && req.query.get("type").value_or("") == "list") {
+        return false;
+    }
+    if (sub == "/article" || sub == "/comment" || sub == "/comment/rss" || sub == "/token") {
+        // Avoid blocking the I/O thread on ReadLease when all reader connections are currently busy
+        // (e.g., eco mode 1 reader running /api/db export on a worker thread)
+        return mStore.hasIdleReadConn();
+    }
+    return false;
 }
 
 bool WalineService::canUseAsyncCommentBatch() const noexcept {
     return mCfg.turnstileSecret.empty() && mCfg.recaptchaV3Secret.empty() &&
            mCfg.akismetKey.empty() && mCfg.regionLookupUrl.empty() &&
-           !mCfg.syncNotify && (mCfg.secureDomains.empty() || mCfg.disableOAuthDiscovery);
+           !mCfg.syncNotify &&
+           (mCfg.secureDomains.empty() || (mCfg.disableOAuthDiscovery && !mSecurityRules.hasRegexSecureDomains())) &&
+           !mSecurityRules.hasRegexForbiddenWords() &&
+           mStore.hasIdleReadConn();
 }
 
 void WalineService::enqueueArticleOp(PendingArticleOp* op) {
@@ -149,10 +176,10 @@ void WalineService::runArticleBatchLoop() {
             }
             batch.swap(mArticleBatchQueue);
         }
-        std::vector<db::SqliteStore::CounterOp> ops;
-        ops.reserve(batch.size());
-        for (auto* p : batch) ops.push_back(p->op);
         try {
+            std::vector<db::SqliteStore::CounterOp> ops;
+            ops.reserve(batch.size());
+            for (auto* p : batch) ops.push_back(p->op);
             auto results = mStore.changeCountersBatch(ops);
             for (std::size_t i = 0; i < batch.size(); ++i) {
                 batch[i]->result = results[i];
@@ -206,10 +233,10 @@ void WalineService::runCommentBatchLoop() {
             }
             batch.swap(mCommentBatchQueue);
         }
-        std::vector<db::SqliteStore::CommentBatchItem> items;
-        items.reserve(batch.size());
-        for (auto* p : batch) items.push_back(p->item);
         try {
+            std::vector<db::SqliteStore::CommentBatchItem> items;
+            items.reserve(batch.size());
+            for (auto* p : batch) items.push_back(p->item);
             auto results = mStore.addCommentsBatch(items);
             for (std::size_t i = 0; i < batch.size(); ++i) {
                 batch[i]->result = std::move(results[i]);
@@ -382,7 +409,7 @@ coro::Task<http::Response> WalineService::handleCommentPostAsync(const http::Req
 void WalineService::maybeReclaimIdleMemory(int64_t idleThresholdMs) {
     if (mIdleReclaimed.load(std::memory_order_acquire)) return;
     int64_t lastMs = mLastActivityMs.load(std::memory_order_relaxed);
-    if (lastMs == 0 || (idleThresholdMs > 0 && (util::nowEpochMs() - lastMs) < idleThresholdMs)) return;
+    if (lastMs < 0 || (idleThresholdMs > 0 && (util::steadyNowMs() - lastMs) < idleThresholdMs)) return;
     if (!mIdleReclaimed.exchange(true, std::memory_order_acq_rel)) {
         // Offload SQLite release + worker-thread allocator purge to worker pool, and purge ioThread heap here
         mPool.post([this]() {
@@ -413,10 +440,10 @@ int WalineService::computeLevel(const std::vector<int>& levels, int64_t count) n
 std::vector<OAuthServiceInfo> WalineService::getOAuthServices(bool forceFetch) {
     if (mCfg.disableOAuthDiscovery || mCfg.oauthUrl.empty()) return {};
 
-    int64_t now = util::nowEpochSec();
+    int64_t now = util::steadyNowSec();
     {
         std::lock_guard lock(mOAuthCacheMutex);
-        if (!forceFetch && now < mOAuthCacheExpireSec) {
+        if (!forceFetch && mOAuthCacheValid && now < mOAuthCacheExpireSec) {
             return mOAuthServicesCache;
         }
     }
@@ -446,6 +473,7 @@ std::vector<OAuthServiceInfo> WalineService::getOAuthServices(bool forceFetch) {
         mOAuthServicesCache = fetched;
         // Cache successful fetches for 10 minutes, failures for 60 seconds
         mOAuthCacheExpireSec = now + (resp.ok() ? 600 : 60);
+        mOAuthCacheValid = true;
     }
     return fetched;
 }
@@ -713,9 +741,9 @@ std::optional<http::Response> WalineService::tryFastPublicCacheHit(const http::R
         return r;
     }
     if (req.method != "GET" || mCfg.readCacheMaxBytes == 0) return std::nullopt;
-    // Skip fast path if SECURE_DOMAINS requires OAuth discovery or request carries auth
+    // Skip fast path if SECURE_DOMAINS requires OAuth discovery, regex matching, or request carries auth
     if (!mCfg.secureDomains.empty()) {
-        if (!mCfg.disableOAuthDiscovery) return std::nullopt;
+        if (!mCfg.disableOAuthDiscovery || mSecurityRules.hasRegexSecureDomains()) return std::nullopt;
         if (!checkReferrerSecureDomains(
                 mCfg, {}, req.path, false,
                 req.header("referer").value_or(""),
@@ -794,7 +822,8 @@ coro::Task<http::Response> WalineService::handleRequest(const http::Request& req
         if (sub == "/api" || sub.starts_with("/api/")) sub.remove_prefix(4);
         while (sub.size() > 1 && sub.back() == '/') sub.remove_suffix(1);
 
-        if (sub == "/article" && (mCfg.secureDomains.empty() || mCfg.disableOAuthDiscovery)) {
+        if (sub == "/article" &&
+            (mCfg.secureDomains.empty() || (mCfg.disableOAuthDiscovery && !mSecurityRules.hasRegexSecureDomains()))) {
             co_return co_await handleArticlePostAsync(req);
         }
         if (sub == "/comment" && canUseAsyncCommentBatch()) {

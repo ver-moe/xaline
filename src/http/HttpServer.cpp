@@ -333,8 +333,14 @@ ParsedHead parseHttpHeadSync(
     bool connKeepAlive = false;
 
     for (std::size_t i = 0; i < numHeaders; ++i) {
+        if (!rawHeaders[i].name || rawHeaders[i].name_len == 0) {
+            // RFC 9112 §5.2: reject obsolete header line folding (obs-fold) with 400 Bad Request
+            res.errorCode = 400;
+            res.errorMsg = "Obsolete header folding is not allowed";
+            return res;
+        }
         std::string_view k(rawHeaders[i].name, rawHeaders[i].name_len);
-        std::string_view v(rawHeaders[i].value, rawHeaders[i].value_len);
+        std::string_view v(rawHeaders[i].value ? rawHeaders[i].value : "", rawHeaders[i].value_len);
         req.headers[i].name.assign(k.data(), k.size());
         req.headers[i].value.assign(v.data(), v.size());
 
